@@ -36,16 +36,19 @@ run = "mbx test --locked --no-default-features"
 # The lint tasks end in `-- -D warnings`, and mise appends a task's extra
 # arguments to the end of its `run` string, which would hand them to
 # clippy-driver instead of to cargo. Declaring them in `usage` puts them in
-# `$usage_cargo_args` so they land before the `--` separator.
+# `$usage_cargo_args` so they land before the `--` separator. mise shell-quotes
+# that variable, so `eval "set -- ..."` is what turns it back into argv:
+# expanding it bare leaves literal quotes on `--package=foo` and splits any
+# value containing a space.
 [tasks.lint]
 description = "Check all workspace targets with Clippy, all features; extra arguments go to cargo"
 usage = 'arg "<cargo_args>" var=#true required=#false help="Extra arguments for cargo clippy, such as -p"'
-run = "mbx clippy --locked --all-targets --all-features $usage_cargo_args -- -D warnings"
+run = 'eval "set -- ${usage_cargo_args:-}"; mbx clippy --locked --all-targets --all-features "$@" -- -D warnings'
 
 [tasks.lint-no-default]
 description = "Check all workspace targets with Clippy, no default features; extra arguments go to cargo"
 usage = 'arg "<cargo_args>" var=#true required=#false help="Extra arguments for cargo clippy, such as -p"'
-run = "mbx clippy --locked --all-targets --no-default-features $usage_cargo_args -- -D warnings"
+run = 'eval "set -- ${usage_cargo_args:-}"; mbx clippy --locked --all-targets --no-default-features "$@" -- -D warnings'
 
 # tests/otap-compat is a separate workspace whose Cargo.lock is gitignored on
 # purpose (see its Cargo.toml), so these tasks cannot pass --locked. They use
@@ -55,7 +58,7 @@ run = "mbx clippy --locked --all-targets --no-default-features $usage_cargo_args
 [tasks.otap-lint]
 description = "Check the OTAP compatibility suite with Clippy; extra arguments go to cargo"
 usage = 'arg "<cargo_args>" var=#true required=#false help="Extra arguments for cargo clippy"'
-run = "mbx clippy --manifest-path tests/otap-compat/Cargo.toml --all-targets $usage_cargo_args -- -D warnings"
+run = 'eval "set -- ${usage_cargo_args:-}"; mbx clippy --manifest-path tests/otap-compat/Cargo.toml --all-targets "$@" -- -D warnings'
 
 [tasks.otap-test]
 description = "Run the OTAP compatibility suite"
@@ -89,6 +92,11 @@ run = [
     "mise run fmt-check",
     "mise run lint",
     "mise run lint-no-default",
+    # `build` covers what the clippy and test steps cannot: they pass
+    # --all-targets or build test harnesses, which unifies [dev-dependencies]
+    # features, so a feature only a dev-dependency enables still compiles. A
+    # plain build is what catches that leak.
+    "mise run build",
     "mise run test",
     "mise run test-no-default",
     "mise run otap-lint",

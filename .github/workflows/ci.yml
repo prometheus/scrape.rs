@@ -49,7 +49,6 @@ jobs:
         with:
           github-cache-mode: objects
           isolate-objects-cache: "true"
-          clean-target-before-export: "true"
 
       - name: Check formatting
         run: mise run fmt-check
@@ -57,6 +56,12 @@ jobs:
         run: mise run lint
       - name: Run clippy (no default features)
         run: mise run lint-no-default
+      # Every other step passes --all-targets or builds test harnesses, which
+      # unifies [dev-dependencies] features. A plain build is the only step
+      # that catches a crate relying on a feature only a dev-dependency turns
+      # on.
+      - name: Build (all features)
+        run: mise run build
       - name: Run tests (all features)
         run: mise run test
       - name: Run tests (no default features)
@@ -65,6 +70,11 @@ jobs:
         run: mise run otap-lint
       - name: Run OTAP compatibility tests
         run: mise run otap-test
+      # `mbx cache export` hashes and packs this tree on save, but `mbx cache
+      # import` never restores it, so dropping it keeps the export cheap. Must
+      # stay after otap-test, the last step that reads it.
+      - name: Drop the OTAP target tree before the cache export
+        run: mbx clean tests/otap-compat
 
   msrv:
     name: MSRV (1.88)
