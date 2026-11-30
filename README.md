@@ -34,7 +34,7 @@ The project serves two main use cases:
 
 ## Development and testing
 
-Install [mise](https://mise.jdx.dev/) 2026.10.15 or newer, then run from the repository root:
+Install [mise](https://mise.jdx.dev/) 2026.11.14 or newer, the version CI pins and [`mise.toml`](mise.toml) requires, then run from the repository root:
 
 ```sh
 mise trust

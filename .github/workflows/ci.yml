@@ -11,6 +11,10 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Full DWARF puts gigabytes of debuginfo in the cached build tree; line tables
+  # keep file and line numbers in backtraces at a fraction of the size.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
   rust:
@@ -32,12 +36,20 @@ jobs:
           # cached build scripts from `~/.cargo/registry`.
           add_shims_to_path: false
 
-      # Restores Cargo's pruned target/ and registry from the newest entry, and
-      # saves a new one only for a successful push to main. The tool step above
-      # comes first because the cache key hashes the `rustc -vV` of the compiler
-      # on PATH.
+      # Caches mbx's portable object store rather than the default `target`
+      # payload. The `target` payload runs `cargo metadata` in the root
+      # workspace only and prunes everything it does not match, which would drop
+      # every tests/otap-compat dependency on each save, since the root
+      # Cargo.toml excludes that workspace. Objects are keyed per compilation
+      # unit, so both workspaces share one cache. The tool step above comes
+      # first because the cache key hashes the `rustc -vV` of the compiler on
+      # PATH.
       - name: Cache Rust builds
         uses: jdx/mr-boxington-action@v1
+        with:
+          github-cache-mode: objects
+          isolate-objects-cache: "true"
+          clean-target-before-export: "true"
 
       - name: Check formatting
         run: mise run fmt-check
@@ -58,9 +70,11 @@ jobs:
     name: MSRV (1.88)
     runs-on: ubuntu-latest
     # The MSRV floor in Cargo.toml, not the rust-toolchain.toml pin. Setting the
-    # toolchain here overrides that file for every rustup proxy in the job.
+    # toolchain here overrides that file for every rustup proxy in the job. Use
+    # the full patch version `dtolnay/rust-toolchain@1.88` installs, otherwise
+    # rustup treats `1.88` as a separate toolchain and downloads it again.
     env:
-      RUSTUP_TOOLCHAIN: "1.88"
+      RUSTUP_TOOLCHAIN: "1.88.0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88
