@@ -328,6 +328,36 @@ fn build_scrape_fixture(high_cardinality: bool) -> ScrapeFixture {
     }
 }
 
+/// Source label whose value feeds the `hashmod` MD5 benchmarks.
+const HASHMOD_SOURCE_LABEL: &str = "__address__";
+
+/// Concatenated `hashmod` source lengths in bytes. 16 is a realistic `host:port`; 55/56 straddle
+/// the MD5 padding boundary (56 forces a second compression block); the rest scale the block count.
+const HASHMOD_SIZES: [usize; 6] = [16, 55, 56, 256, 4096, 65536];
+
+/// Builds the single-rule `hashmod` pipeline used by the MD5 benchmarks.
+fn hashmod_config() -> Config {
+    let mut cfg = Config {
+        source_labels: vec![HASHMOD_SOURCE_LABEL.to_owned()],
+        modulus: 1000,
+        target_label: "__tmp_hashmod".to_owned(),
+        action: Action::HashMod,
+        ..Config::default()
+    };
+    cfg.validate(ValidationScheme::Utf8).unwrap();
+    cfg
+}
+
+/// Builds a deterministic, non-repeating label value of exactly `size` bytes.
+fn hashmod_source_value(size: usize) -> String {
+    const ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz.:-_/";
+    let mut out = String::with_capacity(size);
+    for i in 0..size {
+        out.push(ALPHABET[(i * 31 + 7) % ALPHABET.len()] as char);
+    }
+    out
+}
+
 fn main() {
     let mut k8s_cfgs: Vec<Config> = serde_json::from_str(K8S_RULES_JSON).unwrap();
     for cfg in &mut k8s_cfgs {
@@ -414,6 +444,31 @@ fn main() {
                 }
             },
         );
+
+    // `Action::HashMod` is the only MD5 consumer in this crate. The 16-byte case is the realistic
+    // shape (`hashmod` over an `__address__` value), where BTreeMap and `String` work dominate;
+    // the larger cases isolate raw MD5 block-compression throughput.
+    for size in HASHMOD_SIZES {
+        let hashmod_cfgs = std::rc::Rc::new(vec![hashmod_config()]);
+        let source = std::rc::Rc::new(hashmod_source_value(size));
+        suite = suite.bench(
+            format!("Relabel/case=hashmod_{size}b/mode=process_in_place"),
+            move |b| {
+                let cfgs = &*hashmod_cfgs;
+                let mut labels =
+                    LabelSet::from([(HASHMOD_SOURCE_LABEL.to_owned(), (*source).clone())]);
+                // `hashmod` only overwrites `target_label`, so the label set is already in its
+                // steady state after one call and needs no per-iteration clone.
+                black_box(process_in_place(&mut labels, cfgs));
+                b.set_bytes(size as u64);
+                b.report_allocs();
+                while b.keep_running() {
+                    let kept = process_in_place(black_box(&mut labels), black_box(cfgs));
+                    black_box(kept);
+                }
+            },
+        );
+    }
 
     for (case_name, fixture) in [
         ("scrape_2000_series", low_card_fixture),

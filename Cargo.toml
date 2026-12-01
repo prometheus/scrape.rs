@@ -25,6 +25,7 @@ base64 = "0.23"
 benchfmt = { git = "https://github.com/bwplotka/benchfmt.rs" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+md-5 = { version = "0.11", default-features = false }
 prost = { version = "0.14" }
 prost-build = "=0.14.4"
 prost-types = { version = "0.14" }
