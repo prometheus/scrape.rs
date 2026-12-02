@@ -300,7 +300,6 @@ fn openmetrics2_errors_match_go_reason() {
     }
 }
 
-#[cfg(feature = "dto")]
 #[test]
 fn matches_go_protobufparse_output() {
     use super::ProtobufParser;
