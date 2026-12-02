@@ -21,6 +21,7 @@
 
 mod columns;
 mod family;
+mod index;
 mod intern;
 mod options;
 mod records;

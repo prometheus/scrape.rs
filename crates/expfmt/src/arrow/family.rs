@@ -16,6 +16,7 @@
 use crate::parse::MetricType;
 
 use super::columns::{HistogramDpTable, MetricTable, SummaryDpTable, f64_to_u64_count};
+use super::index::{IndexTable, Probe, hash_attrs};
 use super::intern::StringInterner;
 use super::options::{
     CounterSuffixPolicy, DecodeError, DecodeOptions, UnitSuffixPolicy, UntypedPolicy,
@@ -329,37 +330,32 @@ pub(super) fn emit_family_row(
     Ok(id)
 }
 
-/// Sentinel index (`u32::MAX`) marking an empty linked-list pointer or hash-table slot in
-/// [`FamilyAssembly`].
+/// Sentinel index (`u32::MAX`) marking an empty linked-list pointer in [`FamilyAssembly`].
+///
+/// This is the same value as [`super::index::EMPTY_ID`], so a group index stored in the assembly
+/// table must never be this value.
 const NONE_IDX: u32 = u32::MAX;
 
-/// Multiplicative constant from `rustc-hash` (`FxHasher`) used to hash interned `(key_id, val_id)`
-/// attribute slices when indexing [`FamilyAssembly`] groups.
-const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
+const _: () = assert!(NONE_IDX == super::index::EMPTY_ID);
+
+/// Group-table fingerprint. [`hash_attrs`] keeps 64 bits for series identity; the power-of-two
+/// mask only indexes the low 32, and a hit still compares the attribute slice.
+#[inline]
+fn group_hash(attrs: &[(u32, u32)]) -> u32 {
+    hash_attrs(attrs) as u32
+}
 
 #[inline]
-pub(super) fn hash_attrs(attrs: &[(u32, u32)]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for &(k, v) in attrs {
-        let word = (u64::from(k) << 32) | u64::from(v);
-        hash = (hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
-    }
-    hash ^= hash >> 32;
-    hash = hash.wrapping_mul(FX_SEED);
-    hash ^ (hash >> 32)
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct GroupBucket {
-    hash: u64,
-    group_idx: u32,
-}
-
-impl GroupBucket {
-    const EMPTY: Self = Self {
-        hash: 0,
-        group_idx: NONE_IDX,
-    };
+fn group_attrs_match(
+    groups: &[PendingDpGroup],
+    group_attrs: &[(u32, u32)],
+    idx: u32,
+    attrs: &[(u32, u32)],
+) -> bool {
+    let group = groups[idx as usize];
+    let start = group.attr_start as usize;
+    let end = start + group.attr_len as usize;
+    group_attrs[start..end] == attrs[..]
 }
 
 /// Assembled data-point group within the active `Histogram`, `GaugeHistogram`, or `Summary` family.
@@ -424,7 +420,7 @@ pub(super) struct PendingExemplar {
 #[derive(Default)]
 pub(super) struct FamilyAssembly {
     pub(super) groups: Vec<PendingDpGroup>,
-    pub(super) group_buckets: Vec<GroupBucket>,
+    pub(super) group_buckets: IndexTable,
     pub(super) group_attrs: Vec<(u32, u32)>,
     pub(super) points: Vec<PendingPoint>,
     pub(super) exemplars: Vec<PendingExemplar>,
@@ -436,7 +432,7 @@ pub(super) struct FamilyAssembly {
 impl FamilyAssembly {
     pub(super) fn clear(&mut self) {
         if !self.groups.is_empty() {
-            self.group_buckets.fill(GroupBucket::EMPTY);
+            self.group_buckets.clear();
         }
         self.groups.clear();
         self.group_attrs.clear();
@@ -449,7 +445,7 @@ impl FamilyAssembly {
 
     pub(super) fn retained_memory_bytes(&self) -> usize {
         self.groups.capacity() * size_of::<PendingDpGroup>()
-            + self.group_buckets.capacity() * size_of::<GroupBucket>()
+            + self.group_buckets.retained_memory_bytes()
             + self.group_attrs.capacity() * size_of::<(u32, u32)>()
             + self.points.capacity() * size_of::<PendingPoint>()
             + self.exemplars.capacity() * size_of::<PendingExemplar>()
@@ -466,37 +462,27 @@ impl FamilyAssembly {
     pub(super) fn contains_group(&mut self, attrs: &[(u32, u32)]) -> bool {
         if let Some(last_idx) = self.last_group_idx
             && last_idx < self.groups.len()
+            && group_attrs_match(&self.groups, &self.group_attrs, last_idx as u32, attrs)
         {
-            let g = self.groups[last_idx];
-            let start = g.attr_start as usize;
-            let end = start + g.attr_len as usize;
-            if self.group_attrs[start..end] == attrs[..] {
-                return true;
-            }
+            return true;
         }
-        if self.groups.is_empty() || self.group_buckets.is_empty() {
+        if self.groups.is_empty() {
             return false;
         }
 
-        let hash = hash_attrs(attrs);
-        let mask = self.group_buckets.len() - 1;
-        let mut slot = (hash as usize) & mask;
-        loop {
-            let bucket = self.group_buckets[slot];
-            if bucket.group_idx == NONE_IDX {
-                return false;
-            }
-            if bucket.hash == hash {
-                let idx = bucket.group_idx as usize;
-                let g = self.groups[idx];
-                let start = g.attr_start as usize;
-                let end = start + g.attr_len as usize;
-                if self.group_attrs[start..end] == attrs[..] {
-                    self.last_group_idx = Some(idx);
-                    return true;
-                }
-            }
-            slot = (slot + 1) & mask;
+        let hash = group_hash(attrs);
+        let hit = {
+            let groups = &self.groups;
+            let group_attrs = &self.group_attrs;
+            self.group_buckets.find(hash, |idx| {
+                group_attrs_match(groups, group_attrs, idx, attrs)
+            })
+        };
+        if let Some(idx) = hit {
+            self.last_group_idx = Some(idx as usize);
+            true
+        } else {
+            false
         }
     }
 
@@ -504,72 +490,37 @@ impl FamilyAssembly {
     pub(super) fn find_or_create_group(&mut self, attrs: &[(u32, u32)]) -> usize {
         if let Some(last_idx) = self.last_group_idx
             && last_idx < self.groups.len()
+            && group_attrs_match(&self.groups, &self.group_attrs, last_idx as u32, attrs)
         {
-            let g = self.groups[last_idx];
-            let start = g.attr_start as usize;
-            let end = start + g.attr_len as usize;
-            if self.group_attrs[start..end] == attrs[..] {
-                return last_idx;
-            }
+            return last_idx;
         }
 
-        if self.group_buckets.is_empty() {
-            self.group_buckets.resize(16, GroupBucket::EMPTY);
-        }
-
-        let hash = hash_attrs(attrs);
-        let mask = self.group_buckets.len() - 1;
-        let mut slot = (hash as usize) & mask;
-        loop {
-            let bucket = self.group_buckets[slot];
-            if bucket.group_idx == NONE_IDX {
-                break;
-            }
-            if bucket.hash == hash {
-                let idx = bucket.group_idx as usize;
-                let g = self.groups[idx];
-                let start = g.attr_start as usize;
-                let end = start + g.attr_len as usize;
-                if self.group_attrs[start..end] == attrs[..] {
-                    self.last_group_idx = Some(idx);
-                    return idx;
-                }
-            }
-            slot = (slot + 1) & mask;
-        }
-
-        let attr_start = self.group_attrs.len() as u32;
-        let attr_len = attrs.len() as u32;
-        self.group_attrs.extend_from_slice(attrs);
-        let idx = self.groups.len();
-        self.groups.push(PendingDpGroup::new(attr_start, attr_len));
-        self.group_buckets[slot] = GroupBucket {
-            hash,
-            group_idx: idx as u32,
+        self.group_buckets.ensure_allocated();
+        let hash = group_hash(attrs);
+        let probed = {
+            let groups = &self.groups;
+            let group_attrs = &self.group_attrs;
+            self.group_buckets.probe(hash, |idx| {
+                group_attrs_match(groups, group_attrs, idx, attrs)
+            })
         };
-        if self.groups.len() * 10 >= self.group_buckets.len() * 7 {
-            self.rehash_groups();
-        }
-        self.last_group_idx = Some(idx);
-        idx
-    }
-
-    #[cold]
-    fn rehash_groups(&mut self) {
-        let new_cap = (self.group_buckets.len() * 2).max(16);
-        let mask = new_cap - 1;
-        let mut next_buckets = vec![GroupBucket::EMPTY; new_cap];
-        for &bucket in &self.group_buckets {
-            if bucket.group_idx == NONE_IDX {
-                continue;
+        match probed {
+            Probe::Hit(idx) => {
+                let idx = idx as usize;
+                self.last_group_idx = Some(idx);
+                idx
             }
-            let mut slot = (bucket.hash as usize) & mask;
-            while next_buckets[slot].group_idx != NONE_IDX {
-                slot = (slot + 1) & mask;
+            Probe::Vacant(slot) => {
+                let attr_start = self.group_attrs.len() as u32;
+                let attr_len = attrs.len() as u32;
+                self.group_attrs.extend_from_slice(attrs);
+                let idx = self.groups.len();
+                self.groups.push(PendingDpGroup::new(attr_start, attr_len));
+                self.group_buckets.insert_at(slot, hash, idx as u32);
+                self.last_group_idx = Some(idx);
+                idx
             }
-            next_buckets[slot] = bucket;
         }
-        self.group_buckets = next_buckets;
     }
 
     #[inline]
