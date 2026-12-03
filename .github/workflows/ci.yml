@@ -56,6 +56,8 @@ jobs:
         run: mise run lint
       - name: Run clippy (no default features)
         run: mise run lint-no-default
+      - name: Run clippy (arrow without dto)
+        run: mise run lint-arrow-no-dto
       # Every other step passes --all-targets or builds test harnesses, which
       # unifies [dev-dependencies] features. A plain build is the only step
       # that catches a crate relying on a feature only a dev-dependency turns

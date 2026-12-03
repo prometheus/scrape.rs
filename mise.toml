@@ -50,6 +50,12 @@ description = "Check all workspace targets with Clippy, no default features; ext
 usage = 'arg "<cargo_args>" var=#true required=#false help="Extra arguments for cargo clippy, such as -p"'
 run = 'eval "set -- ${usage_cargo_args:-}"; mbx clippy --locked --all-targets --no-default-features "$@" -- -D warnings'
 
+# No other build enables arrow without dto, since otap-compat turns on dto, so
+# code that only protobuf uses could leave dead code warnings in that build.
+[tasks.lint-arrow-no-dto]
+description = "Check prometheus-expfmt with Clippy, arrow feature without dto"
+run = "mbx clippy --locked -p prometheus-expfmt --all-targets --no-default-features --features arrow -- -D warnings"
+
 # tests/otap-compat is a separate workspace whose Cargo.lock is gitignored on
 # purpose (see its Cargo.toml), so these tasks cannot pass --locked. They use
 # that workspace's own target directory: CI caches mbx objects, which are keyed
@@ -92,6 +98,7 @@ run = [
     "mise run fmt-check",
     "mise run lint",
     "mise run lint-no-default",
+    "mise run lint-arrow-no-dto",
     # `build` covers what the clippy and test steps cannot: they pass
     # --all-targets or build test harnesses, which unifies [dev-dependencies]
     # features, so a feature only a dev-dependency enables still compiles. A

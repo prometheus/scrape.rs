@@ -24,6 +24,7 @@ Run these before you push. CI runs the same tasks, see [.github/workflows/ci.yml
 mise run fmt-check
 mise run lint
 mise run lint-no-default
+mise run lint-arrow-no-dto
 mise run build
 mise run test
 mise run test-no-default
