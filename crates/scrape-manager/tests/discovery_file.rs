@@ -1,0 +1,233 @@
+// Copyright 2026 The Prometheus Authors
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Integration tests for Prometheus file service discovery (`file_sd_configs`).
+
+use std::fs;
+use std::path::Path;
+
+use prometheus_scrape_manager::discovery::{
+    ADDRESS_LABEL, DiscoveryError, FileDiscovery, FileSdConfig, LabelSet, TargetGroup,
+};
+use tempfile::tempdir;
+
+fn discovery(dir: &Path, patterns: &[&str]) -> FileDiscovery {
+    let mut config = FileSdConfig {
+        files: patterns.iter().map(|s| (*s).to_owned()).collect(),
+        ..FileSdConfig::default()
+    };
+    config.set_directory(dir.to_str().unwrap());
+    FileDiscovery::new(config).unwrap()
+}
+
+fn refresh_ok(sd: &mut FileDiscovery) -> Vec<TargetGroup> {
+    let result = sd.refresh();
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    result.groups
+}
+
+fn removed(path: &Path, index: usize) -> TargetGroup {
+    TargetGroup {
+        source: format!("{}:{index}", path.display()),
+        ..TargetGroup::default()
+    }
+}
+
+fn group(path: &Path, index: usize, addresses: &[&str]) -> TargetGroup {
+    TargetGroup {
+        targets: addresses
+            .iter()
+            .map(|s| LabelSet::from([(ADDRESS_LABEL.to_owned(), (*s).to_owned())]))
+            .collect(),
+        labels: LabelSet::from([(
+            "__meta_filepath".to_owned(),
+            path.to_str().unwrap().to_owned(),
+        )]),
+        ..removed(path, index)
+    }
+}
+
+#[test]
+fn initial_and_unchanged_updates_match_prometheus() {
+    // Based on TestInitialUpdate and TestNoopFileUpdate in discovery/file/file_test.go.
+    let json = r#"[{"targets":["localhost:9090","example.org:443"],"labels":{"foo":"bar","__meta_filepath":"ignored"}},{"targets":["my.domain"]}]"#;
+    let yaml = "- targets: ['localhost:9090', 'example.org:443']\n  labels: {foo: bar, __meta_filepath: ignored}\n- targets: [my.domain]\n";
+    for (ext, content) in [
+        ("JSON", json),
+        ("yml", yaml),
+        ("yaml", yaml),
+        ("YAML", yaml),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(format!("targets.{ext}"));
+        fs::write(&path, content).unwrap();
+        let mut sd = discovery(dir.path(), &[&format!("*.{ext}")]);
+        let mut first = group(&path, 0, &["localhost:9090", "example.org:443"]);
+        first.labels.insert("foo".to_owned(), "bar".to_owned());
+        let expected = [first, group(&path, 1, &["my.domain"])];
+        assert_eq!(refresh_ok(&mut sd), expected);
+        assert_eq!(refresh_ok(&mut sd), expected);
+    }
+    assert!(FileDiscovery::new(FileSdConfig::default()).is_err());
+}
+
+#[test]
+fn refresh_replaces_sources_and_clears_only_disappeared_indices() {
+    let dir = tempdir().unwrap();
+    let a = dir.path().join("sd-a.json");
+    let b = dir.path().join("sd-b.json");
+    fs::write(dir.path().join("ignore.json"), "invalid").unwrap();
+    let mut sd = discovery(dir.path(), &["sd-*.json"]);
+    assert!(refresh_ok(&mut sd).is_empty());
+
+    fs::write(&a, r#"[{"targets":["a","b"]}]"#).unwrap();
+    assert_eq!(refresh_ok(&mut sd), [group(&a, 0, &["a", "b"])]);
+
+    fs::write(&a, r#"[{"targets":["b","c"]},{"targets":["a"]}]"#).unwrap();
+    fs::write(&b, r#"[{"targets":["d"]},{"targets":["e"]}]"#).unwrap();
+    assert_eq!(
+        refresh_ok(&mut sd),
+        [
+            group(&a, 0, &["b", "c"]),
+            group(&a, 1, &["a"]),
+            group(&b, 0, &["d"]),
+            group(&b, 1, &["e"])
+        ]
+    );
+
+    // An empty group still has a source and group labels; a removed group has only a source.
+    fs::write(&a, r#"[{"targets":[]}]"#).unwrap();
+    fs::remove_file(&b).unwrap();
+    // Go iterates a map of previous files: compare removals by source, not arrival order.
+    let mut updates = refresh_ok(&mut sd);
+    updates.sort_unstable_by(|left, right| left.source.cmp(&right.source));
+    assert_eq!(
+        updates,
+        [
+            group(&a, 0, &[]),
+            removed(&a, 1),
+            removed(&b, 0),
+            removed(&b, 1)
+        ]
+    );
+    fs::write(&a, "[]").unwrap();
+    assert_eq!(refresh_ok(&mut sd), [removed(&a, 0)]);
+    assert!(refresh_ok(&mut sd).is_empty());
+}
+
+#[test]
+fn bad_inventories_are_atomic_and_do_not_block_other_files() {
+    // TestInvalidFile and TestUpdateFileWithPartialWrites, driven by explicit scans, not sleeps.
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "targets.json",
+            &[
+                "",
+                "[",
+                "{}",
+                r#"[{"targets":["partial"]},null]"#,
+                "- targets: [yaml-only]",
+            ],
+        ),
+        (
+            "targets.yml",
+            &[
+                "- targets",
+                "- targets: [partial]\n- null",
+                "- targets: [partial]\n- targets: [",
+                "- target: [typo]",
+            ],
+        ),
+    ];
+    for &(name, invalid) in cases {
+        let dir = tempdir().unwrap();
+        let healthy = dir.path().join("healthy.yaml");
+        let path = dir.path().join(name);
+        fs::write(&path, r#"[{"targets":["a"]},{"targets":["b"]}]"#).unwrap();
+        let mut sd = discovery(dir.path(), &[name, "healthy.yaml"]);
+        assert_eq!(
+            refresh_ok(&mut sd),
+            [group(&path, 0, &["a"]), group(&path, 1, &["b"])]
+        );
+        fs::write(&healthy, "- targets: [live]").unwrap();
+        for input in invalid {
+            fs::write(&path, input).unwrap();
+            let result = sd.refresh();
+            assert_eq!(
+                result.groups,
+                [group(&healthy, 0, &["live"])],
+                "{name}: {input}"
+            );
+            assert_eq!(result.errors.len(), 1, "{name}: {input}");
+            assert_eq!(Path::new(&result.errors[0].0), path);
+        }
+        // Repair with one group: index 1 was remembered throughout all the failed reads.
+        fs::write(&path, r#"[{"targets":["fixed"]}]"#).unwrap();
+        assert_eq!(
+            refresh_ok(&mut sd),
+            [
+                group(&path, 0, &["fixed"]),
+                group(&healthy, 0, &["live"]),
+                removed(&path, 1)
+            ]
+        );
+        // A top-level null (and an empty YAML document) decodes as a nil list in Go.
+        fs::write(&path, if name.ends_with(".json") { "null" } else { "" }).unwrap();
+        assert_eq!(
+            refresh_ok(&mut sd),
+            [group(&healthy, 0, &["live"]), removed(&path, 0)]
+        );
+    }
+}
+
+#[test]
+fn a_matched_path_with_a_read_error_is_not_a_deleted_file() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("targets.json");
+    let mut sd = discovery(dir.path(), &["*.json"]);
+    fs::write(&path, r#"[{"targets":["a"]}]"#).unwrap();
+    assert_eq!(refresh_ok(&mut sd), [group(&path, 0, &["a"])]);
+    // Deterministic even as root, unlike chmod 000: the name still matches but read fails.
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let result = sd.refresh();
+    assert!(result.groups.is_empty());
+    assert!(matches!(
+        result.errors.as_slice(),
+        [(_, DiscoveryError::Io(_))]
+    ));
+    fs::remove_dir(&path).unwrap();
+    assert_eq!(refresh_ok(&mut sd), [removed(&path, 0)]);
+    assert!(refresh_ok(&mut sd).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_literal_symlink_still_matches() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("inventory");
+    let link = dir.path().join("targets.json");
+    fs::write(&data, r#"[{"targets":["a"]}]"#).unwrap();
+    std::os::unix::fs::symlink(&data, &link).unwrap();
+    let mut sd = discovery(dir.path(), &["targets.json"]);
+    assert_eq!(refresh_ok(&mut sd), [group(&link, 0, &["a"])]);
+    fs::remove_file(&data).unwrap();
+    let result = sd.refresh();
+    assert!(result.groups.is_empty());
+    assert!(matches!(
+        result.errors.as_slice(),
+        [(_, DiscoveryError::Io(_))]
+    ));
+    fs::remove_file(&link).unwrap();
+    assert_eq!(refresh_ok(&mut sd), [removed(&link, 0)]);
+}
