@@ -2991,13 +2991,14 @@ where
 /// Expands a file pattern whose last path component may contain `*` (matching Go `filepath.Glob`
 /// for patterns validated by `patRuleFilePath` / `patScrapeConfigFilePath`).
 pub fn expand_single_dir_glob(pattern: &str) -> Result<Vec<String>, String> {
-    let cleaned = clean_path(pattern);
-    if !cleaned.contains('*') {
-        if Path::new(&cleaned).exists() {
-            return Ok(vec![cleaned]);
+    if !pattern.contains('*') {
+        // Check the path itself so a dangling symlink still counts as a match.
+        if std::fs::symlink_metadata(pattern).is_ok() {
+            return Ok(vec![pattern.to_owned()]);
         }
         return Ok(Vec::new());
     }
+    let cleaned = clean_path(pattern);
     let path = Path::new(&cleaned);
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let dir_str = dir.to_str().unwrap_or(".");

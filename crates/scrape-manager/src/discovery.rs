@@ -15,6 +15,7 @@
 //! with `prometheus/prometheus/discovery`.
 
 pub mod dns;
+pub mod file;
 pub mod kubernetes;
 
 use std::collections::BTreeMap;
@@ -22,6 +23,7 @@ use std::fmt;
 use std::time::Duration as StdDuration;
 
 pub use dns::{DnsDiscovery, DnsRecord, DnsRecordType, DnsSdConfig, ResolvConf};
+pub use file::{FileDiscovery, FileRefresh};
 pub use kubernetes::{
     KubernetesAttachMetadataConfig, KubernetesNamespaceDiscovery, KubernetesPodDiscovery,
     KubernetesRole, KubernetesSdConfig, KubernetesSelectorConfig,
@@ -55,6 +57,9 @@ pub enum DiscoveryError {
     /// JSON payload decoding error.
     #[error("JSON decode error: {0}")]
     Json(#[from] serde_json::Error),
+    /// YAML inventory decoding error.
+    #[error("YAML decode error: {0}")]
+    Yaml(#[from] serde_yaml::Error),
 }
 
 impl From<reqwest::Error> for DiscoveryError {
