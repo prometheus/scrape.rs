@@ -18,6 +18,8 @@ RUSTUP_AUTO_INSTALL = "0"
 [tools]
 # Explicit mbx invocations avoid duplicating the Rust version from rust-toolchain.toml.
 mr-boxington = "1.31.0"
+# Upstream releases ship x86_64 binaries only, so build from source for arm64 checkouts.
+"cargo:cargo-mutants" = "27.1.0"
 
 # These tasks leave out --workspace: this virtual workspace defaults to all
 # members, and --workspace would override a -p passed on the command line.
