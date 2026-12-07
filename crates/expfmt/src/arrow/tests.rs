@@ -1548,7 +1548,7 @@ fn staleness_rehashing_compaction_exemplar_isolation_and_key_reordering() {
     assert_eq!(StalenessTracker::default().retained_memory_bytes(), 0);
     let opts = DecodeOptions::new().with_timestamp_ms(1_000);
 
-    // 1. Trigger multiple `rehash_families` and `rehash_series` passes starting from zero capacity.
+    // 1. Trigger multiple index-table growth passes starting from zero capacity.
     let mut initial = String::new();
     for f in 0..40 {
         initial.push_str(&format!("# HELP fam_{f} Help {f}.\n# TYPE fam_{f} gauge\n"));

@@ -16,67 +16,7 @@
 use arrow_array::StringArray;
 use arrow_buffer::{Buffer, OffsetBuffer, ScalarBuffer};
 
-/// Sentinel `Bucket::id` marking an unoccupied open-addressed hash table slot.
-const EMPTY_SLOT: u32 = u32::MAX;
-
-/// Multiplicative constant from `rustc-hash` (`FxHasher`), derived from the golden ratio over
-/// 64 bits.
-const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
-
-/// Open-addressed hash table slot mapping a string's 32-bit folded hash to its interned `u32` ID.
-///
-/// Storing the 32-bit folded `fx_hash` inline beside `id` packs each slot into 8 bytes (8 slots
-/// per 64-byte cache line) so linear probing skips non-matching slots without touching `offsets`
-/// or `bytes` until a hash match occurs.
-#[derive(Clone, Copy)]
-struct Bucket {
-    /// Cached 32-bit folded `fx_hash` of the interned byte slice, or `0` when `id == EMPTY_SLOT`.
-    hash: u32,
-    /// Index into `StringInterner::offsets` (`0..len()`), or `EMPTY_SLOT` when vacant.
-    id: u32,
-}
-
-const _: () = assert!(size_of::<Bucket>() == 8);
-
-impl Bucket {
-    const EMPTY: Self = Self {
-        hash: 0,
-        id: EMPTY_SLOT,
-    };
-}
-
-/// Returns the smallest power-of-two bucket table capacity (`>= 16`, or `0` when `len == 0`) that
-/// keeps the load factor strictly below 70% (`len * 10 < cap * 7`).
-#[inline]
-pub(super) const fn bucket_capacity_for_len(len: usize) -> usize {
-    if len == 0 {
-        0
-    } else {
-        let min_cap = (len.saturating_mul(10) / 7).saturating_add(1);
-        let cap = min_cap.next_power_of_two();
-        if cap < 16 { 16 } else { cap }
-    }
-}
-
-/// Fast non-cryptographic byte hash used for per-scrape label and metric-name interning.
-#[inline]
-fn fx_hash(bytes: &[u8]) -> u32 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        let word = u64::from_le_bytes(*chunk);
-        hash = (hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
-    }
-    for &b in remainder {
-        hash = (hash.rotate_left(5) ^ u64::from(b)).wrapping_mul(FX_SEED);
-    }
-    // Wrapping multiplication only carries bits from low to high, so changes in the trailing
-    // bytes of the last 8-byte chunk never reach the low bits masked for bucket indexing. Fold
-    // the upper half down bijectively so short IDs differing at the end spread across slots.
-    hash ^= hash >> 32;
-    hash = hash.wrapping_mul(FX_SEED);
-    (hash ^ (hash >> 32)) as u32
-}
+use super::index::{EMPTY_ID, IndexTable, Probe, hash_bytes};
 
 /// Reusable open-addressed string interner backed by a single `Vec<u8>` buffer and `Vec<i32>`
 /// offset table.
@@ -87,7 +27,7 @@ fn fx_hash(bytes: &[u8]) -> u32 {
 pub(super) struct StringInterner {
     bytes: Vec<u8>,
     offsets: Vec<i32>,
-    buckets: Vec<Bucket>,
+    buckets: IndexTable,
 }
 
 impl StringInterner {
@@ -95,7 +35,7 @@ impl StringInterner {
         Self {
             bytes: Vec::new(),
             offsets: Vec::new(),
-            buckets: Vec::new(),
+            buckets: IndexTable::new(),
         }
     }
 
@@ -103,13 +43,12 @@ impl StringInterner {
         if strings == 0 && byte_cap == 0 {
             return Self::new();
         }
-        let bucket_cap = bucket_capacity_for_len(strings).max(16);
         let mut offsets = Vec::with_capacity(strings + 1);
         offsets.push(0);
         Self {
             bytes: Vec::with_capacity(byte_cap),
             offsets,
-            buckets: vec![Bucket::EMPTY; bucket_cap],
+            buckets: IndexTable::with_capacity_for(strings),
         }
     }
 
@@ -127,7 +66,7 @@ impl StringInterner {
             self.offsets.clear();
             self.offsets.push(0);
         }
-        self.buckets.fill(Bucket::EMPTY);
+        self.buckets.clear();
     }
 
     #[inline]
@@ -138,7 +77,7 @@ impl StringInterner {
     pub(super) fn retained_memory_bytes(&self) -> usize {
         self.bytes.capacity()
             + self.offsets.capacity() * size_of::<i32>()
-            + self.buckets.capacity() * size_of::<Bucket>()
+            + self.buckets.retained_memory_bytes()
     }
 
     #[inline]
@@ -152,32 +91,17 @@ impl StringInterner {
 
     #[inline]
     pub(super) fn get_bytes(&self, id: u32) -> &[u8] {
-        let idx = id as usize;
-        let start = self.offsets[idx] as usize;
-        let end = self.offsets[idx + 1] as usize;
-        &self.bytes[start..end]
+        bytes_at(&self.bytes, &self.offsets, id)
     }
 
     /// Looks up a previously interned byte slice without inserting it.
     #[inline]
     pub(super) fn lookup(&self, raw: &[u8]) -> Option<u32> {
-        if self.buckets.is_empty() {
-            return None;
-        }
-        let hash = fx_hash(raw);
-        let mask = self.buckets.len() - 1;
-        let mut slot = (hash as usize) & mask;
-
-        loop {
-            let bucket = self.buckets[slot];
-            if bucket.id == EMPTY_SLOT {
-                return None;
-            }
-            if bucket.hash == hash && self.get_bytes(bucket.id) == raw {
-                return Some(bucket.id);
-            }
-            slot = (slot + 1) & mask;
-        }
+        let hash = hash_bytes(raw);
+        let bytes = &self.bytes;
+        let offsets = &self.offsets;
+        self.buckets
+            .find(hash, |id| bytes_at(bytes, offsets, id) == raw)
     }
 
     /// Interns UTF-8 validated `raw` bytes, returning `Some(id)` or `None` if the cumulative byte
@@ -186,57 +110,31 @@ impl StringInterner {
     pub(super) fn intern(&mut self, raw: &[u8]) -> Option<u32> {
         if self.buckets.is_empty() {
             self.offsets.push(0);
-            self.buckets.resize(16, Bucket::EMPTY);
+            self.buckets.ensure_allocated();
         }
-        let hash = fx_hash(raw);
-        let mask = self.buckets.len() - 1;
-        let mut slot = (hash as usize) & mask;
+        let hash = hash_bytes(raw);
+        let probed = {
+            let bytes = &self.bytes;
+            let offsets = &self.offsets;
+            self.buckets
+                .probe(hash, |id| bytes_at(bytes, offsets, id) == raw)
+        };
+        match probed {
+            Probe::Hit(id) => Some(id),
+            Probe::Vacant(slot) => {
+                let next_len = self.bytes.len().checked_add(raw.len())?;
+                let next_offset = i32::try_from(next_len).ok()?;
+                let id = u32::try_from(self.len()).ok()?;
+                if id == EMPTY_ID {
+                    return None;
+                }
 
-        loop {
-            let bucket = self.buckets[slot];
-            if bucket.id == EMPTY_SLOT {
-                break;
+                self.bytes.extend_from_slice(raw);
+                self.offsets.push(next_offset);
+                self.buckets.insert_at(slot, hash, id);
+                Some(id)
             }
-            if bucket.hash == hash && self.get_bytes(bucket.id) == raw {
-                return Some(bucket.id);
-            }
-            slot = (slot + 1) & mask;
         }
-
-        let next_len = self.bytes.len().checked_add(raw.len())?;
-        let next_offset = i32::try_from(next_len).ok()?;
-        let id = u32::try_from(self.len()).ok()?;
-        if id == EMPTY_SLOT {
-            return None;
-        }
-
-        self.bytes.extend_from_slice(raw);
-        self.offsets.push(next_offset);
-        self.buckets[slot] = Bucket { hash, id };
-
-        // Grow at ~70% load factor (`10 * len >= 7 * cap`) to keep linear probing chains short.
-        if self.len() * 10 >= self.buckets.len() * 7 {
-            self.rehash();
-        }
-        Some(id)
-    }
-
-    #[cold]
-    fn rehash(&mut self) {
-        let new_cap = (self.buckets.len() * 2).max(16);
-        let mask = new_cap - 1;
-        let mut next_buckets = vec![Bucket::EMPTY; new_cap];
-        for &bucket in &self.buckets {
-            if bucket.id == EMPTY_SLOT {
-                continue;
-            }
-            let mut slot = (bucket.hash as usize) & mask;
-            while next_buckets[slot].id != EMPTY_SLOT {
-                slot = (slot + 1) & mask;
-            }
-            next_buckets[slot] = bucket;
-        }
-        self.buckets = next_buckets;
     }
 
     /// Materializes all interned strings in insertion order (`0..len()`) as an Arrow `StringArray`.
@@ -259,22 +157,31 @@ impl StringInterner {
     }
 }
 
+#[inline]
+fn bytes_at<'a>(bytes: &'a [u8], offsets: &[i32], id: u32) -> &'a [u8] {
+    let idx = id as usize;
+    let start = offsets[idx] as usize;
+    let end = offsets[idx + 1] as usize;
+    &bytes[start..end]
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
 
+    use super::super::index::hash_bytes;
     use super::*;
 
     #[test]
-    fn fx_hash_spreads_8_byte_ids_differing_only_in_trailing_bytes() {
+    fn hash_bytes_spreads_8_byte_ids_differing_only_in_trailing_bytes() {
         let mut interner = StringInterner::with_capacity(4096, 4096 * 8);
-        let mask = interner.buckets.len() - 1;
+        let mask = interner.buckets.slot_count() - 1;
         let mut initial_slots = HashSet::with_capacity(4096);
 
         for i in 0..4096_u32 {
             let s = format!("h{i:07}");
             assert_eq!(s.len(), 8);
-            initial_slots.insert((fx_hash(s.as_bytes()) as usize) & mask);
+            initial_slots.insert((hash_bytes(s.as_bytes()) as usize) & mask);
             assert_eq!(interner.intern(s.as_bytes()), Some(i));
             assert_eq!(interner.intern(s.as_bytes()), Some(i));
         }
@@ -288,7 +195,7 @@ mod tests {
         let byte7_slots: HashSet<usize> = (b'a'..=b'z')
             .map(|ch| {
                 let s = [b'h', b'o', b's', b't', b'0', b'0', b'0', ch];
-                (fx_hash(&s) as usize) & 15
+                (hash_bytes(&s) as usize) & 15
             })
             .collect();
         assert!(

@@ -28,8 +28,9 @@ use std::time::{Duration, Instant};
 use crate::parse::MetricType;
 
 use super::columns::{HistogramDpTable, MetricTable, NumberDpTable, SummaryDpTable};
-use super::family::{CurrentFamily, emit_family_row, hash_attrs};
-use super::intern::{StringInterner, bucket_capacity_for_len};
+use super::family::{CurrentFamily, emit_family_row};
+use super::index::{IndexTable, Probe, fingerprint_word, fold_u64, hash_attrs, hash_bytes_state};
+use super::intern::StringInterner;
 use super::options::{
     DECODE_BUDGET_DURATION_CHECK_INTERVAL, DecodeError, DecodeOptions, UntypedPolicy,
 };
@@ -65,11 +66,12 @@ pub const fn is_stale_nan(v: f64) -> bool {
     v.to_bits() == STALE_NAN_BITS
 }
 
-/// Sentinel index (`u32::MAX`) marking an unoccupied hash-table slot.
+/// Sentinel index (`u32::MAX`) marking an unmapped id.
+///
+/// This is the same value as [`super::index::EMPTY_ID`], so a real table entry must never use it.
 const NONE_IDX: u32 = u32::MAX;
 
-/// Multiplicative constant from `rustc-hash` (`FxHasher`).
-const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
+const _: () = assert!(NONE_IDX == super::index::EMPTY_ID);
 
 #[inline]
 const fn metric_type_tag(mt: MetricType) -> u8 {
@@ -87,34 +89,58 @@ const fn metric_type_tag(mt: MetricType) -> u8 {
 
 #[inline]
 fn hash_family_key(name: &[u8], metric_type: MetricType, saw_total_suffix: bool) -> u32 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    let (chunks, remainder) = name.as_chunks::<8>();
-    for chunk in chunks {
-        let word = u64::from_le_bytes(*chunk);
-        hash = (hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
-    }
-    for &b in remainder {
-        hash = (hash.rotate_left(5) ^ u64::from(b)).wrapping_mul(FX_SEED);
-    }
     let tag = (u64::from(metric_type_tag(metric_type)) << 1) | u64::from(saw_total_suffix);
-    hash = (hash.rotate_left(5) ^ tag).wrapping_mul(FX_SEED);
-    hash ^= hash >> 32;
-    hash = hash.wrapping_mul(FX_SEED);
-    (hash ^ (hash >> 32)) as u32
+    fingerprint_word(hash_bytes_state(name), tag)
 }
 
 #[inline]
 const fn hash_series_with_attr_hash(family_idx: u32, kind: DpKind, attr_hash: u64) -> u32 {
     let word = ((family_idx as u64) << 8) | (kind as u64);
-    let mut hash = (attr_hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
-    hash ^= hash >> 32;
-    hash = hash.wrapping_mul(FX_SEED);
-    (hash ^ (hash >> 32)) as u32
+    fingerprint_word(attr_hash, word)
 }
 
 #[inline]
-const fn fold_u64_hash(hash: u64) -> u32 {
-    (hash ^ (hash >> 32)) as u32
+fn family_key_eq(
+    families: &[TrackedFamily],
+    family_bytes: &[u8],
+    idx: u32,
+    metric_type: MetricType,
+    saw_total_suffix: bool,
+    name: &[u8],
+) -> bool {
+    let fam = families[idx as usize];
+    fam.metric_type == metric_type
+        && fam.saw_total_suffix == saw_total_suffix
+        && &family_bytes[fam.name_start as usize..fam.name_end as usize] == name
+}
+
+#[inline]
+fn attr_set_eq(
+    attr_sets: &[AttrSetEntry],
+    series_attrs: &[(u32, u32)],
+    id: u32,
+    attrs: &[(u32, u32)],
+) -> bool {
+    let entry = attr_sets[id as usize];
+    let start = entry.start as usize;
+    let end = start + entry.len as usize;
+    series_attrs[start..end] == attrs[..]
+}
+
+#[inline]
+fn series_eq(
+    series: &[TrackedSeries],
+    attr_sets: &[AttrSetEntry],
+    series_attrs: &[(u32, u32)],
+    idx: u32,
+    family_idx: u32,
+    kind: DpKind,
+    attrs: &[(u32, u32)],
+) -> bool {
+    let tracked = series[idx as usize];
+    tracked.family_idx() == family_idx
+        && tracked.kind() == kind
+        && attr_set_eq(attr_sets, series_attrs, tracked.attr_set_id, attrs)
 }
 
 /// Outcome of a bounded EOF stale-series drain step in [`StalenessTracker::finish_scrape_step`].
@@ -170,21 +196,6 @@ impl SeenState {
     }
 }
 
-#[derive(Clone, Copy)]
-struct FamilyBucket {
-    hash: u32,
-    family_idx: u32,
-}
-
-const _: () = assert!(size_of::<FamilyBucket>() == 8);
-
-impl FamilyBucket {
-    const EMPTY: Self = Self {
-        hash: 0,
-        family_idx: NONE_IDX,
-    };
-}
-
 /// Slice descriptor into [`StalenessTracker::series_attrs`] for a deduplicated label set.
 ///
 /// Many metric families exposed by the same target share identical label sets (for example
@@ -198,36 +209,6 @@ struct AttrSetEntry {
 }
 
 const _: () = assert!(size_of::<AttrSetEntry>() == 8);
-
-#[derive(Clone, Copy)]
-struct AttrSetBucket {
-    hash: u32,
-    attr_set_id: u32,
-}
-
-const _: () = assert!(size_of::<AttrSetBucket>() == 8);
-
-impl AttrSetBucket {
-    const EMPTY: Self = Self {
-        hash: 0,
-        attr_set_id: NONE_IDX,
-    };
-}
-
-#[derive(Clone, Copy)]
-struct SeriesBucket {
-    hash: u32,
-    series_idx: u32,
-}
-
-const _: () = assert!(size_of::<SeriesBucket>() == 8);
-
-impl SeriesBucket {
-    const EMPTY: Self = Self {
-        hash: 0,
-        series_idx: NONE_IDX,
-    };
-}
 
 #[derive(Clone, Copy)]
 struct TrackedFamily {
@@ -362,17 +343,17 @@ impl TrackedSeries {
 pub struct StalenessTracker {
     families: Vec<TrackedFamily>,
     family_bytes: Vec<u8>,
-    family_buckets: Vec<FamilyBucket>,
+    family_buckets: IndexTable,
 
     key_interner: StringInterner,
     val_interner: StringInterner,
 
     attr_sets: Vec<AttrSetEntry>,
-    attr_set_buckets: Vec<AttrSetBucket>,
+    attr_set_buckets: IndexTable,
     series_attrs: Vec<(u32, u32)>,
 
     series: Vec<TrackedSeries>,
-    series_buckets: Vec<SeriesBucket>,
+    series_buckets: IndexTable,
 
     batch_key_to_tracker: Vec<u32>,
     batch_val_to_tracker: Vec<u32>,
@@ -406,17 +387,17 @@ impl StalenessTracker {
         Self {
             families: Vec::new(),
             family_bytes: Vec::new(),
-            family_buckets: Vec::new(),
+            family_buckets: IndexTable::new(),
 
             key_interner: StringInterner::new(),
             val_interner: StringInterner::new(),
 
             attr_sets: Vec::new(),
-            attr_set_buckets: Vec::new(),
+            attr_set_buckets: IndexTable::new(),
             series_attrs: Vec::new(),
 
             series: Vec::new(),
-            series_buckets: Vec::new(),
+            series_buckets: IndexTable::new(),
 
             batch_key_to_tracker: Vec::new(),
             batch_val_to_tracker: Vec::new(),
@@ -435,24 +416,21 @@ impl StalenessTracker {
         if families == 0 && series == 0 && attrs == 0 {
             return Self::new();
         }
-        let fam_bucket_cap = bucket_capacity_for_len(families).max(16);
-        let ser_bucket_cap = bucket_capacity_for_len(series).max(16);
         let attr_set_cap = series.min(attrs.max(1));
-        let attr_set_bucket_cap = bucket_capacity_for_len(attr_set_cap).max(16);
         Self {
             families: Vec::with_capacity(families),
             family_bytes: Vec::with_capacity(families.saturating_mul(32)),
-            family_buckets: vec![FamilyBucket::EMPTY; fam_bucket_cap],
+            family_buckets: IndexTable::with_capacity_for(families),
 
             key_interner: StringInterner::with_capacity(families.min(64), families * 8),
             val_interner: StringInterner::with_capacity(series.min(256), attrs * 8),
 
             attr_sets: Vec::with_capacity(attr_set_cap),
-            attr_set_buckets: vec![AttrSetBucket::EMPTY; attr_set_bucket_cap],
+            attr_set_buckets: IndexTable::with_capacity_for(attr_set_cap),
             series_attrs: Vec::with_capacity(attrs),
 
             series: Vec::with_capacity(series),
-            series_buckets: vec![SeriesBucket::EMPTY; ser_bucket_cap],
+            series_buckets: IndexTable::with_capacity_for(series),
 
             batch_key_to_tracker: Vec::with_capacity(families.min(64)),
             batch_val_to_tracker: Vec::with_capacity(series.min(256)),
@@ -483,14 +461,14 @@ impl StalenessTracker {
     pub fn clear(&mut self) {
         self.families.clear();
         self.family_bytes.clear();
-        self.family_buckets.fill(FamilyBucket::EMPTY);
+        self.family_buckets.clear();
         self.key_interner.clear();
         self.val_interner.clear();
         self.attr_sets.clear();
-        self.attr_set_buckets.fill(AttrSetBucket::EMPTY);
+        self.attr_set_buckets.clear();
         self.series_attrs.clear();
         self.series.clear();
-        self.series_buckets.fill(SeriesBucket::EMPTY);
+        self.series_buckets.clear();
         self.batch_key_to_tracker.clear();
         self.batch_val_to_tracker.clear();
         self.temp_tracker_attrs.clear();
@@ -504,14 +482,14 @@ impl StalenessTracker {
     pub fn retained_memory_bytes(&self) -> usize {
         self.families.capacity() * size_of::<TrackedFamily>()
             + self.family_bytes.capacity()
-            + self.family_buckets.capacity() * size_of::<FamilyBucket>()
+            + self.family_buckets.retained_memory_bytes()
             + self.key_interner.retained_memory_bytes()
             + self.val_interner.retained_memory_bytes()
             + self.attr_sets.capacity() * size_of::<AttrSetEntry>()
-            + self.attr_set_buckets.capacity() * size_of::<AttrSetBucket>()
+            + self.attr_set_buckets.retained_memory_bytes()
             + self.series_attrs.capacity() * size_of::<(u32, u32)>()
             + self.series.capacity() * size_of::<TrackedSeries>()
-            + self.series_buckets.capacity() * size_of::<SeriesBucket>()
+            + self.series_buckets.retained_memory_bytes()
             + self.batch_key_to_tracker.capacity() * size_of::<u32>()
             + self.batch_val_to_tracker.capacity() * size_of::<u32>()
             + self.temp_tracker_attrs.capacity() * size_of::<(u32, u32)>()
@@ -673,10 +651,8 @@ impl StalenessTracker {
             Vec::with_capacity(self.attr_sets.len().min(active_count));
         let mut next_series_attrs: Vec<(u32, u32)> = Vec::new();
 
-        let ser_bucket_cap = bucket_capacity_for_len(active_count).max(16);
         let mut next_series = Vec::with_capacity(active_count);
-        let mut next_series_buckets = vec![SeriesBucket::EMPTY; ser_bucket_cap];
-        let ser_mask = ser_bucket_cap - 1;
+        let mut next_series_buckets = IndexTable::with_capacity_for(active_count);
 
         for idx in 0..self.series.len() {
             let s = self.series[idx];
@@ -813,47 +789,21 @@ impl StalenessTracker {
             ));
 
             let hash = hash_series_with_attr_hash(new_fam_idx, kind, attr_hash64);
-            let mut slot = (hash as usize) & ser_mask;
-            while next_series_buckets[slot].series_idx != NONE_IDX {
-                slot = (slot + 1) & ser_mask;
-            }
-            next_series_buckets[slot] = SeriesBucket {
-                hash,
-                series_idx: new_series_idx,
-            };
+            next_series_buckets.insert_new(hash, new_series_idx);
         }
 
-        let attr_set_bucket_cap = bucket_capacity_for_len(next_attr_sets.len()).max(16);
-        let attr_set_mask = attr_set_bucket_cap - 1;
-        let mut next_attr_set_buckets = vec![AttrSetBucket::EMPTY; attr_set_bucket_cap];
+        let mut next_attr_set_buckets = IndexTable::with_capacity_for(next_attr_sets.len());
         for (idx, entry) in next_attr_sets.iter().enumerate() {
             let slice =
                 &next_series_attrs[entry.start as usize..(entry.start + entry.len) as usize];
-            let hash = fold_u64_hash(hash_attrs(slice));
-            let mut slot = (hash as usize) & attr_set_mask;
-            while next_attr_set_buckets[slot].attr_set_id != NONE_IDX {
-                slot = (slot + 1) & attr_set_mask;
-            }
-            next_attr_set_buckets[slot] = AttrSetBucket {
-                hash,
-                attr_set_id: idx as u32,
-            };
+            next_attr_set_buckets.insert_new(fold_u64(hash_attrs(slice)), idx as u32);
         }
 
-        let fam_bucket_cap = bucket_capacity_for_len(next_families.len()).max(16);
-        let fam_mask = fam_bucket_cap - 1;
-        let mut next_family_buckets = vec![FamilyBucket::EMPTY; fam_bucket_cap];
+        let mut next_family_buckets = IndexTable::with_capacity_for(next_families.len());
         for (idx, fam) in next_families.iter().enumerate() {
             let name = &next_family_bytes[fam.name_start as usize..fam.name_end as usize];
             let hash = hash_family_key(name, fam.metric_type, fam.saw_total_suffix);
-            let mut slot = (hash as usize) & fam_mask;
-            while next_family_buckets[slot].family_idx != NONE_IDX {
-                slot = (slot + 1) & fam_mask;
-            }
-            next_family_buckets[slot] = FamilyBucket {
-                hash,
-                family_idx: idx as u32,
-            };
+            next_family_buckets.insert_new(hash, idx as u32);
         }
 
         next_families.shrink_to_fit();
@@ -950,42 +900,32 @@ impl StalenessTracker {
             self.temp_tracker_attrs.sort_unstable_by_key(|&(k, _)| k);
         }
 
-        if self.series_buckets.is_empty() {
-            self.series_buckets.resize(16, SeriesBucket::EMPTY);
-        }
+        self.series_buckets.ensure_allocated();
         let attr_hash64 = hash_attrs(&self.temp_tracker_attrs);
         let hash = hash_series_with_attr_hash(fam_idx, kind, attr_hash64);
-        let mask = self.series_buckets.len() - 1;
-        let mut slot = (hash as usize) & mask;
-
         let seen_state = if is_stale {
             SeenState::SeenStale
         } else {
             SeenState::SeenLive
         };
-
-        loop {
-            let bucket = self.series_buckets[slot];
-            if bucket.series_idx == NONE_IDX {
-                break;
+        let probed = {
+            let series = &self.series;
+            let attr_sets = &self.attr_sets;
+            let series_attrs = &self.series_attrs;
+            let attrs = &self.temp_tracker_attrs;
+            self.series_buckets.probe(hash, |idx| {
+                series_eq(series, attr_sets, series_attrs, idx, fam_idx, kind, attrs)
+            })
+        };
+        let slot = match probed {
+            Probe::Hit(idx) => {
+                self.series[idx as usize].set_seen(seen_state);
+                return Ok(());
             }
-            if bucket.hash == hash {
-                let idx = bucket.series_idx as usize;
-                let s = self.series[idx];
-                if s.family_idx() == fam_idx && s.kind() == kind {
-                    let entry = self.attr_sets[s.attr_set_id as usize];
-                    let start = entry.start as usize;
-                    let end = start + entry.len as usize;
-                    if self.series_attrs[start..end] == self.temp_tracker_attrs[..] {
-                        self.series[idx].set_seen(seen_state);
-                        return Ok(());
-                    }
-                }
-            }
-            slot = (slot + 1) & mask;
-        }
+            Probe::Vacant(slot) => slot,
+        };
 
-        let attr_set_id = self.find_or_insert_attr_set(fold_u64_hash(attr_hash64))?;
+        let attr_set_id = self.find_or_insert_attr_set(fold_u64(attr_hash64))?;
 
         let series_idx =
             u32::try_from(self.series.len()).map_err(|_| DecodeError::CapacityOverflow {
@@ -1006,37 +946,24 @@ impl StalenessTracker {
             false,
             seen_state,
         ));
-        self.series_buckets[slot] = SeriesBucket { hash, series_idx };
-
-        if self.series.len() * 10 >= self.series_buckets.len() * 7 {
-            self.rehash_series();
-        }
+        self.series_buckets.insert_at(slot, hash, series_idx);
         Ok(())
     }
 
     #[inline]
     fn find_or_insert_attr_set(&mut self, hash: u32) -> Result<u32, DecodeError> {
-        if self.attr_set_buckets.is_empty() {
-            self.attr_set_buckets.resize(16, AttrSetBucket::EMPTY);
-        }
-        let mask = self.attr_set_buckets.len() - 1;
-        let mut slot = (hash as usize) & mask;
-
-        loop {
-            let bucket = self.attr_set_buckets[slot];
-            if bucket.attr_set_id == NONE_IDX {
-                break;
-            }
-            if bucket.hash == hash {
-                let entry = self.attr_sets[bucket.attr_set_id as usize];
-                let start = entry.start as usize;
-                let end = start + entry.len as usize;
-                if self.series_attrs[start..end] == self.temp_tracker_attrs[..] {
-                    return Ok(bucket.attr_set_id);
-                }
-            }
-            slot = (slot + 1) & mask;
-        }
+        self.attr_set_buckets.ensure_allocated();
+        let probed = {
+            let attr_sets = &self.attr_sets;
+            let series_attrs = &self.series_attrs;
+            let attrs = &self.temp_tracker_attrs;
+            self.attr_set_buckets
+                .probe(hash, |id| attr_set_eq(attr_sets, series_attrs, id, attrs))
+        };
+        let slot = match probed {
+            Probe::Hit(id) => return Ok(id),
+            Probe::Vacant(slot) => slot,
+        };
 
         let attr_start =
             u32::try_from(self.series_attrs.len()).map_err(|_| DecodeError::CapacityOverflow {
@@ -1067,11 +994,7 @@ impl StalenessTracker {
             start: attr_start,
             len: attr_len,
         });
-        self.attr_set_buckets[slot] = AttrSetBucket { hash, attr_set_id };
-
-        if self.attr_sets.len() * 10 >= self.attr_set_buckets.len() * 7 {
-            self.rehash_attr_sets();
-        }
+        self.attr_set_buckets.insert_at(slot, hash, attr_set_id);
         Ok(attr_set_id)
     }
 
@@ -1099,28 +1022,25 @@ impl StalenessTracker {
             return Ok(());
         }
         let hash = hash_family_key(name, metric_type, saw_total_suffix);
-        let mask = self.family_buckets.len() - 1;
-        let mut slot = (hash as usize) & mask;
-
-        loop {
-            let bucket = self.family_buckets[slot];
-            if bucket.family_idx == NONE_IDX {
-                return Ok(());
-            }
-            if bucket.hash == hash {
-                let idx = bucket.family_idx as usize;
-                let fam = self.families[idx];
-                if fam.metric_type == metric_type
-                    && fam.saw_total_suffix == saw_total_suffix
-                    && &self.family_bytes[fam.name_start as usize..fam.name_end as usize] == name
-                {
-                    self.update_existing_family(idx, current_family)?;
-                    current_family.tracker_family_idx = Some(bucket.family_idx);
-                    return Ok(());
-                }
-            }
-            slot = (slot + 1) & mask;
+        let hit = {
+            let families = &self.families;
+            let family_bytes = &self.family_bytes;
+            self.family_buckets.find(hash, |idx| {
+                family_key_eq(
+                    families,
+                    family_bytes,
+                    idx,
+                    metric_type,
+                    saw_total_suffix,
+                    name,
+                )
+            })
+        };
+        if let Some(idx) = hit {
+            self.update_existing_family(idx as usize, current_family)?;
+            current_family.tracker_family_idx = Some(idx);
         }
+        Ok(())
     }
 
     #[inline]
@@ -1138,32 +1058,30 @@ impl StalenessTracker {
             return Ok(idx);
         }
 
-        if self.family_buckets.is_empty() {
-            self.family_buckets.resize(16, FamilyBucket::EMPTY);
-        }
+        self.family_buckets.ensure_allocated();
         let hash = hash_family_key(name, metric_type, saw_total_suffix);
-        let mask = self.family_buckets.len() - 1;
-        let mut slot = (hash as usize) & mask;
-
-        loop {
-            let bucket = self.family_buckets[slot];
-            if bucket.family_idx == NONE_IDX {
-                break;
+        let probed = {
+            let families = &self.families;
+            let family_bytes = &self.family_bytes;
+            self.family_buckets.probe(hash, |idx| {
+                family_key_eq(
+                    families,
+                    family_bytes,
+                    idx,
+                    metric_type,
+                    saw_total_suffix,
+                    name,
+                )
+            })
+        };
+        let slot = match probed {
+            Probe::Hit(idx) => {
+                self.update_existing_family(idx as usize, current_family)?;
+                current_family.tracker_family_idx = Some(idx);
+                return Ok(idx);
             }
-            if bucket.hash == hash {
-                let idx = bucket.family_idx as usize;
-                let fam = self.families[idx];
-                if fam.metric_type == metric_type
-                    && fam.saw_total_suffix == saw_total_suffix
-                    && &self.family_bytes[fam.name_start as usize..fam.name_end as usize] == name
-                {
-                    self.update_existing_family(idx, current_family)?;
-                    current_family.tracker_family_idx = Some(bucket.family_idx);
-                    return Ok(bucket.family_idx);
-                }
-            }
-            slot = (slot + 1) & mask;
-        }
+            Probe::Vacant(slot) => slot,
+        };
 
         let (name_start, name_end) = self.append_family_bytes(name)?;
         let (help_start, help_end) = if current_family.has_help {
@@ -1209,11 +1127,7 @@ impl StalenessTracker {
             has_pending_meta: true,
             current_batch_id: current_family.batch_id,
         });
-        self.family_buckets[slot] = FamilyBucket { hash, family_idx };
-
-        if self.families.len() * 10 >= self.family_buckets.len() * 7 {
-            self.rehash_families();
-        }
+        self.family_buckets.insert_at(slot, hash, family_idx);
         current_family.tracker_family_idx = Some(family_idx);
         Ok(family_idx)
     }
@@ -1275,60 +1189,6 @@ impl StalenessTracker {
         })?;
         self.family_bytes.extend_from_slice(slice);
         Ok((start, end))
-    }
-
-    #[cold]
-    fn rehash_families(&mut self) {
-        let new_cap = (self.family_buckets.len() * 2).max(16);
-        let mask = new_cap - 1;
-        let mut next_buckets = vec![FamilyBucket::EMPTY; new_cap];
-        for &bucket in &self.family_buckets {
-            if bucket.family_idx == NONE_IDX {
-                continue;
-            }
-            let mut slot = (bucket.hash as usize) & mask;
-            while next_buckets[slot].family_idx != NONE_IDX {
-                slot = (slot + 1) & mask;
-            }
-            next_buckets[slot] = bucket;
-        }
-        self.family_buckets = next_buckets;
-    }
-
-    #[cold]
-    fn rehash_attr_sets(&mut self) {
-        let new_cap = (self.attr_set_buckets.len() * 2).max(16);
-        let mask = new_cap - 1;
-        let mut next_buckets = vec![AttrSetBucket::EMPTY; new_cap];
-        for &bucket in &self.attr_set_buckets {
-            if bucket.attr_set_id == NONE_IDX {
-                continue;
-            }
-            let mut slot = (bucket.hash as usize) & mask;
-            while next_buckets[slot].attr_set_id != NONE_IDX {
-                slot = (slot + 1) & mask;
-            }
-            next_buckets[slot] = bucket;
-        }
-        self.attr_set_buckets = next_buckets;
-    }
-
-    #[cold]
-    fn rehash_series(&mut self) {
-        let new_cap = (self.series_buckets.len() * 2).max(16);
-        let mask = new_cap - 1;
-        let mut next_buckets = vec![SeriesBucket::EMPTY; new_cap];
-        for &bucket in &self.series_buckets {
-            if bucket.series_idx == NONE_IDX {
-                continue;
-            }
-            let mut slot = (bucket.hash as usize) & mask;
-            while next_buckets[slot].series_idx != NONE_IDX {
-                slot = (slot + 1) & mask;
-            }
-            next_buckets[slot] = bucket;
-        }
-        self.series_buckets = next_buckets;
     }
 
     /// Emits stale data points for all previously active series that were not observed during the
