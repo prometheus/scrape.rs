@@ -40,5 +40,9 @@ name = "scrape"
 harness = false
 required-features = ["arrow"]
 
+[[bench]]
+name = "schedule"
+harness = false
+
 [lints]
 workspace = true
