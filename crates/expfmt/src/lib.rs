@@ -29,5 +29,7 @@ pub mod protobuf;
 #[cfg(feature = "__bench")]
 #[doc(hidden)]
 pub mod __bench {
-    pub use crate::parse::{Entry, LabelsBuffer, OpenMetrics2Parser, OpenMetricsParser, Parser};
+    pub use crate::parse::{
+        Entry, LabelsBuffer, OpenMetrics2Parser, OpenMetricsParser, Parser, ProtobufParser,
+    };
 }
