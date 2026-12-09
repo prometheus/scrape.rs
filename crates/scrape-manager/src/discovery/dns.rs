@@ -27,7 +27,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
 use super::{
-    ADDRESS_LABEL, DiscoveryError, LabelSet, TargetGroup, deserialize_null_default, serde_duration,
+    ADDRESS_LABEL, Discoverer, DiscoveryError, LabelSet, RefreshFuture, TargetGroup,
+    deserialize_null_default, serde_duration,
 };
 
 /// Meta label storing the queried record name, matching `dnsNameLabel` in Prometheus `discovery/dns`.
@@ -511,6 +512,14 @@ impl DnsDiscovery {
 
         Err(last_err
             .unwrap_or_else(|| DiscoveryError::Dns("no DNS nameservers configured".to_owned())))
+    }
+}
+
+impl Discoverer for DnsDiscovery {
+    /// Emits one group per configured name, so the source set never shrinks and no removal
+    /// bookkeeping is needed: a name that resolves to nothing already yields an empty group.
+    fn refresh(&mut self) -> RefreshFuture<'_> {
+        Box::pin(DnsDiscovery::refresh(self))
     }
 }
 
