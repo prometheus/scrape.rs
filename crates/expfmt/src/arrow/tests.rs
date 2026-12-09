@@ -577,13 +577,9 @@ fn decodes_prometheus_text_1_0_0_with_utf8_names() {
     }
 
     // Resolving a format only authorizes negotiation; formats without a decoder still report
-    // `UnsupportedFormat`, including OpenMetrics 2.0 until its parser lands.
+    // `UnsupportedFormat`, which OpenMetrics 2.0 does until its parser lands.
     let mut dec = ArrowDecoder::new();
-    for format in [
-        Format::PROTO_DELIM,
-        Format::OPEN_METRICS_2_0_0,
-        Format::OPEN_METRICS_2_0_0_RC,
-    ] {
+    for format in [Format::OPEN_METRICS_2_0_0, Format::OPEN_METRICS_2_0_0_RC] {
         assert!(
             matches!(
                 dec.decode(payload.as_bytes(), &format, &opts),
@@ -592,6 +588,23 @@ fn decodes_prometheus_text_1_0_0_with_utf8_names() {
             "format={format}"
         );
     }
+
+    // Protobuf is dispatched only when the `dto` feature supplies its parser, so negotiating it
+    // gets as far as rejecting this text payload as malformed protobuf; without `dto` it is
+    // still an unsupported format.
+    let proto = dec.decode(payload.as_bytes(), &Format::PROTO_DELIM, &opts);
+    #[cfg(feature = "dto")]
+    assert!(
+        matches!(proto, Err(DecodeError::InvalidProtobuf(_))),
+        "format={}, got {proto:?}",
+        Format::PROTO_DELIM
+    );
+    #[cfg(not(feature = "dto"))]
+    assert!(
+        matches!(proto, Err(DecodeError::UnsupportedFormat(_))),
+        "format={}, got {proto:?}",
+        Format::PROTO_DELIM
+    );
 }
 
 #[test]
