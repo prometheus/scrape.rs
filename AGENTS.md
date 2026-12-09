@@ -80,7 +80,12 @@ When you port Go code:
 
 ## Tests
 
-- Every new branch needs a test that fails when you remove the branch.
+- Every new branch needs a test that fails when you remove the branch. Before you open a PR that changes code under `crates/*/src`, run [`cargo-mutants`](https://mutants.rs/in-diff.html) on your diff for each crate you touched. `mise install` installs it. Fix each surviving mutant, or say in the PR body why it is equivalent. If you cannot run it, say so under `Commands I ran`.
+
+  ```sh
+  git diff --merge-base origin/main > /tmp/mutants.diff
+  cargo mutants --in-diff /tmp/mutants.diff -p <crate> -o /tmp
+  ```
 - Prove each fix with a negative control: the test fails without the change and passes with it.
 
 ## API and dependencies

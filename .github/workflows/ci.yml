@@ -35,6 +35,8 @@ jobs:
           # shim instead of the real `mbx` binary, which fails when Cargo runs
           # cached build scripts from `~/.cargo/registry`.
           add_shims_to_path: false
+          # Skip cargo-mutants, which builds from source and no CI step runs.
+          install_args: rust mr-boxington
 
       # Caches mbx's portable object store rather than the default `target`
       # payload. The `target` payload runs `cargo metadata` in the root
