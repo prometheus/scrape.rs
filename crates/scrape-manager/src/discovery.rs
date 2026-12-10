@@ -14,18 +14,22 @@
 //! Prometheus-compatible target discovery configuration and target group types with 1:1 parity
 //! with `prometheus/prometheus/discovery`.
 
+pub mod discoverer;
 pub mod dns;
 pub mod kubernetes;
+pub mod manager;
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration as StdDuration;
 
+pub use discoverer::{Discoverer, RefreshFuture};
 pub use dns::{DnsDiscovery, DnsRecord, DnsRecordType, DnsSdConfig, ResolvConf};
 pub use kubernetes::{
     KubernetesAttachMetadataConfig, KubernetesNamespaceDiscovery, KubernetesPodDiscovery,
     KubernetesRole, KubernetesSdConfig, KubernetesSelectorConfig,
 };
+pub use manager::{DEFAULT_UPDATE_INTERVAL, DiscoveryManager, DiscoverySink};
 pub use prometheus_relabel::{ADDRESS_LABEL, LabelSet, ValidationScheme};
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};

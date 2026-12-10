@@ -989,8 +989,8 @@ async fn kubernetes_pod_discovery_reqwest_end_to_end() {
     ))
     .unwrap();
 
-    let discovery = KubernetesPodDiscovery::new(cfg).unwrap();
-    let groups = discovery.discover().await.unwrap();
+    let mut discovery = KubernetesPodDiscovery::new(cfg).unwrap();
+    let groups = discovery.refresh().await.unwrap();
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].source, "pod/monitoring/metrics-pod-0");
     assert_eq!(
@@ -1172,7 +1172,7 @@ fn https_mtls_all_namespaces_404_tolerance_and_localset_execution() {
         };
 
         // 1. All-namespaces HTTPS mTLS discovery with attach_metadata.{namespace, job, cronjob}.
-        let all_ns_disc = KubernetesPodDiscovery::new(KubernetesSdConfig {
+        let mut all_ns_disc = KubernetesPodDiscovery::new(KubernetesSdConfig {
             api_server: Some(format!("https://{addr}")),
             role: Some(KubernetesRole::Pod),
             http_client_config: base_http.clone(),
@@ -1186,7 +1186,7 @@ fn https_mtls_all_namespaces_404_tolerance_and_localset_execution() {
         })
         .unwrap();
 
-        let groups = tokio::task::spawn_local(async move { all_ns_disc.discover().await })
+        let groups = tokio::task::spawn_local(async move { all_ns_disc.refresh().await })
             .await
             .unwrap()
             .unwrap();
@@ -1204,7 +1204,7 @@ fn https_mtls_all_namespaces_404_tolerance_and_localset_execution() {
 
         // 2. Multi-namespace HTTPS mTLS discovery where `missing-ns` returns `items: null` for pods
         // and `404 Not Found` for `GET /api/v1/namespaces/missing-ns` without aborting `batch-ns`.
-        let multi_ns_disc = KubernetesPodDiscovery::new(KubernetesSdConfig {
+        let mut multi_ns_disc = KubernetesPodDiscovery::new(KubernetesSdConfig {
             api_server: Some(format!("https://{addr}")),
             role: Some(KubernetesRole::Pod),
             http_client_config: base_http,
@@ -1220,7 +1220,7 @@ fn https_mtls_all_namespaces_404_tolerance_and_localset_execution() {
         })
         .unwrap();
 
-        let multi_groups = tokio::task::spawn_local(async move { multi_ns_disc.discover().await })
+        let multi_groups = tokio::task::spawn_local(async move { multi_ns_disc.refresh().await })
             .await
             .unwrap()
             .unwrap();
@@ -1279,7 +1279,7 @@ async fn kubernetes_pod_discovery_enforces_per_request_timeout() {
     });
 
     // 1. Timeout on `get_json` (`/api/v1/pods`).
-    let stall_pods = KubernetesPodDiscovery::new(KubernetesSdConfig {
+    let mut stall_pods = KubernetesPodDiscovery::new(KubernetesSdConfig {
         api_server: Some(format!("http://{addr}")),
         role: Some(KubernetesRole::Pod),
         ..KubernetesSdConfig::default()
@@ -1287,14 +1287,14 @@ async fn kubernetes_pod_discovery_enforces_per_request_timeout() {
     .unwrap()
     .with_request_timeout(Duration::from_millis(200));
 
-    let err = stall_pods.discover().await.unwrap_err();
+    let err = stall_pods.refresh().await.unwrap_err();
     assert!(
         matches!(&err, DiscoveryError::Http(e) if e.is_timeout() && e.url().map(|u| u.path()) == Some("/api/v1/pods")),
         "expected timeout error on /api/v1/pods, got: {err:?}"
     );
 
     // 2. Timeout on `get_optional_json` (`/api/v1/namespaces/slow-ns`).
-    let stall_ns = KubernetesPodDiscovery::new(KubernetesSdConfig {
+    let mut stall_ns = KubernetesPodDiscovery::new(KubernetesSdConfig {
         api_server: Some(format!("http://{addr}")),
         role: Some(KubernetesRole::Pod),
         namespaces: KubernetesNamespaceDiscovery {
@@ -1310,7 +1310,7 @@ async fn kubernetes_pod_discovery_enforces_per_request_timeout() {
     .unwrap()
     .with_request_timeout(Duration::from_millis(200));
 
-    let err = stall_ns.discover().await.unwrap_err();
+    let err = stall_ns.refresh().await.unwrap_err();
     assert!(
         matches!(&err, DiscoveryError::Http(e) if e.is_timeout() && e.url().map(|u| u.path()) == Some("/api/v1/namespaces/slow-ns")),
         "expected timeout error on /api/v1/namespaces/slow-ns, got: {err:?}"
@@ -1361,7 +1361,7 @@ async fn kubernetes_pod_discovery_follows_list_pagination_and_rejects_cycles() {
         }
     });
 
-    let paginated = KubernetesPodDiscovery::new(KubernetesSdConfig {
+    let mut paginated = KubernetesPodDiscovery::new(KubernetesSdConfig {
         api_server: Some(format!("http://{addr}")),
         role: Some(KubernetesRole::Pod),
         selectors: vec![KubernetesSelectorConfig {
@@ -1376,7 +1376,7 @@ async fn kubernetes_pod_discovery_follows_list_pagination_and_rejects_cycles() {
         ..KubernetesSdConfig::default()
     })
     .unwrap();
-    let groups = paginated.discover().await.unwrap();
+    let groups = paginated.refresh().await.unwrap();
     assert_eq!(groups.len(), 2);
     assert_eq!(groups[0].source, "pod/default/pod-1");
     assert_eq!(
@@ -1389,7 +1389,7 @@ async fn kubernetes_pod_discovery_follows_list_pagination_and_rejects_cycles() {
         Some(&"b".to_owned())
     );
 
-    let cyclic = KubernetesPodDiscovery::new(KubernetesSdConfig {
+    let mut cyclic = KubernetesPodDiscovery::new(KubernetesSdConfig {
         api_server: Some(format!("http://{addr}")),
         role: Some(KubernetesRole::Pod),
         namespaces: KubernetesNamespaceDiscovery {
@@ -1399,7 +1399,7 @@ async fn kubernetes_pod_discovery_follows_list_pagination_and_rejects_cycles() {
         ..KubernetesSdConfig::default()
     })
     .unwrap();
-    let err = cyclic.discover().await.unwrap_err().to_string();
+    let err = cyclic.refresh().await.unwrap_err().to_string();
     assert!(
         err.contains("repeated continue token"),
         "expected cycle error, got: {err}"
@@ -1425,13 +1425,13 @@ async fn discovery_error_redacts_url_password_and_converts_http_config_errors() 
         }
     });
 
-    let disc = KubernetesPodDiscovery::new(KubernetesSdConfig {
+    let mut disc = KubernetesPodDiscovery::new(KubernetesSdConfig {
         api_server: Some(format!("http://prom:top-secret-pw@{addr}")),
         role: Some(KubernetesRole::Pod),
         ..KubernetesSdConfig::default()
     })
     .unwrap();
-    let err = disc.discover().await.unwrap_err();
+    let err = disc.refresh().await.unwrap_err();
     let display = err.to_string();
     let debug = format!("{err:?}");
     assert!(
@@ -1571,26 +1571,23 @@ async fn kubernetes_pod_discovery_http_json_errors_remaining_endpoints_and_with_
         .unwrap()
     };
 
-    let err_403 = make_ns_disc("err-403", false).discover().await.unwrap_err();
+    let err_403 = make_ns_disc("err-403", false).refresh().await.unwrap_err();
     assert!(
         matches!(&err_403, DiscoveryError::Http(e) if e.status() == Some(reqwest::StatusCode::FORBIDDEN))
     );
-    let err_500 = make_ns_disc("err-500", false).discover().await.unwrap_err();
+    let err_500 = make_ns_disc("err-500", false).refresh().await.unwrap_err();
     assert!(
         matches!(&err_500, DiscoveryError::Http(e) if e.status() == Some(reqwest::StatusCode::INTERNAL_SERVER_ERROR))
     );
-    let err_json = make_ns_disc("bad-json", false)
-        .discover()
-        .await
-        .unwrap_err();
+    let err_json = make_ns_disc("bad-json", false).refresh().await.unwrap_err();
     assert!(matches!(err_json, DiscoveryError::Json(_)));
 
-    let err_ns_403 = make_ns_disc("ns-403", true).discover().await.unwrap_err();
+    let err_ns_403 = make_ns_disc("ns-403", true).refresh().await.unwrap_err();
     assert!(
         matches!(&err_ns_403, DiscoveryError::Http(e) if e.status() == Some(reqwest::StatusCode::FORBIDDEN))
     );
     let err_ns_json = make_ns_disc("ns-bad-json", true)
-        .discover()
+        .refresh()
         .await
         .unwrap_err();
     assert!(matches!(err_ns_json, DiscoveryError::Json(_)));
@@ -1618,7 +1615,7 @@ async fn kubernetes_pod_discovery_http_json_errors_remaining_endpoints_and_with_
         )
         .is_err()
     );
-    let all_ns_deploy = KubernetesPodDiscovery::with_client(
+    let mut all_ns_deploy = KubernetesPodDiscovery::with_client(
         KubernetesSdConfig {
             api_server: Some(format!("http://{addr}")),
             role: Some(KubernetesRole::Pod),
@@ -1636,7 +1633,7 @@ async fn kubernetes_pod_discovery_http_json_errors_remaining_endpoints_and_with_
         all_ns_deploy.config().api_server.as_deref(),
         Some(format!("http://{addr}").as_str())
     );
-    let all_groups = all_ns_deploy.discover().await.unwrap();
+    let all_groups = all_ns_deploy.refresh().await.unwrap();
     assert_eq!(all_groups.len(), 1);
     assert_eq!(
         all_groups[0]
@@ -1646,7 +1643,7 @@ async fn kubernetes_pod_discovery_http_json_errors_remaining_endpoints_and_with_
     );
 
     // 3. Multi-namespace deployment + cronjob isolation for identically named ReplicaSets/Jobs.
-    let multi_disc = KubernetesPodDiscovery::new(KubernetesSdConfig {
+    let mut multi_disc = KubernetesPodDiscovery::new(KubernetesSdConfig {
         api_server: Some(format!("http://{addr}")),
         role: Some(KubernetesRole::Pod),
         namespaces: KubernetesNamespaceDiscovery {
@@ -1662,7 +1659,7 @@ async fn kubernetes_pod_discovery_http_json_errors_remaining_endpoints_and_with_
         ..KubernetesSdConfig::default()
     })
     .unwrap();
-    let multi_groups = multi_disc.discover().await.unwrap();
+    let multi_groups = multi_disc.refresh().await.unwrap();
     assert_eq!(multi_groups.len(), 4);
     assert_eq!(
         multi_groups[0]
@@ -1691,7 +1688,7 @@ async fn kubernetes_pod_discovery_http_json_errors_remaining_endpoints_and_with_
 
     // 4. `attach_metadata.job: true, cronjob: false` attaches job name without querying `/jobs`.
     seen_paths.lock().unwrap().clear();
-    let job_only_disc = KubernetesPodDiscovery::new(KubernetesSdConfig {
+    let mut job_only_disc = KubernetesPodDiscovery::new(KubernetesSdConfig {
         api_server: Some(format!("http://{addr}")),
         role: Some(KubernetesRole::Pod),
         namespaces: KubernetesNamespaceDiscovery {
@@ -1706,7 +1703,7 @@ async fn kubernetes_pod_discovery_http_json_errors_remaining_endpoints_and_with_
         ..KubernetesSdConfig::default()
     })
     .unwrap();
-    let job_only_groups = job_only_disc.discover().await.unwrap();
+    let job_only_groups = job_only_disc.refresh().await.unwrap();
     assert_eq!(job_only_groups.len(), 1);
     assert_eq!(
         job_only_groups[0]
@@ -1718,4 +1715,94 @@ async fn kubernetes_pod_discovery_http_json_errors_remaining_endpoints_and_with_
         *seen_paths.lock().unwrap(),
         vec!["/api/v1/namespaces/job-only/pods?resourceVersion=0".to_owned()]
     );
+}
+
+/// A pod that disappears between passes must be reported as a group with no targets, so the
+/// consumer drops it. Prometheus sends the same empty group from its informer in
+/// `discovery/kubernetes/pod.go` when a pod leaves the store.
+#[tokio::test]
+async fn pod_removed_between_refreshes_is_reported_as_an_empty_group() {
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pass = std::sync::Arc::new(AtomicU64::new(0));
+    let server_pass = std::sync::Arc::clone(&pass);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let server_pass = std::sync::Arc::clone(&server_pass);
+            tokio::spawn(async move {
+                if read_http_head(&mut stream).await.is_none() {
+                    return;
+                }
+                // The first pass sees both pods, every later pass only `keeper`.
+                let body = if server_pass.fetch_add(1, Ordering::SeqCst) == 0 {
+                    r#"{"items": [
+                        {"metadata": {"name": "keeper", "namespace": "ns"},
+                         "spec": {"containers": [{"name": "c", "image": "i", "ports": [{"name": "m", "containerPort": 9100, "protocol": "TCP"}]}]},
+                         "status": {"phase": "Running", "podIP": "10.0.0.1"}},
+                        {"metadata": {"name": "goner", "namespace": "ns"},
+                         "spec": {"containers": [{"name": "c", "image": "i", "ports": [{"name": "m", "containerPort": 9100, "protocol": "TCP"}]}]},
+                         "status": {"phase": "Running", "podIP": "10.0.0.2"}}
+                    ]}"#
+                } else {
+                    r#"{"items": [
+                        {"metadata": {"name": "keeper", "namespace": "ns"},
+                         "spec": {"containers": [{"name": "c", "image": "i", "ports": [{"name": "m", "containerPort": 9100, "protocol": "TCP"}]}]},
+                         "status": {"phase": "Running", "podIP": "10.0.0.1"}}
+                    ]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let cfg: KubernetesSdConfig = serde_json::from_str(&format!(
+        r#"{{"api_server": "http://{addr}", "role": "pod",
+             "namespaces": {{"names": ["ns"]}}}}"#
+    ))
+    .unwrap();
+    let mut discovery = KubernetesPodDiscovery::new(cfg).unwrap();
+
+    let first = discovery.refresh().await.unwrap();
+    let mut first_sources: Vec<&str> = first.iter().map(|g| g.source.as_str()).collect();
+    first_sources.sort_unstable();
+    assert_eq!(first_sources, vec!["pod/ns/goner", "pod/ns/keeper"]);
+    assert!(first.iter().all(|g| !g.targets.is_empty()));
+
+    let second = discovery.refresh().await.unwrap();
+    let mut second_sources: Vec<&str> = second.iter().map(|g| g.source.as_str()).collect();
+    second_sources.sort_unstable();
+    assert_eq!(second_sources, vec!["pod/ns/goner", "pod/ns/keeper"]);
+    let goner = second
+        .iter()
+        .find(|g| g.source == "pod/ns/goner")
+        .expect("removed pod must still be reported");
+    assert!(
+        goner.targets.is_empty(),
+        "removed pod must be reported with no targets, got {:?}",
+        goner.targets
+    );
+    assert!(
+        !second
+            .iter()
+            .find(|g| g.source == "pod/ns/keeper")
+            .unwrap()
+            .targets
+            .is_empty()
+    );
+
+    // The removal is reported once: a source already dropped is not re-emitted.
+    let third = discovery.refresh().await.unwrap();
+    let third_sources: Vec<&str> = third.iter().map(|g| g.source.as_str()).collect();
+    assert_eq!(third_sources, vec!["pod/ns/keeper"]);
 }
