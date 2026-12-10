@@ -82,6 +82,29 @@ fn initial_and_unchanged_updates_match_prometheus() {
 }
 
 #[test]
+fn yaml_refresh_parses_only_the_first_document() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("targets.yml");
+    let mut sd = discovery(dir.path(), &["targets.yml"]);
+
+    fs::write(&path, "- targets: [first]\n---\n- targets: [second]\n").unwrap();
+    assert_eq!(refresh_ok(&mut sd), [group(&path, 0, &["first"])]);
+
+    // A bad first document is still an error; don't fall through to the second one.
+    fs::write(&path, "- target: [typo]\n---\n- targets: [second]\n").unwrap();
+    let result = sd.refresh();
+    assert!(result.groups.is_empty());
+    assert!(matches!(
+        result.errors.as_slice(),
+        [(_, DiscoveryError::Yaml(_))]
+    ));
+
+    // An empty first list clears the previous group, even if the next document is malformed.
+    fs::write(&path, "[]\n---\n[\n").unwrap();
+    assert_eq!(refresh_ok(&mut sd), [removed(&path, 0)]);
+}
+
+#[test]
 fn refresh_replaces_sources_and_clears_only_disappeared_indices() {
     let dir = tempdir().unwrap();
     let a = dir.path().join("sd-a.json");

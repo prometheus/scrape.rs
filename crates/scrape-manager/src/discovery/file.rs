@@ -16,6 +16,8 @@
 use std::collections::BTreeMap;
 use std::fs;
 
+use serde::Deserialize;
+
 use super::{DiscoveryError, FileSdConfig, TargetGroup};
 use crate::config::expand_single_dir_glob;
 
@@ -113,7 +115,10 @@ fn read_file(path: &str) -> Result<Vec<TargetGroup>, DiscoveryError> {
     let groups: Option<Vec<TargetGroup>> = if path.ends_with(".json") || path.ends_with(".JSON") {
         serde_json::from_slice(&content)?
     } else {
-        serde_yaml::from_slice(&content)?
+        match serde_yaml::Deserializer::from_slice(&content).next() {
+            Some(doc) => Option::<Vec<TargetGroup>>::deserialize(doc)?,
+            None => None,
+        }
     };
     let mut groups = groups.unwrap_or_default();
     for (i, group) in groups.iter_mut().enumerate() {
