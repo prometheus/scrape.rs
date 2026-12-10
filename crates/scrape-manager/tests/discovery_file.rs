@@ -213,6 +213,48 @@ fn bad_inventories_are_atomic_and_do_not_block_other_files() {
     }
 }
 
+/// The glob pattern matching in `file_sd_configs` is intended to be compatible with Go's `filepath.Glob`
+/// used by Go Prometheus. The Rust implementation must match the behavior of Go's globbing.
+#[test]
+fn file_patterns_match_go_filepath_glob() {
+    let dir = tempdir().unwrap();
+    let rack = dir.path().join("rack1");
+    fs::create_dir(&rack).unwrap();
+    for name in ["node-1.json", "node-10.json", "node-2.json"] {
+        fs::write(rack.join(name), "[{}]").unwrap();
+    }
+
+    let cases: &[(&str, &[&str])] = &[
+        ("rack?/node-?.json", &["node-1.json", "node-2.json"]),
+        ("rack1/node-[1-2].json", &["node-1.json", "node-2.json"]),
+        ("rack1/node-*[^2].json", &["node-1.json", "node-10.json"]),
+    ];
+    for &(pattern, names) in cases {
+        let expected: Vec<_> = names.iter().map(|n| group(&rack.join(n), 0, &[])).collect();
+        assert_eq!(
+            refresh_ok(&mut discovery(dir.path(), &[pattern])),
+            expected,
+            "{pattern}"
+        );
+    }
+
+    let result = discovery(dir.path(), &["rack1/node-[.json"]).refresh();
+    assert!(matches!(
+        result.errors.as_slice(),
+        [(_, DiscoveryError::InvalidConfig(_))]
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn backslash_quotes_glob_metacharacters() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("node-[?]*.json");
+    fs::write(&path, "[{}]").unwrap();
+    let mut sd = discovery(dir.path(), &[r"node-\[\?\]\*.json"]);
+    assert_eq!(refresh_ok(&mut sd), [group(&path, 0, &[])]);
+}
+
 #[test]
 fn a_matched_path_with_a_read_error_is_not_a_deleted_file() {
     let dir = tempdir().unwrap();
