@@ -24,7 +24,8 @@ const FNV_OFFSET_BASIS_64: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME_64: u64 = 0x0000_0100_0000_01b3;
 
 /// Computes the deterministic phase offset in `[0, interval)` for `target`, measured from the
-/// wall-clock multiples of `interval`.
+/// wall-clock multiples of `interval`. Unlike Go's `Target.offset`, this is pure and does not
+/// read the system clock; `ScrapeManager` computes the `(0, interval]` wait delay from it.
 ///
 /// Mirrors Go Prometheus `Target.offset` by hashing `jitter_seed`, the target URL, and sorted
 /// target labels with 64-bit FNV-1a without heap allocations. Identical targets always map to the
