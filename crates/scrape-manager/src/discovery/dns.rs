@@ -516,8 +516,11 @@ impl DnsDiscovery {
 }
 
 impl Discoverer for DnsDiscovery {
-    /// Emits one group per configured name, so the source set never shrinks and no removal
-    /// bookkeeping is needed: a name that resolves to nothing already yields an empty group.
+    /// Needs no removal bookkeeping: the source set is the configured name list, which is fixed
+    /// for the life of the discovery, so it never shrinks. A name that resolves to nothing yields
+    /// an empty group, which clears that source; a name whose lookup failed is omitted from the
+    /// batch, which keeps its previous targets, as the trait's update contract prescribes for a
+    /// partial failure.
     fn refresh(&mut self) -> RefreshFuture<'_> {
         Box::pin(DnsDiscovery::refresh(self))
     }

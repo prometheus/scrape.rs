@@ -33,6 +33,14 @@ pub const DEFAULT_UPDATE_INTERVAL: Duration = Duration::from_secs(5);
 /// Prometheus `discovery.Manager.sender`.
 const MIN_UPDATE_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Shortest interval a provider is polled at, see [`DiscoveryManager::add_provider`].
+///
+/// A zero interval would let a discoverer whose pass completes without yielding spin inside a
+/// single poll of [`DiscoveryManager::run`], starving every other provider and the sink. Go hits
+/// the same wall and refuses outright: `refresh.Discovery.Run` builds a `time.NewTicker(d.interval)`,
+/// which panics on a non-positive duration.
+const MIN_REFRESH_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Identifies one provider's contribution to one scrape job, matching Prometheus `poolKey`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct PoolKey {
@@ -64,10 +72,14 @@ pub trait DiscoverySink {
     /// here applies backpressure: providers keep refreshing, but their results accumulate into
     /// the next call instead of queueing up as separate ones.
     ///
+    /// Groups are borrowed from the manager's own state for the duration of the call, the way
+    /// Prometheus `Manager.allGroups` hands out `*targetgroup.Group` pointers: a target set of any
+    /// size costs no copying per update. Clone the groups a consumer needs to keep past the call.
+    ///
     /// Returning [`ControlFlow::Break`] stops [`DiscoveryManager::run`].
     fn on_targets(
         &self,
-        targets: &BTreeMap<String, Vec<TargetGroup>>,
+        targets: &BTreeMap<String, Vec<&TargetGroup>>,
     ) -> impl Future<Output = ControlFlow<()>>;
 
     /// Receives a failed discovery pass, named by the provider that produced it.
@@ -92,6 +104,16 @@ pub trait DiscoverySink {
 /// - [`DiscoveryManager::run`] drives every provider on one task through [`FuturesUnordered`]
 ///   rather than a goroutine per provider, so it works on `!Send` runtimes.
 ///
+/// # Threading
+///
+/// Neither [`Discoverer`] nor [`DiscoverySink`] carries a `Send` bound, so a `DiscoveryManager`
+/// and the future returned by [`run`](Self::run) are always `!Send`, even when every registered
+/// discoverer and the sink happen to be `Send`. That is deliberate (it is what lets a discoverer
+/// hold `Rc`/`RefCell` state), but it means the manager cannot be handed to `tokio::spawn`. Drive
+/// it from the task that owns it, or from a `tokio::task::LocalSet` on a multi-threaded runtime.
+/// Unlike [`ScrapeManager`](crate::scrape::ScrapeManager), which is generic over its fetcher and
+/// sink and stays `Send` when they are, this restriction is unconditional.
+///
 /// # Example
 ///
 /// ```no_run
@@ -104,7 +126,7 @@ pub trait DiscoverySink {
 /// struct Printer;
 ///
 /// impl DiscoverySink for Printer {
-///     async fn on_targets(&self, targets: &BTreeMap<String, Vec<TargetGroup>>) -> ControlFlow<()> {
+///     async fn on_targets(&self, targets: &BTreeMap<String, Vec<&TargetGroup>>) -> ControlFlow<()> {
 ///         for (job, groups) in targets {
 ///             println!("{job}: {} group(s)", groups.len());
 ///         }
@@ -167,7 +189,8 @@ impl DiscoveryManager {
     /// `refresh.NewDiscovery`. Mechanisms whose configuration carries one (such as
     /// [`DnsSdConfig::refresh_interval`](super::DnsSdConfig::refresh_interval)) should pass that
     /// value; Kubernetes has none in Prometheus because it watches instead of polling, so the
-    /// caller chooses.
+    /// caller chooses. Values below 100ms, including zero, are raised to 100ms: a zero interval
+    /// would busy-loop, and Go rejects it too because `time.NewTicker(0)` panics.
     pub fn add_provider(
         &mut self,
         name: impl Into<String>,
@@ -177,7 +200,7 @@ impl DiscoveryManager {
     ) {
         self.providers.push(Provider {
             name: name.into(),
-            refresh_interval,
+            refresh_interval: refresh_interval.max(MIN_REFRESH_INTERVAL),
             subs: scrape_jobs.into_iter().map(Into::into).collect(),
             discoverer,
         });
@@ -185,8 +208,11 @@ impl DiscoveryManager {
 
     /// Polls every registered provider on its own interval and hands merged target sets to `sink`.
     ///
-    /// Each provider refreshes immediately, then once per `refresh_interval`, matching
-    /// Prometheus `refresh.Discovery.Run`. A failed pass goes to
+    /// Each provider refreshes immediately, then on a fixed `refresh_interval` schedule, matching
+    /// the `time.Ticker` in Prometheus `refresh.Discovery.Run`: the next pass is due one interval
+    /// after the previous one *started*, so a slow pass does not push the following ones back.
+    /// Ticks missed by a pass that overran its interval are skipped rather than fired back to
+    /// back, matching a Go ticker's one-slot channel. A failed pass goes to
     /// [`DiscoverySink::on_refresh_error`] and keeps that provider's previous targets.
     ///
     /// Returns when `sink` returns [`ControlFlow::Break`], or immediately if no providers are
@@ -218,7 +244,15 @@ impl DiscoveryManager {
                 let interval = provider.refresh_interval;
                 let discoverer = &mut provider.discoverer;
                 async move {
+                    // Ticks on a fixed schedule like the `time.Ticker` of
+                    // `refresh.Discovery.Run`, rather than sleeping after each pass, so the
+                    // duration of a pass does not stretch the interval. The first tick is
+                    // immediate. `Skip` drops ticks a long pass ran through, the way a Go
+                    // ticker's one-slot channel does, instead of firing them back to back.
+                    let mut ticker = tokio::time::interval(interval);
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     loop {
+                        ticker.tick().await;
                         match discoverer.refresh().await {
                             Ok(groups) => {
                                 if tx.send((idx, groups)).is_err() {
@@ -227,7 +261,6 @@ impl DiscoveryManager {
                             }
                             Err(err) => sink.on_refresh_error(&name, &err),
                         }
-                        tokio::time::sleep(interval).await;
                     }
                 }
             })
@@ -294,12 +327,16 @@ fn update_group(
 
 /// Merges every provider's targets into one set per scrape job, matching Prometheus
 /// `Manager.allGroups`.
-fn all_groups(
+///
+/// Borrows the groups instead of cloning them, the way `allGroups` appends
+/// `*targetgroup.Group` pointers: the sender can fire ten times a second during churn, and a
+/// large job holds tens of thousands of label maps.
+fn all_groups<'a>(
     names: &[String],
     subs: &[BTreeSet<String>],
-    targets: &BTreeMap<PoolKey, BTreeMap<String, TargetGroup>>,
-) -> BTreeMap<String, Vec<TargetGroup>> {
-    let mut merged: BTreeMap<String, Vec<TargetGroup>> = BTreeMap::new();
+    targets: &'a BTreeMap<PoolKey, BTreeMap<String, TargetGroup>>,
+) -> BTreeMap<String, Vec<&'a TargetGroup>> {
+    let mut merged: BTreeMap<String, Vec<&'a TargetGroup>> = BTreeMap::new();
     for (idx, name) in names.iter().enumerate() {
         for sub in &subs[idx] {
             // Send empty lists for jobs without any targets to make sure consumers drop stale
@@ -310,7 +347,7 @@ fn all_groups(
                 provider: name.clone(),
             };
             if let Some(sources) = targets.get(&key) {
-                job.extend(sources.values().cloned());
+                job.extend(sources.values());
             }
         }
     }
@@ -380,10 +417,32 @@ mod tests {
         }
     }
 
-    fn sources(merged: &BTreeMap<String, Vec<TargetGroup>>, job: &str) -> Vec<String> {
-        let mut out: Vec<String> = merged[job].iter().map(|g| g.source.clone()).collect();
+    /// Generic over the group type so it reads both the borrowed groups [`all_groups`] returns
+    /// and the owned copies [`Recorder`] keeps.
+    fn sources<G: std::borrow::Borrow<TargetGroup>>(
+        merged: &BTreeMap<String, Vec<G>>,
+        job: &str,
+    ) -> Vec<String> {
+        let mut out: Vec<String> = merged[job]
+            .iter()
+            .map(|g| g.borrow().source.clone())
+            .collect();
         out.sort();
         out
+    }
+
+    /// Clones the borrowed target sets handed to [`DiscoverySink::on_targets`], for sinks that
+    /// keep them past the call.
+    fn owned(targets: &BTreeMap<String, Vec<&TargetGroup>>) -> BTreeMap<String, Vec<TargetGroup>> {
+        targets
+            .iter()
+            .map(|(job, groups)| {
+                (
+                    job.clone(),
+                    groups.iter().map(|g| (*g).clone()).collect::<Vec<_>>(),
+                )
+            })
+            .collect()
     }
 
     #[test]
@@ -510,6 +569,68 @@ mod tests {
         assert_eq!(sources(&merged, "job_b"), ["g1"]);
     }
 
+    /// Adversarial input: one job holding 40k targets, merged on every send.
+    #[test]
+    fn merging_a_large_target_set_visits_each_group_once() {
+        const SOURCES: usize = 400;
+        const TARGETS_PER_SOURCE: usize = 100;
+
+        let big: Vec<TargetGroup> = (0..SOURCES)
+            .map(|s| {
+                let instances: Vec<String> = (0..TARGETS_PER_SOURCE)
+                    .map(|t| format!("10.0.{s}.{t}:9100"))
+                    .collect();
+                let refs: Vec<&str> = instances.iter().map(String::as_str).collect();
+                group(&format!("src{s}"), &refs)
+            })
+            .collect();
+
+        let mut targets = BTreeMap::new();
+        update_group(&mut targets, key("job_a", "big"), &big);
+        update_group(&mut targets, key("job_b", "big"), &big);
+        update_group(
+            &mut targets,
+            key("job_a", "small"),
+            &[group("small_g", &["1"])],
+        );
+
+        let merged = all_groups(
+            &["big".to_owned(), "small".to_owned()],
+            &[
+                BTreeSet::from(["job_a".to_owned(), "job_b".to_owned()]),
+                BTreeSet::from(["job_a".to_owned()]),
+            ],
+            &targets,
+        );
+
+        assert_eq!(merged["job_a"].len(), SOURCES + 1);
+        assert_eq!(merged["job_b"].len(), SOURCES);
+        let total: usize = merged["job_a"].iter().map(|g| g.targets.len()).sum();
+        assert_eq!(total, SOURCES * TARGETS_PER_SOURCE + 1);
+    }
+
+    #[test]
+    fn a_zero_refresh_interval_is_raised_to_the_minimum() {
+        let mut manager = DiscoveryManager::new();
+        // A zero interval would let a discoverer backed by a ready future loop forever inside a
+        // single poll of `run`: nothing in the provider's loop yields, so no other provider ever
+        // refreshes and no update is ever sent.
+        manager.add_provider("zero", ["job"], Duration::ZERO, Scripted::new(vec![]));
+        manager.add_provider(
+            "slow",
+            ["job"],
+            Duration::from_secs(30),
+            Scripted::new(vec![]),
+        );
+
+        assert_eq!(manager.providers[0].refresh_interval, MIN_REFRESH_INTERVAL);
+        assert_eq!(
+            manager.providers[1].refresh_interval,
+            Duration::from_secs(30),
+            "an interval above the minimum must be left alone"
+        );
+    }
+
     #[test]
     fn backoff_grows_to_the_update_interval_and_resets() {
         let mut backoff = Backoff::new(Duration::from_secs(5));
@@ -555,9 +676,9 @@ mod tests {
     impl DiscoverySink for Recorder {
         async fn on_targets(
             &self,
-            targets: &BTreeMap<String, Vec<TargetGroup>>,
+            targets: &BTreeMap<String, Vec<&TargetGroup>>,
         ) -> ControlFlow<()> {
-            self.updates.borrow_mut().push(targets.clone());
+            self.updates.borrow_mut().push(owned(targets));
             if self.updates.borrow().len() >= self.stop_after {
                 ControlFlow::Break(())
             } else {
@@ -654,6 +775,41 @@ mod tests {
         );
         assert_eq!(sink.errors.borrow().len(), 1);
         assert!(sink.errors.borrow()[0].starts_with("tp1: "));
+    }
+
+    /// Negative control for the backoff reset in [`DiscoveryManager::run`]: without it, the
+    /// second update waits out the maximum delay the first burst grew the backoff to.
+    ///
+    /// The provider reports at t=0 and again at t=10s, with the default 5s update interval. The
+    /// send wakeups after the first update fall at 0.25s, 0.475s, 0.81s, 1.32s, 2.08s, 3.22s,
+    /// 4.93s and 7.49s. The wakeup at 7.49s is the first one more than an interval after the
+    /// last send, so it resets the backoff and the manager then polls every 100ms, catching the
+    /// second update at ~10.1s. Without the reset the following wakeup is at 11.33s.
+    #[tokio::test(start_paused = true)]
+    async fn run_resets_the_backoff_after_an_idle_period() {
+        let mut manager = DiscoveryManager::new();
+        manager.add_provider(
+            "tp1",
+            ["job"],
+            Duration::from_secs(10),
+            Scripted::new(vec![
+                Ok(vec![group("g1", &["1"])]),
+                Ok(vec![group("g2", &["2"])]),
+            ]),
+        );
+
+        let sink = Recorder::new(2);
+        let started = Instant::now();
+        manager.run(&sink).await;
+
+        let updates = sink.updates.borrow();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(sources(&updates[1], "job"), ["g1", "g2"]);
+        assert!(
+            started.elapsed() < Duration::from_millis(10_500),
+            "an update after an idle period must not wait out the grown backoff, took {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test(start_paused = true)]

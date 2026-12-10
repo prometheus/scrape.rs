@@ -39,6 +39,20 @@ fn sources(merged: &BTreeMap<String, Vec<TargetGroup>>, job: &str) -> Vec<String
     out
 }
 
+/// Clones the borrowed target sets handed to [`DiscoverySink::on_targets`], the way a sink that
+/// keeps them past the call has to.
+fn owned(targets: &BTreeMap<String, Vec<&TargetGroup>>) -> BTreeMap<String, Vec<TargetGroup>> {
+    targets
+        .iter()
+        .map(|(job, groups)| {
+            (
+                job.clone(),
+                groups.iter().map(|g| (*g).clone()).collect::<Vec<_>>(),
+            )
+        })
+        .collect()
+}
+
 /// A discovery mechanism defined outside the crate, proving [`Discoverer`] is implementable and
 /// dyn-compatible from downstream code.
 struct StaticDiscoverer {
@@ -79,8 +93,8 @@ impl Collector {
 }
 
 impl DiscoverySink for Collector {
-    async fn on_targets(&self, targets: &BTreeMap<String, Vec<TargetGroup>>) -> ControlFlow<()> {
-        self.updates.borrow_mut().push(targets.clone());
+    async fn on_targets(&self, targets: &BTreeMap<String, Vec<&TargetGroup>>) -> ControlFlow<()> {
+        self.updates.borrow_mut().push(owned(targets));
         if self.updates.borrow().len() >= self.stop_after {
             ControlFlow::Break(())
         } else {
