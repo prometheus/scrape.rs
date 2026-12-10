@@ -14,8 +14,8 @@
 //! Sample-by-sample access to varint length-delimited Prometheus `MetricFamily` messages.
 //! Enable this module with `features = ["dto"]`; Arrow is not required.
 
-pub use crate::parse::{CounterResetHint, Histogram, HistogramRef, Span};
 use crate::parse::{Entry, ParseError, Parser, ProtobufParser};
+pub use crate::samples::{CounterResetHint, Histogram, HistogramRef, SampleValue, Span};
 
 /// An error decoding a delimited protobuf scrape.
 #[derive(Debug, thiserror::Error)]
@@ -92,13 +92,4 @@ impl Sample<'_> {
     pub fn labels(&self) -> impl Iterator<Item = (&str, &str)> {
         self.parser.sample_labels()
     }
-}
-
-/// A sample value, keeping integer and float native histograms distinct.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum SampleValue<'sample> {
-    /// Ordinary scalar sample.
-    Scalar(f64),
-    /// Native histogram. Integer buckets are deltas; float buckets are absolute counts.
-    Histogram(HistogramRef<'sample>),
 }

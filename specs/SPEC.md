@@ -91,6 +91,39 @@ Decoding is split into three chained layers so streaming callers pay zero per-sa
         └─────────────────────────────────────────────────────────┘
 ```
 
+### Public non-Arrow sample cursor
+
+`samples::Samples::new(input, &format)` selects a cursor over a complete buffered
+scrape body. It accepts `Format::TEXT` (0.0.4), `TEXT_1_0_0`, OpenMetrics 0.0.1,
+1.0.0, 2.0.0 and 2.0.0-rc. With `dto`, it also accepts `PROTO_DELIM`; without
+`dto`, protobuf returns `samples::DecodeError::UnsupportedFormat` at construction,
+as do unknown formats, non-delimited protobuf, and unsupported OpenMetrics versions.
+HTTP callers can pass the format returned by `format::resolve_scrape_format`.
+
+`next_sample()` borrows one `samples::Sample` at a time, with a scalar or native
+histogram value, optional millisecond timestamp, and sorted, unescaped labels
+including `__name__`. OpenMetrics seconds are converted by the existing parser;
+text timestamps are already milliseconds. A zero text timestamp remains `Some(0)`;
+protobuf preserves its existing zero-as-absent convention. Native integer and float
+histograms remain distinct through `HistogramRef`, with histogram types available
+from `samples`. Classic text buckets remain scalar samples, while classic protobuf
+histograms retain the existing native custom-bucket conversion.
+
+The cursor skips metadata, exemplars, and typed OpenMetrics 1.0 `_created` lines, and
+does not expose start timestamps. It preserves wire names rather than reversing
+negotiated name escaping, just like Go `textparse` and `ArrowDecoder`. Text labels
+borrow input where possible; the label vector is reused, while escaping and numeric
+label normalization may allocate strings. Protobuf labels and histograms borrow
+parser scratch without copying. Consume or copy borrowed samples before advancing.
+The first malformed-input error is returned once; after either that error or EOF,
+all subsequent calls return `Ok(None)` without attempting resynchronization.
+
+`parse` remains crate-private. No Arrow dependency is required, including without
+default features. The existing `protobuf` API remains available with `dto`, and
+`protobuf::SampleValue` re-exports the shared `samples::SampleValue` type.
+Integration tests project the existing Go differential fixtures to these public
+sample fields and compare labels, timestamps, float bits, and every histogram field.
+
 ### Layer 0: Zero-copy streaming parser
 
 Modeled on Prometheus's [`model/textparse.Parser`](https://github.com/prometheus/prometheus/blob/main/model/textparse/interface.go), the low-level parser advances entry-by-entry over a byte slice. The parser trait and its implementations are internal to the crate. The public `protobuf::ProtobufSamples` adapter (`dto` feature) borrows one scalar or native histogram sample at a time, including float histograms, without Arrow. The cursor returns the first decode error once, then ends. The protobuf parser still decodes one full family at a time:
