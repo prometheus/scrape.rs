@@ -52,6 +52,8 @@ jobs:
 
       - name: Check formatting
         run: mise run fmt-check
+      - name: Check for a single Arrow major version
+        run: mise run arrow-check
       - name: Run clippy
         run: mise run lint
       - name: Run clippy (no default features)
@@ -77,6 +79,44 @@ jobs:
       # stay after otap-test, the last step that reads it.
       - name: Drop the OTAP target tree before the cache export
         run: mbx clean tests/otap-compat
+
+  # The workspace accepts Arrow 59 and 60 and the committed Cargo.lock is on
+  # 59, which the rust job covers. This job rewrites the lockfile to Arrow 60.
+  arrow:
+    name: Rust (Arrow ${{ matrix.arrow }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arrow: ["60.2.0"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        uses: jdx/mise-action@v5
+        with:
+          version: "2026.11.14"
+          add_shims_to_path: false
+      - name: Cache Rust builds
+        uses: jdx/mr-boxington-action@v1
+        with:
+          github-cache-mode: objects
+          isolate-objects-cache: "true"
+      - name: Pin Arrow ${{ matrix.arrow }} in Cargo.lock
+        run: mise run arrow-pin ${{ matrix.arrow }}
+      - name: Check for a single Arrow major version
+        run: mise run arrow-check
+      - name: Run clippy
+        run: mise run lint
+      - name: Run clippy (no default features)
+        run: mise run lint-no-default
+      - name: Run clippy (arrow without dto)
+        run: mise run lint-arrow-no-dto
+      - name: Build (all features)
+        run: mise run build
+      - name: Run tests (all features)
+        run: mise run test
+      - name: Run tests (no default features)
+        run: mise run test-no-default
 
   msrv:
     name: MSRV (1.88)

@@ -40,6 +40,16 @@ mise run otap-lint
 mise run otap-test
 ```
 
+The Arrow crates accept `>=59, <61`, and `Cargo.lock` stays on Arrow 59. If you touch Arrow code,
+also check Arrow 60, then restore the lockfile with `git checkout Cargo.lock`:
+
+```sh
+mise run arrow-pin 60.2.0
+mise run arrow-check
+mise run lint
+mise run test
+```
+
 Do not use Rust language or std features newer than `rust-version` in `Cargo.toml`. The pinned
 toolchain is far newer than the MSRV, so a feature that compiles locally can still break the
 `msrv` CI job.
