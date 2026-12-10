@@ -63,12 +63,45 @@ run = "mbx clippy --locked -p prometheus-expfmt --all-targets --no-default-featu
 # force both trees into one directory.
 [tasks.otap-lint]
 description = "Check the OTAP compatibility suite with Clippy; extra arguments go to cargo"
+depends = ["otap-pin-arrow"]
 usage = 'arg "<cargo_args>" var=#true required=#false help="Extra arguments for cargo clippy"'
 run = 'eval "set -- ${usage_cargo_args:-}"; mbx clippy --manifest-path tests/otap-compat/Cargo.toml --all-targets "$@" -- -D warnings'
 
 [tasks.otap-test]
 description = "Run the OTAP compatibility suite"
+depends = ["otap-pin-arrow"]
 run = "mbx test --manifest-path tests/otap-compat/Cargo.toml"
+
+# A fresh resolve here picks Arrow 60 for prometheus-expfmt next to the Arrow 59
+# that otel-arrow-dfe-pdata needs. Cargo cannot merge the two, so move
+# prometheus-expfmt down to the lowest Arrow in the graph.
+[tasks.otap-pin-arrow]
+description = "Resolve the OTAP compatibility suite to the Arrow version otel-arrow-dfe-pdata uses"
+run = '''
+m=tests/otap-compat/Cargo.toml
+versions="$(cargo tree --manifest-path "$m" -e normal,dev --prefix none --format '{p}' | sed -n -E 's/^arrow-schema v([0-9.]+).*/\1/p' | sort -u -V)"
+[ -n "$versions" ] || { echo "no arrow-schema in the otap-compat graph" >&2; exit 1; }
+low="$(echo "$versions" | head -n 1)"
+high="$(echo "$versions" | tail -n 1)"
+if [ "$low" != "$high" ]; then
+  cargo update --manifest-path "$m" -p "arrow-array@$high" -p "arrow-buffer@$high" -p "arrow-schema@$high" --precise "$low"
+fi
+'''
+
+# Updating arrow-array alone leaves arrow-buffer and arrow-schema on the old
+# major, so all three move together.
+[tasks.arrow-pin]
+description = "Rewrite Cargo.lock to an exact Arrow version, such as 60.2.0; do not commit the result"
+usage = 'arg "<version>" help="Exact Arrow version"'
+run = 'cargo update -p arrow-array -p arrow-buffer -p arrow-schema --precise "${usage_version}"'
+
+[tasks.arrow-check]
+description = "Fail unless Cargo.lock resolves a single Arrow major version"
+run = '''
+majors="$(cargo tree --locked --all-features -e normal,build,dev --prefix none --format '{p}' | sed -n -E 's/^arrow-[a-z-]+ v([0-9]+)\..*/\1/p' | sort -u)"
+echo "Arrow majors: ${majors}"
+test -n "${majors}" && test "$(echo "${majors}" | wc -l)" -eq 1
+'''
 
 [tasks.build-benches]
 description = "Compile benchmarks without running them"
@@ -96,6 +129,7 @@ run = [
 description = "Run every check the CI Rust job runs, in CI order"
 run = [
     "mise run fmt-check",
+    "mise run arrow-check",
     "mise run lint",
     "mise run lint-no-default",
     "mise run lint-arrow-no-dto",

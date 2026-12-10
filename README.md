@@ -60,6 +60,15 @@ Run the workspace unit and fixture test suite:
 mise run test
 ```
 
+The crates accept Arrow 59 and 60 (`>=59, <61`), so a dependent project resolves a single Arrow version for both. `Cargo.lock` stays on Arrow 59. To test against Arrow 60 the way CI does, rewrite the lockfile, run the checks, and then restore it with `git checkout Cargo.lock`:
+
+```sh
+mise run arrow-pin 60.2.0
+mise run arrow-check
+mise run lint
+mise run test
+```
+
 Run the [`otel-arrow-dfe-pdata`](https://github.com/open-telemetry/otel-arrow/tree/main/rust/otap-dataflow/crates/pdata) compatibility test suite, a separate workspace with its own manifest:
 
 ```sh

@@ -18,9 +18,10 @@ repository = "https://github.com/prometheus/scrape.rs"
 prometheus-expfmt = { version = "0.1.0", path = "crates/expfmt", default-features = false }
 prometheus-relabel = { version = "0.1.0", path = "crates/relabel" }
 
-arrow-array = { version = "59", default-features = false }
-arrow-buffer = { version = "59", default-features = false }
-arrow-schema = { version = "59", default-features = false }
+# NOTE: Update the CI `arrow` matrix when you change this range.
+arrow-array = { version = ">=59, <61", default-features = false }
+arrow-buffer = { version = ">=59, <61", default-features = false }
+arrow-schema = { version = ">=59, <61", default-features = false }
 base64 = "0.23"
 benchfmt = { git = "https://github.com/bwplotka/benchfmt.rs" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
