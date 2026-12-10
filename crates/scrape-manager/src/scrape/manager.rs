@@ -696,12 +696,18 @@ impl<F: TargetFetcher> ScrapeManager<F> {
             SchedulingMode::Sequential {
                 schedule: SequentialSchedule::Jittered,
             } => {
-                self.run_jittered(initial_targets, ctrl_rx, 1, exec_one)
+                self.run_jittered(initial_targets, ctrl_rx, 1, exec_one, unix_nanos_now)
                     .await;
             }
             SchedulingMode::Concurrent { max_in_flight, .. } => {
-                self.run_jittered(initial_targets, ctrl_rx, max_in_flight.get(), exec_one)
-                    .await;
+                self.run_jittered(
+                    initial_targets,
+                    ctrl_rx,
+                    max_in_flight.get(),
+                    exec_one,
+                    unix_nanos_now,
+                )
+                .await;
             }
         }
     }
@@ -794,22 +800,26 @@ impl<F: TargetFetcher> ScrapeManager<F> {
         }
     }
 
-    async fn run_jittered<Exec, Fut>(
+    /// `wall_clock` returns the current time in nanoseconds since the Unix epoch. It is a
+    /// parameter so tests can derive it from tokio's paused clock instead of `SystemTime`.
+    async fn run_jittered<Exec, Fut, Wall>(
         &self,
         initial_targets: Vec<ScrapeTarget>,
         mut ctrl_rx: mpsc::UnboundedReceiver<ScrapeCommand>,
         max_in_flight: usize,
         exec_one: Exec,
+        wall_clock: Wall,
     ) where
         Exec: Fn(Arc<ScrapeTarget>) -> Fut,
         Fut: Future<Output = ControlFlow<()>>,
+        Wall: Fn() -> u128,
     {
         let start_now = Instant::now();
         let start_base = start_now
             .checked_add(self.config.initial_delay)
             .unwrap_or(start_now);
         let start_base_unix_nanos =
-            unix_nanos_now().saturating_add(self.config.initial_delay.as_nanos());
+            wall_clock().saturating_add(self.config.initial_delay.as_nanos());
         let mut schedule =
             TargetSchedule::new(self.config.scrape_interval, self.config.jitter_seed);
         schedule.sync_targets(initial_targets, start_base, start_base_unix_nanos);
@@ -848,7 +858,7 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                         Some(ScrapeCommand::UpdateTargets(new_targets)) => {
                             let now = Instant::now();
                             let (base, base_unix_nanos) = if now >= start_base {
-                                (now, unix_nanos_now())
+                                (now, wall_clock())
                             } else {
                                 (start_base, start_base_unix_nanos)
                             };
@@ -877,5 +887,177 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                 }, if next_wake.is_some() => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::scrape::schedule::target_offset;
+
+    const START_WALL_NANOS: u128 = 1_700_000_000_123_456_789;
+    // Tokio rounds timer deadlines up to the next millisecond.
+    const TOLERANCE_NANOS: u128 = 2_000_000;
+    const INTERVAL: Duration = Duration::from_secs(15);
+
+    struct NoopFetcher;
+
+    impl TargetFetcher for NoopFetcher {
+        async fn fetch(
+            &self,
+            _target: &ScrapeTarget,
+            _pool: &BodyBufferPool,
+        ) -> Result<FetchedScrape, ScrapeError> {
+            Err(ScrapeError::InvalidConfig("unused".to_owned()))
+        }
+    }
+
+    fn target(i: u8) -> ScrapeTarget {
+        ScrapeTarget::parse(&format!("http://10.0.0.{i}:9100/metrics")).expect("url")
+    }
+
+    /// Runs `run_jittered` under paused time with a wall clock derived from the virtual clock,
+    /// sending each command at its offset from the start, and returns `(url, wall nanos)` for
+    /// every scrape.
+    async fn run_scenario(
+        config: ScrapeConfig,
+        initial: Vec<ScrapeTarget>,
+        steps: Vec<(Duration, ScrapeCommand)>,
+    ) -> Vec<(String, u128)> {
+        let t0 = Instant::now();
+        let wall = move || START_WALL_NANOS + t0.elapsed().as_nanos();
+        let manager = ScrapeManager::new(config, NoopFetcher).expect("manager");
+        let scrapes = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&scrapes);
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        let driver = async move {
+            for (at, cmd) in steps {
+                sleep_until(t0 + at).await;
+                tx.send(cmd).expect("send command");
+            }
+        };
+        let run = manager.run_jittered(
+            initial,
+            rx,
+            1,
+            move |target| {
+                let log = Arc::clone(&log);
+                async move {
+                    log.lock().unwrap().push((target.url().to_string(), wall()));
+                    ControlFlow::Continue(())
+                }
+            },
+            wall,
+        );
+        tokio::join!(run, driver);
+
+        scrapes.lock().unwrap().clone()
+    }
+
+    fn assert_on_grid(target: &ScrapeTarget, wall: u128) {
+        let interval = INTERVAL.as_nanos();
+        let offset = target_offset(target, INTERVAL, 0).as_nanos();
+        let err = (wall % interval + interval - offset) % interval;
+        assert!(
+            err < TOLERANCE_NANOS,
+            "{} scraped {err}ns off its wall-clock phase",
+            target.url()
+        );
+    }
+
+    fn scrapes_of<'a>(
+        scrapes: &'a [(String, u128)],
+        target: &'a ScrapeTarget,
+    ) -> impl Iterator<Item = u128> + 'a {
+        scrapes
+            .iter()
+            .filter(|(url, _)| url == target.url().as_str())
+            .map(|&(_, wall)| wall)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initial_delay_anchors_first_scrape_to_wall_clock() {
+        let delay = Duration::from_secs(40);
+        let base_wall = START_WALL_NANOS + delay.as_nanos();
+        let initial: Vec<_> = (0..4).map(target).collect();
+        // Added before `initial_delay` elapses, so it must share the delayed base.
+        let early = target(9);
+        let mut all = initial.clone();
+        all.push(early.clone());
+
+        let config = ScrapeConfig::new("job")
+            .with_scrape_interval(INTERVAL)
+            .with_initial_delay(delay);
+        let scrapes = run_scenario(
+            config,
+            initial.clone(),
+            vec![
+                (
+                    Duration::from_secs(5),
+                    ScrapeCommand::UpdateTargets(all.clone()),
+                ),
+                (Duration::from_secs(60), ScrapeCommand::Shutdown),
+            ],
+        )
+        .await;
+
+        for t in &all {
+            let first = scrapes_of(&scrapes, t).next().expect("scraped");
+            assert!(
+                first > base_wall,
+                "{} scraped before initial_delay",
+                t.url()
+            );
+            assert!(
+                first <= base_wall + INTERVAL.as_nanos() + TOLERANCE_NANOS,
+                "{} first scrape is more than one interval after initial_delay",
+                t.url()
+            );
+            assert_on_grid(t, first);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn re_added_idle_target_returns_to_its_wall_clock_grid() {
+        let t = target(1);
+        let dropped_at = Duration::from_secs(20);
+        let readded_at = Duration::from_millis(32_500);
+        let dropped_wall = START_WALL_NANOS + dropped_at.as_nanos();
+        let readded_wall = START_WALL_NANOS + readded_at.as_nanos();
+
+        let config = ScrapeConfig::new("job").with_scrape_interval(INTERVAL);
+        let scrapes = run_scenario(
+            config,
+            vec![t.clone()],
+            vec![
+                (dropped_at, ScrapeCommand::UpdateTargets(Vec::new())),
+                (readded_at, ScrapeCommand::UpdateTargets(vec![t.clone()])),
+                (Duration::from_secs(60), ScrapeCommand::Shutdown),
+            ],
+        )
+        .await;
+
+        let walls: Vec<u128> = scrapes_of(&scrapes, &t).collect();
+        assert!(walls.iter().any(|&w| w <= dropped_wall), "no first scrape");
+        assert!(
+            walls
+                .iter()
+                .all(|&w| w <= dropped_wall || w >= readded_wall),
+            "scraped while dropped: {walls:?}"
+        );
+        for &w in &walls {
+            assert_on_grid(&t, w);
+        }
+
+        let next = walls
+            .iter()
+            .copied()
+            .find(|&w| w > dropped_wall)
+            .expect("scraped after re-add");
+        assert!(next > readded_wall);
+        assert!(next <= readded_wall + INTERVAL.as_nanos() + TOLERANCE_NANOS);
     }
 }
