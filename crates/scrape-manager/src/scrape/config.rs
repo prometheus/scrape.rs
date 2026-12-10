@@ -125,8 +125,9 @@ pub enum SequentialSchedule {
     /// and iterates targets sequentially.
     #[default]
     CycleTick,
-    /// Schedules each target at its deterministic `hash(target) % scrape_interval` offset and
-    /// executes due targets one at a time in due-timestamp order.
+    /// Schedules each target at its deterministic `hash(target) % scrape_interval` offset,
+    /// anchored to wall-clock multiples of `scrape_interval`, and executes due targets one at a
+    /// time in due-timestamp order.
     Jittered,
 }
 
