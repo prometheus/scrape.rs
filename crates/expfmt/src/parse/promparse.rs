@@ -21,7 +21,10 @@ use super::float::{
     FloatBuf, common_openmetrics_float, format_openmetrics_float, parse_go_float,
     parse_go_float_no_underscore,
 };
-use super::promlex::{Lexer, LexerState, Token};
+use super::promlex::{
+    Lexer, LexerState, Token, is_blank, is_label_char, is_label_start, is_name_char, is_name_start,
+    is_plain_lval_char, is_value_char,
+};
 use super::{
     BUCKET_LABEL, Entry, LabelsBuffer, METRIC_NAME_LABEL, MetricType, ParseError, Parser,
     QUANTILE_LABEL,
@@ -404,6 +407,168 @@ impl<'a> PromParser<'a> {
     fn metric_name(&self) -> &'a [u8] {
         self.name.map_or(b"", |span| &self.lexer.input[span])
     }
+
+    /// Single-pass fast path for plain ASCII series lines of the form
+    /// `metric[{k="v",...}] <value>[ <timestamp>]\n`.
+    ///
+    /// Returns `false` without mutating lexer position or parser fields (aside
+    /// from `self.labels`, which the caller clears on fallback) whenever any
+    /// escape, NUL byte, non-ASCII label value, quoted metric name, unusual
+    /// whitespace, missing trailing newline, or syntax error is encountered,
+    /// letting the general lexer produce the exact Go-compatible result or error.
+    fn try_fast_series(&mut self) -> bool {
+        if !self.lexer.is_init() {
+            return false;
+        }
+        let bytes = self.lexer.input;
+        let start = self.lexer.pos;
+        let len = bytes.len();
+        if start >= len || !is_name_start(bytes[start]) {
+            return false;
+        }
+
+        let mut i = start + 1;
+        while i < len && is_name_char(bytes[i]) {
+            i += 1;
+        }
+        let name_end = i;
+
+        let series_end = if i < len && bytes[i] == b'{' {
+            i += 1;
+            loop {
+                if i >= len {
+                    return false;
+                }
+                let b = bytes[i];
+                if b == b'}' {
+                    i += 1;
+                    break;
+                }
+                if !is_label_start(b) {
+                    return false;
+                }
+                let name_start = i;
+                i += 1;
+                while i < len && is_label_char(bytes[i]) {
+                    i += 1;
+                }
+                let lname_end = i;
+                if i + 1 >= len || bytes[i] != b'=' || bytes[i + 1] != b'"' {
+                    return false;
+                }
+                i += 2;
+                let val_start = i;
+                while i < len && is_plain_lval_char(bytes[i]) {
+                    i += 1;
+                }
+                if i >= len || bytes[i] != b'"' {
+                    return false;
+                }
+                let val_end = i;
+                i += 1;
+                self.labels.push(LabelSpan {
+                    name_start,
+                    name_end: lname_end,
+                    val_start,
+                    val_end,
+                });
+                if i >= len {
+                    return false;
+                }
+                match bytes[i] {
+                    b',' => i += 1,
+                    b'}' => {
+                        i += 1;
+                        break;
+                    }
+                    _ => return false,
+                }
+            }
+            i
+        } else {
+            name_end
+        };
+
+        if i >= len || !is_blank(bytes[i]) {
+            return false;
+        }
+        i += 1;
+        while i < len && is_blank(bytes[i]) {
+            i += 1;
+        }
+
+        let val_start = i;
+        while i < len && is_value_char(bytes[i]) {
+            i += 1;
+        }
+        let val_end = i;
+        if val_end == val_start {
+            return false;
+        }
+
+        while i < len && is_blank(bytes[i]) {
+            i += 1;
+        }
+        if i >= len {
+            return false;
+        }
+
+        let timestamp = if bytes[i] == b'\n' {
+            None
+        } else if bytes[i].is_ascii_digit() {
+            let ts_start = i;
+            i += 1;
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let ts_end = i;
+            while i < len && is_blank(bytes[i]) {
+                i += 1;
+            }
+            if i >= len || bytes[i] != b'\n' {
+                return false;
+            }
+            let Some(ts) = parse_timestamp_i64(&bytes[ts_start..ts_end]) else {
+                return false;
+            };
+            Some(ts)
+        } else {
+            return false;
+        };
+
+        let Some(value) = parse_sample_value(&bytes[val_start..val_end]) else {
+            return false;
+        };
+
+        self.series = ByteSpan::new(start, series_end);
+        self.name = Some(ByteSpan::new(start, name_end));
+        self.value = if value.is_nan() {
+            f64::from_bits(NORMAL_NAN)
+        } else {
+            value
+        };
+        self.timestamp = timestamp;
+        self.lexer.token_start = i;
+        self.lexer.pos = i + 1;
+        true
+    }
+    #[cfg(test)]
+    fn next_entry_slow(&mut self) -> Result<Option<Entry>, ParseError> {
+        loop {
+            self.line_start = self.lexer.pos;
+            self.name = None;
+            self.labels.clear();
+            let entry = match self.next_token() {
+                Token::Eof => return Ok(None),
+                Token::Linebreak => continue,
+                kind @ (Token::Help | Token::Type) => self.parse_metadata(kind),
+                Token::Comment => self.parse_comment(),
+                first @ (Token::BraceOpen | Token::MName) => self.parse_series(first),
+                _ => Err(self.unexpected("expected a valid start token")),
+            };
+            return entry.map(Some);
+        }
+    }
 }
 
 impl<'a> Parser<'a> for PromParser<'a> {
@@ -411,6 +576,10 @@ impl<'a> Parser<'a> for PromParser<'a> {
         loop {
             self.line_start = self.lexer.pos;
             self.name = None;
+            self.labels.clear();
+            if self.try_fast_series() {
+                return Ok(Some(Entry::Series));
+            }
             self.labels.clear();
             let entry = match self.next_token() {
                 Token::Eof => return Ok(None),
@@ -941,5 +1110,84 @@ mod tests {
         }
 
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn fast_series_path_matches_general_parser_and_falls_back() {
+        let fast_cases = [
+            "simple_metric 42\n",
+            "with_labels{a=\"1\",b=\"two\"} 3.5\n",
+            "with_ts{env=\"prod\",pod=\"p-0\"} 100 1700000000000\n",
+            "ts_trailing_blanks{a=\"1\"} 1 100 \t \n",
+            "trailing_comma{k=\"v\",} -0.25\n",
+            "empty_braces{} NaN\n",
+            "colon:metric_1{a=\"\"} +Inf 99\n",
+        ];
+        for case in fast_cases {
+            let mut fast = PromParser::new(case.as_bytes());
+            assert!(fast.try_fast_series(), "expected fast path for {case:?}");
+            let mut general = PromParser::new(case.as_bytes());
+            let entry = general.next_entry_slow().unwrap();
+            assert_eq!(entry, Some(Entry::Series), "{case:?}");
+            let (fs, fts, fv) = fast.series();
+            let (gs, gts, gv) = general.series();
+            assert_eq!((fs, fts, fv.to_bits()), (gs, gts, gv.to_bits()), "{case:?}");
+            assert_eq!(fast.pos(), general.pos(), "{case:?}");
+            assert_eq!(fast.name_offset(), general.name_offset(), "{case:?}");
+            let mut fast_labels = LabelsBuffer::new();
+            let mut general_labels = LabelsBuffer::new();
+            fast.labels(&mut fast_labels);
+            general.labels(&mut general_labels);
+            let fl: Vec<_> = fast_labels
+                .iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            let gl: Vec<_> = general_labels
+                .iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            assert_eq!(fl, gl, "{case:?}");
+        }
+
+        // Cases that must bail out cleanly without mutating lexer position so the general
+        // parser handles escapes, UTF-8, NULs, quoted names, EOF without newline, and errors.
+        let fallback_cases: &[&[u8]] = &[
+            b"escaped{a=\"x\\\"y\"} 1\n",
+            "utf8{a=\"héllo\"} 1\n".as_bytes(),
+            b"nul{a=\"x\0y\"} 1\n",
+            b"{\"quoted.metric\",a=\"1\"} 1\n",
+            b"no_newline{a=\"1\"} 1",
+            b"spaces_around_eq{a = \"1\"} 1\n",
+            b"no_space{a=\"1\"}1\n",
+            b"no_comma{a=\"1\" b=\"2\"} 1\n",
+            b"missing_val{a=\"1\"} \n",
+            b"unterminated{a=\"1\"",
+            b"bad_val{a=\"1\"} 1_000\n",
+            b"ts_overflow{a=\"1\"} 1 99999999999999999999\n",
+            b"ts_garbage{a=\"1\"} 1 123abc\n",
+            b"trailing_junk{a=\"1\"} 1 foo\n",
+            b"  leading_space 1\n",
+            b"# comment\n",
+        ];
+        for &case in fallback_cases {
+            let mut p = PromParser::new(case);
+            assert!(
+                !p.try_fast_series(),
+                "expected fallback for {:?}",
+                String::from_utf8_lossy(case)
+            );
+            assert_eq!(p.pos(), 0, "fallback must not advance lexer pos");
+
+            // Full `next_entry()` after fallback must match the general parser (including errors).
+            let mut full = PromParser::new(case);
+            let mut slow = PromParser::new(case);
+            assert_eq!(
+                full.next_entry(),
+                slow.next_entry_slow(),
+                "fallback result mismatch for {:?}",
+                String::from_utf8_lossy(case)
+            );
+            assert_eq!(full.pos(), slow.pos());
+        }
     }
 }
