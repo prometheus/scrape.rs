@@ -338,6 +338,13 @@ impl Format {
         }
     }
 
+    /// Returns the parsed `version` parameter of the media type, distinguishing an absent
+    /// parameter (`Ok(None)`) from a malformed media type (`Err`).
+    pub(crate) fn parsed_version(&self) -> Result<Option<Cow<'_, str>>, &'static str> {
+        let (_, mut params) = parse_media_type_detailed(&self.0)?;
+        Ok(params.remove(VERSION_KEY))
+    }
+
     /// Returns whether this format is OpenMetrics 2.0 (`2.0.0` or `2.0.0-rc`).
     #[must_use]
     pub fn is_open_metrics_2_0(&self) -> bool {

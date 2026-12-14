@@ -446,6 +446,16 @@ impl<'a> ProtobufParser<'a> {
         })
     }
 
+    /// Label indices of the current sample in sorted name order.
+    pub(crate) fn sample_label_order(&self) -> &[usize] {
+        &self.label_order
+    }
+
+    /// Label at a raw insertion-order `index` from [`Self::sample_label_order`].
+    pub(crate) fn sample_label_at(&self, index: usize) -> (&str, &str) {
+        self.label_at(index)
+    }
+
     fn label_count(&self) -> usize {
         1 + self.metric.label.len() + usize::from(self.magic_label.is_some())
     }

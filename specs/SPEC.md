@@ -109,12 +109,19 @@ histograms remain distinct through `HistogramRef`, with histogram types availabl
 from `samples`. Classic text buckets remain scalar samples, while classic protobuf
 histograms retain the existing native custom-bucket conversion.
 
+Samples follow raw `textparse` semantics rather than scrape-level validation:
+duplicate label names and empty label values are preserved (with unspecified tie
+order among duplicate text labels), and protobuf native histograms do not run full
+`Histogram.Validate` beyond wire and NHCB consistency checks.
+
 The cursor skips metadata, exemplars, and typed OpenMetrics 1.0 `_created` lines, and
 does not expose start timestamps. It preserves wire names rather than reversing
 negotiated name escaping, just like Go `textparse` and `ArrowDecoder`. Text labels
-borrow input where possible; the label vector is reused, while escaping and numeric
-label normalization may allocate strings. Protobuf labels and histograms borrow
-parser scratch without copying. Consume or copy borrowed samples before advancing.
+borrow input where possible; the label vector is reused, while escaping, numeric
+label normalization, and OpenMetrics 2.0 exploded composite names may allocate
+strings. Protobuf labels and native histograms (OpenMetrics 2.0 and protobuf) borrow
+parser scratch without copying; `Sample::labels()` returns an exact-size fused
+iterator. Consume or copy borrowed samples before advancing.
 The first malformed-input error is returned once; after either that error or EOF,
 all subsequent calls return `Ok(None)` without attempting resynchronization.
 

@@ -237,15 +237,47 @@ fn accepts_resolved_scrape_formats() {
     use prometheus_expfmt::format::resolve_scrape_format;
 
     for header in [
+        "text/plain",
         "text/plain; version=0.0.4",
         "text/plain; version=1.0.0; escaping=allow-utf-8",
         "application/openmetrics-text; version=0.0.1",
         "application/openmetrics-text; version=1.0.0",
+        "application/openmetrics-text; version=2.0.0-rc",
         "application/openmetrics-text; version=2.0.0",
     ] {
         let resolved = resolve_scrape_format(Some(header), None, true).unwrap();
         assert!(resolved.warning.is_none());
         let mut samples = Samples::new(b"up 1\n# EOF\n", &resolved.format).unwrap();
+        assert_eq!(
+            samples.next_sample().unwrap().unwrap().value,
+            SampleValue::Scalar(1.0)
+        );
+        assert_fused(&mut samples);
+    }
+
+    #[cfg(feature = "dto")]
+    {
+        use prometheus_expfmt::dto;
+        use prost::Message;
+
+        let resolved = resolve_scrape_format(
+            Some("application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited"),
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(resolved.warning.is_none());
+        let payload = dto::MetricFamily {
+            name: "up".to_owned(),
+            r#type: dto::MetricType::Gauge as i32,
+            metric: vec![dto::Metric {
+                gauge: Some(dto::Gauge { value: 1.0 }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode_length_delimited_to_vec();
+        let mut samples = Samples::new(&payload, &resolved.format).unwrap();
         assert_eq!(
             samples.next_sample().unwrap().unwrap().value,
             SampleValue::Scalar(1.0)
@@ -558,8 +590,8 @@ fn classic_text_histograms_remain_scalar_samples() {
             assert_eq!(sample.timestamp_ms, None);
             let mut labels = vec![("__name__", name)];
             if let Some(bound) = bound {
-                // OM2 preserves bounds on individual scalar bucket lines; its
-                // composite histogram syntax formats bounds separately.
+                // In OM2, `duration_seconds_bucket` does not match `# TYPE duration_seconds`,
+                // so the parser resets the family type to unknown and skips `le` float normalization.
                 let bound = if bound == "1.0" && format.is_open_metrics_2_0() {
                     "1"
                 } else {
@@ -641,17 +673,305 @@ fn unsupported_formats_fail_at_construction() {
         Format::PROTO_COMPACT,
         Format::new("application/json"),
         Format::new("text/plain; version=9.9.9"),
+        Format::new("application/openmetrics-text; version=1.0.0"),
         Format::new("application/openmetrics-text; version=9.9.9; charset=utf-8"),
+        Format::new("application/openmetrics-text; version=\"\"; charset=utf-8"),
+        Format::new("application/openmetrics-text; version=2.0.0; charset=utf-8; ;"),
+        Format::new("application/openmetrics-text; version=9.9.9; charset=utf-8; bad"),
+        Format::new("application/openmetrics-text; version=\"2.0.0\\;bad\"; charset=utf-8"),
         Format::new("application/vnd.google.protobuf; proto=other.Message; encoding=delimited"),
     ] {
         // Invalid input must not turn a format error into a decode error.
-        assert!(
-            matches!(
-                Samples::new(b"invalid", &format),
-                Err(DecodeError::UnsupportedFormat(_))
-            ),
+        let err = Samples::new(b"invalid", &format).unwrap_err();
+        assert_eq!(
+            err,
+            DecodeError::UnsupportedFormat(format.as_str().to_owned()),
             "{format}"
         );
+    }
+}
+
+#[test]
+fn quoted_openmetrics2_version_dispatches_to_openmetrics2() {
+    let format = Format::new("application/openmetrics-text; version=\"2.0.0\"; charset=utf-8");
+    let input = b"# TYPE requests_total counter\nrequests_total 42 1.25 st@0.5\n# EOF\n";
+    let mut samples = Samples::new(input, &format).unwrap();
+    let sample = samples.next_sample().unwrap().unwrap();
+    assert_eq!(sample.value, SampleValue::Scalar(42.0));
+    assert_eq!(sample.timestamp_ms, Some(1250));
+    assert_fused(&mut samples);
+}
+
+#[test]
+fn cursor_types_are_send_sync_and_debug() {
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    assert_send_sync::<Samples<'_>>();
+    assert_send_sync::<prometheus_expfmt::samples::Sample<'_>>();
+    assert_send_sync::<SampleValue<'_>>();
+    assert_send_sync::<DecodeError>();
+
+    let mut samples = Samples::new(b"up{job=\"api\"} 1 42\n", &Format::TEXT).unwrap();
+    assert!(format!("{samples:?}").contains("Samples"));
+    let sample = samples.next_sample().unwrap().unwrap();
+    let debug = format!("{sample:?}");
+    assert!(debug.contains("Sample"));
+    assert!(debug.contains("__name__"));
+    assert!(debug.contains("api"));
+    assert_fused(&mut samples);
+    assert!(format!("{samples:?}").contains("finished: true"));
+
+    let mut bad = Samples::new(b"broken{a=\"unterminated\n", &Format::TEXT).unwrap();
+    let err = bad.next_sample().unwrap_err();
+    assert_eq!(err.clone(), err);
+    assert!(matches!(err, DecodeError::InvalidData(_)));
+}
+
+#[test]
+fn labels_iterator_is_exact_size_fused_and_repeatable() {
+    for format in text_formats() {
+        let mut samples = Samples::new(b"metric{b=\"2\",a=\"1\"} 7\n# EOF\n", &format).unwrap();
+        {
+            let sample = samples.next_sample().unwrap().unwrap();
+            let mut iter = sample.labels();
+            assert_eq!(iter.len(), 3);
+            assert_eq!(iter.size_hint(), (3, Some(3)));
+            assert_eq!(iter.next(), Some(("__name__", "metric")));
+            assert_eq!(iter.len(), 2);
+            assert_eq!(iter.next(), Some(("a", "1")));
+            assert_eq!(iter.next(), Some(("b", "2")));
+            assert_eq!(iter.len(), 0);
+            assert_eq!(iter.next(), None);
+            assert_eq!(iter.next(), None);
+            assert!(
+                sample
+                    .labels()
+                    .eq([("__name__", "metric"), ("a", "1"), ("b", "2")])
+            );
+        }
+        assert_fused(&mut samples);
+    }
+
+    #[cfg(feature = "dto")]
+    {
+        use prometheus_expfmt::dto;
+        use prost::Message;
+
+        let payload = dto::MetricFamily {
+            name: "metric".to_owned(),
+            r#type: dto::MetricType::Gauge as i32,
+            metric: vec![dto::Metric {
+                label: vec![
+                    dto::LabelPair {
+                        name: "b".to_owned(),
+                        value: "2".to_owned(),
+                    },
+                    dto::LabelPair {
+                        name: "a".to_owned(),
+                        value: "1".to_owned(),
+                    },
+                ],
+                gauge: Some(dto::Gauge { value: 7.0 }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode_length_delimited_to_vec();
+        let mut samples = Samples::new(&payload, &Format::PROTO_DELIM).unwrap();
+        {
+            let sample = samples.next_sample().unwrap().unwrap();
+            let mut iter = sample.labels();
+            assert_eq!(iter.len(), 3);
+            assert_eq!(iter.size_hint(), (3, Some(3)));
+            assert_eq!(iter.next(), Some(("__name__", "metric")));
+            assert_eq!(iter.len(), 2);
+            assert_eq!(iter.next(), Some(("a", "1")));
+            assert_eq!(iter.next(), Some(("b", "2")));
+            assert_eq!(iter.len(), 0);
+            assert_eq!(iter.next(), None);
+            assert_eq!(iter.next(), None);
+            assert!(
+                sample
+                    .labels()
+                    .eq([("__name__", "metric"), ("a", "1"), ("b", "2")])
+            );
+        }
+        assert_fused(&mut samples);
+    }
+}
+
+#[cfg(feature = "dto")]
+#[test]
+fn protobuf_timestamps_treat_zero_as_absent_and_preserve_extremes() {
+    use prometheus_expfmt::dto;
+    use prost::Message;
+
+    let payload = dto::MetricFamily {
+        name: "ts".to_owned(),
+        r#type: dto::MetricType::Gauge as i32,
+        metric: vec![
+            dto::Metric {
+                timestamp_ms: 0,
+                gauge: Some(dto::Gauge { value: 1.0 }),
+                ..Default::default()
+            },
+            dto::Metric {
+                timestamp_ms: -1234,
+                gauge: Some(dto::Gauge { value: 2.0 }),
+                ..Default::default()
+            },
+            dto::Metric {
+                timestamp_ms: i64::MAX,
+                gauge: Some(dto::Gauge { value: 3.0 }),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }
+    .encode_length_delimited_to_vec();
+
+    let mut samples = Samples::new(&payload, &Format::PROTO_DELIM).unwrap();
+    for (expected_ts, expected_val) in [(None, 1.0), (Some(-1234), 2.0), (Some(i64::MAX), 3.0)] {
+        let sample = samples.next_sample().unwrap().unwrap();
+        assert_eq!(sample.timestamp_ms, expected_ts);
+        assert_eq!(sample.value, SampleValue::Scalar(expected_val));
+    }
+    assert_fused(&mut samples);
+}
+
+#[test]
+fn openmetrics2_composite_classic_and_native_histograms() {
+    let classic = b"# TYPE duration_seconds histogram\nduration_seconds {count:3,sum:4,bucket:[1:2,+Inf:3]}\n# EOF\n";
+    let mut samples = Samples::new(classic, &Format::OPEN_METRICS_2_0_0).unwrap();
+    let mut seen = Vec::new();
+    while let Some(sample) = samples.next_sample().unwrap() {
+        let SampleValue::Scalar(value) = sample.value else {
+            panic!("expected scalar sample from composite classic histogram");
+        };
+        let labels: Vec<_> = sample
+            .labels()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        seen.push((labels, value));
+    }
+    assert_eq!(
+        seen,
+        vec![
+            (
+                vec![("__name__".to_owned(), "duration_seconds_count".to_owned())],
+                3.0,
+            ),
+            (
+                vec![("__name__".to_owned(), "duration_seconds_sum".to_owned())],
+                4.0,
+            ),
+            (
+                vec![
+                    ("__name__".to_owned(), "duration_seconds_bucket".to_owned()),
+                    ("le".to_owned(), "1.0".to_owned()),
+                ],
+                2.0,
+            ),
+            (
+                vec![
+                    ("__name__".to_owned(), "duration_seconds_bucket".to_owned()),
+                    ("le".to_owned(), "+Inf".to_owned()),
+                ],
+                3.0,
+            ),
+        ]
+    );
+    assert_fused(&mut samples);
+
+    let native = concat!(
+        "# TYPE int_hist histogram\n",
+        "int_hist {schema:1,count:5,sum:2.5,zero_count:1,zero_threshold:0.001,positive_spans:[0:1],positive_buckets:[4]}\n",
+        "# TYPE float_hist histogram\n",
+        "float_hist {schema:1,count:5.5,sum:2.5,zero_count:1.5,zero_threshold:0.001,positive_spans:[0:1],positive_buckets:[4.0]}\n",
+        "# EOF\n",
+    );
+    let mut samples = Samples::new(native.as_bytes(), &Format::OPEN_METRICS_2_0_0).unwrap();
+    let first = samples.next_sample().unwrap().unwrap();
+    assert!(matches!(
+        first.value,
+        SampleValue::Histogram(HistogramRef::Int(h)) if h.count == 5 && h.schema == 1
+    ));
+    assert!(first.labels().eq([("__name__", "int_hist")]));
+    let second = samples.next_sample().unwrap().unwrap();
+    assert!(matches!(
+        second.value,
+        SampleValue::Histogram(HistogramRef::Float(h)) if h.count == 5.5 && h.schema == 1
+    ));
+    assert!(second.labels().eq([("__name__", "float_hist")]));
+    assert_fused(&mut samples);
+}
+
+#[test]
+fn openmetrics1_skips_typed_created_and_keeps_gauge_created() {
+    let input = concat!(
+        "# TYPE req counter\n",
+        "req_total 5\n",
+        "req_created 1700000000\n",
+        "# TYPE custom_created gauge\n",
+        "custom_created 9\n",
+        "# EOF\n",
+    );
+    for format in [Format::OPEN_METRICS_0_0_1, Format::OPEN_METRICS_1_0_0] {
+        let mut samples = Samples::new(input.as_bytes(), &format).unwrap();
+        let first = samples.next_sample().unwrap().unwrap();
+        assert!(first.labels().eq([("__name__", "req_total")]));
+        assert_eq!(first.value, SampleValue::Scalar(5.0));
+        let second = samples.next_sample().unwrap().unwrap();
+        assert!(second.labels().eq([("__name__", "custom_created")]));
+        assert_eq!(second.value, SampleValue::Scalar(9.0));
+        assert_fused(&mut samples);
+    }
+}
+
+#[test]
+fn raw_textparse_preserves_duplicate_labels_and_empty_values() {
+    let input = b"metric{empty=\"\",dup=\"1\",dup=\"2\"} 3\n# EOF\n";
+    for format in text_formats() {
+        let mut samples = Samples::new(input, &format).unwrap();
+        let sample = samples.next_sample().unwrap().unwrap();
+        let labels: Vec<_> = sample.labels().collect();
+        assert_eq!(labels.len(), 4, "{format}");
+        assert_eq!(labels[0], ("__name__", "metric"));
+        let mut dup_values: Vec<_> = labels
+            .iter()
+            .filter(|(k, _)| *k == "dup")
+            .map(|(_, v)| *v)
+            .collect();
+        dup_values.sort_unstable();
+        assert_eq!(dup_values, vec!["1", "2"], "{format}");
+        assert!(labels.contains(&("empty", "")), "{format}");
+        assert_fused(&mut samples);
+    }
+}
+
+#[test]
+fn invalid_utf8_in_skipped_metadata_or_exemplars_still_errors_once() {
+    for format in text_formats() {
+        let mut samples =
+            Samples::new(b"# HELP metric bad\xffhelp\nmetric 1\n# EOF\n", &format).unwrap();
+        assert!(
+            matches!(samples.next_sample(), Err(DecodeError::InvalidData(_))),
+            "{format}"
+        );
+        assert_fused(&mut samples);
+    }
+    for format in [
+        Format::OPEN_METRICS_0_0_1,
+        Format::OPEN_METRICS_1_0_0,
+        Format::OPEN_METRICS_2_0_0,
+    ] {
+        let input = b"# TYPE req counter\nreq_total 1 # {trace_id=\"bad\xff\"} 1\n# EOF\n";
+        let mut samples = Samples::new(input, &format).unwrap();
+        assert!(
+            matches!(samples.next_sample(), Err(DecodeError::InvalidData(_))),
+            "{format}"
+        );
+        assert_fused(&mut samples);
     }
 }
 
