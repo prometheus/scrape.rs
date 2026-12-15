@@ -25,10 +25,15 @@ use super::{DiscoveryError, TargetGroup};
 /// collection. One allocation per pass is amortized over the network or filesystem I/O a pass
 /// performs, unlike the per-scrape [`TargetFetcher`](crate::scrape::TargetFetcher).
 ///
-/// Intentionally omits a `Send` bound so single-threaded `!Send` runtimes (such as Tokio
-/// `LocalSet` workers) can drive discoverers that hold local state.
+/// Carries a `Send` bound so a [`DiscoveryManager`](super::DiscoveryManager) can be moved to
+/// another thread and driven by `tokio::spawn`, the way
+/// [`ScrapeManager`](crate::scrape::ScrapeManager) can with a `Send` fetcher. A pass performs I/O
+/// against an API server or a resolver and holds no thread-local state, so the bound costs
+/// nothing in practice. [`DiscoverySink`](super::DiscoverySink), which does hold caller state,
+/// stays unbounded, so a manager driving `Send` discoverers from a `LocalSet` can still feed an
+/// `Rc`/`RefCell` sink.
 pub type RefreshFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<Vec<TargetGroup>, DiscoveryError>> + 'a>>;
+    Pin<Box<dyn Future<Output = Result<Vec<TargetGroup>, DiscoveryError>> + Send + 'a>>;
 
 /// A service discovery mechanism that is polled for target groups.
 ///

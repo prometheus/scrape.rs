@@ -15,12 +15,20 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::ControlFlow;
 use std::time::Duration;
 
-use prometheus_scrape_manager::discovery::{
-    ADDRESS_LABEL, Discoverer, DiscoveryManager, DiscoverySink, RefreshFuture, TargetGroup,
+use prometheus_scrape_manager::discovery::kubernetes::{
+    KubernetesPodDiscovery, KubernetesSdConfig,
 };
+use prometheus_scrape_manager::discovery::{
+    ADDRESS_LABEL, Discoverer, DiscoveryManager, DiscoverySink, DnsDiscovery, DnsSdConfig,
+    RefreshFuture, ResolvConf, TargetGroup,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::time::Instant;
 
 fn group(source: &str, addresses: &[&str]) -> TargetGroup {
     TargetGroup {
@@ -158,6 +166,21 @@ async fn a_job_whose_providers_report_nothing_still_gets_an_entry() {
     assert_eq!(sources(merged, "busy_job"), ["g"]);
 }
 
+/// The single address a job's `source` currently resolves to.
+fn address(merged: &BTreeMap<String, Vec<TargetGroup>>, job: &str, source: &str) -> String {
+    let group = merged[job]
+        .iter()
+        .find(|g| g.source == source)
+        .unwrap_or_else(|| panic!("job {job} has no source {source}"));
+    assert_eq!(group.targets.len(), 1, "expected one target in {source}");
+    group.targets[0][ADDRESS_LABEL].clone()
+}
+
+/// Each provider is polled on the interval it was registered with, not on one shared schedule.
+///
+/// `fast` reports at 0ms and 200ms while `slow`, whose second pass is 30s away, reports only at
+/// 0ms. Both updates must therefore carry `slow`'s first pass, the run must end on `fast`'s
+/// second update rather than waiting for `slow`, and `slow` must never reach its second pass.
 #[tokio::test(start_paused = true)]
 async fn providers_refresh_on_their_own_intervals() {
     let mut manager = DiscoveryManager::new().with_update_interval(Duration::from_millis(100));
@@ -174,21 +197,247 @@ async fn providers_refresh_on_their_own_intervals() {
         "slow",
         ["job"],
         Duration::from_secs(30),
-        StaticDiscoverer::new(vec![vec![group("slow_g", &["10.0.0.2:9100"])]]),
+        StaticDiscoverer::new(vec![
+            vec![group("slow_g", &["10.0.0.2:9100"])],
+            vec![group("slow_g", &["10.0.0.99:9100"])],
+        ]),
     );
 
     let sink = Collector::new(2);
+    let started = Instant::now();
     manager.run(&sink).await;
 
     let updates = sink.updates.borrow();
     assert_eq!(updates.len(), 2);
+    assert_eq!(sources(&updates[0], "job"), ["fast_g", "slow_g"]);
+    assert_eq!(address(&updates[0], "job", "fast_g"), "10.0.0.1:9100");
+    assert_eq!(address(&updates[0], "job", "slow_g"), "10.0.0.2:9100");
     // The slow provider's single pass survives the fast provider's second update.
     assert_eq!(sources(&updates[1], "job"), ["fast_g", "slow_g"]);
-    let fast = updates[1]
-        .get("job")
-        .unwrap()
-        .iter()
-        .find(|g| g.source == "fast_g")
+    assert_eq!(address(&updates[1], "job", "fast_g"), "10.0.0.9:9100");
+    assert_eq!(
+        address(&updates[1], "job", "slow_g"),
+        "10.0.0.2:9100",
+        "the 30s provider must not have been polled a second time"
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(1),
+        "the second update must follow the fast provider's second pass, took {elapsed:?}"
+    );
+}
+
+/// Minimal Kubernetes API server returning a pod list, dropping `goner` once `removals_at` has
+/// passed, so the manager sees a pod disappear between two polls.
+async fn spawn_pod_api(removals_at: Instant) -> SocketAddr {
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
         .unwrap();
-    assert_eq!(fast.targets[0][ADDRESS_LABEL], "10.0.0.9:9100");
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 512];
+                while let Ok(n) = stream.read(&mut chunk).await {
+                    if n == 0 {
+                        return;
+                    }
+                    head.extend_from_slice(&chunk[..n]);
+                    if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let keeper = r#"{"metadata": {"name": "keeper", "namespace": "ns"},
+                     "spec": {"containers": [{"name": "c", "image": "i", "ports": [{"name": "m", "containerPort": 9100, "protocol": "TCP"}]}]},
+                     "status": {"phase": "Running", "podIP": "10.0.0.1"}}"#;
+                let goner = r#"{"metadata": {"name": "goner", "namespace": "ns"},
+                     "spec": {"containers": [{"name": "c", "image": "i", "ports": [{"name": "m", "containerPort": 9100, "protocol": "TCP"}]}]},
+                     "status": {"phase": "Running", "podIP": "10.0.0.2"}}"#;
+                let body = if Instant::now() < removals_at {
+                    format!(r#"{{"items": [{keeper}, {goner}]}}"#)
+                } else {
+                    format!(r#"{{"items": [{keeper}]}}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    addr
+}
+
+fn decode_qname(query: &[u8]) -> (String, usize) {
+    let mut offset = 12;
+    let mut labels = Vec::new();
+    while query[offset] != 0 {
+        let len = query[offset] as usize;
+        labels.push(String::from_utf8_lossy(&query[offset + 1..offset + 1 + len]).into_owned());
+        offset += 1 + len;
+    }
+    (format!("{}.", labels.join(".")), offset + 1 + 4)
+}
+
+/// Minimal DNS server answering `app.local` with one A record until `removals_at` has passed and
+/// `NXDOMAIN` after it, and always failing `broken.local` with `SERVFAIL`.
+async fn spawn_dns(removals_at: Instant) -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+            let query = &buf[..len];
+            let (qname, qend) = decode_qname(query);
+            // 2 = SERVFAIL, 3 = NXDOMAIN, 0 = NOERROR with one answer.
+            let rcode: u16 = match qname.as_str() {
+                "broken.local." => 2,
+                "app.local." if Instant::now() >= removals_at => 3,
+                _ => 0,
+            };
+            let mut resp = Vec::with_capacity(64);
+            resp.extend_from_slice(&query[0..2]);
+            resp.extend_from_slice(&(0x8180u16 | rcode).to_be_bytes());
+            resp.extend_from_slice(&1u16.to_be_bytes());
+            resp.extend_from_slice(&u16::from(rcode == 0).to_be_bytes());
+            resp.extend_from_slice(&0u16.to_be_bytes());
+            resp.extend_from_slice(&0u16.to_be_bytes());
+            resp.extend_from_slice(&query[12..qend]);
+            if rcode == 0 {
+                resp.push(0);
+                resp.extend_from_slice(&1u16.to_be_bytes()); // A
+                resp.extend_from_slice(&1u16.to_be_bytes()); // IN
+                resp.extend_from_slice(&60u32.to_be_bytes());
+                resp.extend_from_slice(&4u16.to_be_bytes());
+                resp.extend_from_slice(&[10, 0, 0, 5]);
+            }
+            let _ = socket.send_to(&resp, peer).await;
+        }
+    });
+    addr
+}
+
+/// Stops the manager once the target sets reach the state both mechanisms converge on after
+/// their removals, keeping every update seen on the way there.
+struct UntilConverged {
+    updates: RefCell<Vec<BTreeMap<String, Vec<TargetGroup>>>>,
+}
+
+impl DiscoverySink for UntilConverged {
+    async fn on_targets(&self, targets: &BTreeMap<String, Vec<&TargetGroup>>) -> ControlFlow<()> {
+        let merged = owned(targets);
+        let converged = sources(&merged, "k8s") == ["pod/ns/keeper"] && merged["dns"].is_empty();
+        self.updates.borrow_mut().push(merged);
+        if converged {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+}
+
+/// Drives the two mechanisms this crate ships through [`DiscoveryManager`], which is the only
+/// way their [`Discoverer`] impls run: the per-mechanism tests call the inherent `refresh`.
+///
+/// Both report a removal in the way the update contract prescribes, and the manager must apply
+/// both: Kubernetes synthesizes an empty group for the pod that left the API server, DNS emits
+/// an empty group for the name that started returning `NXDOMAIN`. The name that fails with
+/// `SERVFAIL` is left out of the batch entirely, so it never reaches the sink.
+#[tokio::test]
+async fn kubernetes_and_dns_discoverers_report_targets_and_removals_through_the_manager() {
+    let removals_at = Instant::now() + Duration::from_millis(400);
+    let api_addr = spawn_pod_api(removals_at).await;
+    let dns_addr = spawn_dns(removals_at).await;
+
+    let pods = KubernetesPodDiscovery::new(
+        serde_json::from_str::<KubernetesSdConfig>(&format!(
+            r#"{{"api_server": "http://{api_addr}", "role": "pod",
+                 "namespaces": {{"names": ["ns"]}}}}"#
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let dns = DnsDiscovery::with_resolv_conf(
+        DnsSdConfig {
+            names: vec!["app.local".to_owned(), "broken.local".to_owned()],
+            refresh_interval: Duration::from_millis(100),
+            record_type: "A".to_owned(),
+            port: 9100,
+        },
+        ResolvConf {
+            servers: vec![dns_addr],
+            search: Vec::new(),
+            ndots: 1,
+            timeout: Duration::from_secs(2),
+        },
+    )
+    .unwrap();
+
+    let mut manager = DiscoveryManager::new().with_update_interval(Duration::from_millis(100));
+    manager.add_provider("pods", ["k8s"], Duration::from_millis(100), Box::new(pods));
+    manager.add_provider("dns", ["dns"], Duration::from_millis(100), Box::new(dns));
+
+    let sink = UntilConverged {
+        updates: RefCell::new(Vec::new()),
+    };
+    tokio::time::timeout(Duration::from_secs(10), manager.run(&sink))
+        .await
+        .expect("the manager must converge on the post-removal target sets");
+
+    let updates = sink.updates.borrow();
+    let first = &updates[0];
+    assert_eq!(
+        sources(first, "k8s"),
+        ["pod/ns/goner", "pod/ns/keeper"],
+        "both pods must be discovered before one disappears"
+    );
+    assert_eq!(address(first, "k8s", "pod/ns/keeper"), "10.0.0.1:9100");
+    assert_eq!(
+        sources(first, "dns"),
+        ["app.local"],
+        "a name that answers SERVFAIL must be omitted, not reported empty"
+    );
+    assert_eq!(address(first, "dns", "app.local"), "10.0.0.5:9100");
+
+    let last = updates.last().unwrap();
+    assert_eq!(sources(last, "k8s"), ["pod/ns/keeper"]);
+    assert!(last["dns"].is_empty(), "NXDOMAIN must clear its source");
+}
+
+/// A sink that can cross threads, unlike the `RefCell` collectors above.
+struct ChannelSink(tokio::sync::mpsc::UnboundedSender<BTreeMap<String, Vec<TargetGroup>>>);
+
+impl DiscoverySink for ChannelSink {
+    async fn on_targets(&self, targets: &BTreeMap<String, Vec<&TargetGroup>>) -> ControlFlow<()> {
+        let _ = self.0.send(owned(targets));
+        ControlFlow::Break(())
+    }
+}
+
+/// A manager over `Send` discoverers with a `Send` sink must be spawnable on a multi-threaded
+/// runtime: that is what the `Send` bound on `RefreshFuture` buys, and dropping it makes this
+/// fail to compile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_manager_with_a_send_sink_can_be_spawned() {
+    let mut manager = DiscoveryManager::new().with_update_interval(Duration::from_millis(100));
+    manager.add_provider(
+        "static",
+        ["job"],
+        Duration::from_millis(100),
+        StaticDiscoverer::new(vec![vec![group("g", &["10.0.0.1:9100"])]]),
+    );
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let sink = ChannelSink(tx);
+        manager.run(&sink).await;
+    })
+    .await
+    .unwrap();
+
+    let update = rx.recv().await.unwrap();
+    assert_eq!(sources(&update, "job"), ["g"]);
 }

@@ -1806,3 +1806,130 @@ async fn pod_removed_between_refreshes_is_reported_as_an_empty_group() {
     let third_sources: Vec<&str> = third.iter().map(|g| g.source.as_str()).collect();
     assert_eq!(third_sources, vec!["pod/ns/keeper"]);
 }
+
+/// Serves one scripted response per request, repeating the last one once the script runs out.
+async fn spawn_scripted_api(responses: Vec<(&'static str, &'static str)>) -> SocketAddr {
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pass = std::sync::Arc::new(AtomicU64::new(0));
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let pass = std::sync::Arc::clone(&pass);
+            let responses = responses.clone();
+            tokio::spawn(async move {
+                if read_http_head(&mut stream).await.is_none() {
+                    return;
+                }
+                let idx = pass.fetch_add(1, Ordering::SeqCst) as usize;
+                let (status, body) = responses[idx.min(responses.len() - 1)];
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    addr
+}
+
+const TWO_PODS: &str = r#"{"items": [
+    {"metadata": {"name": "keeper", "namespace": "ns"},
+     "spec": {"containers": [{"name": "c", "image": "i", "ports": [{"name": "m", "containerPort": 9100, "protocol": "TCP"}]}]},
+     "status": {"phase": "Running", "podIP": "10.0.0.1"}},
+    {"metadata": {"name": "goner", "namespace": "ns"},
+     "spec": {"containers": [{"name": "c", "image": "i", "ports": [{"name": "m", "containerPort": 9100, "protocol": "TCP"}]}]},
+     "status": {"phase": "Running", "podIP": "10.0.0.2"}}
+]}"#;
+
+fn pod_sd_config(addr: SocketAddr) -> KubernetesSdConfig {
+    serde_json::from_str(&format!(
+        r#"{{"api_server": "http://{addr}", "role": "pod",
+             "namespaces": {{"names": ["ns"]}}}}"#
+    ))
+    .unwrap()
+}
+
+fn sorted_sources(groups: &[prometheus_scrape_manager::discovery::TargetGroup]) -> Vec<&str> {
+    let mut out: Vec<&str> = groups.iter().map(|g| g.source.as_str()).collect();
+    out.sort_unstable();
+    out
+}
+
+/// A failed pass must not disturb the removal bookkeeping: it reports nothing, so the sources
+/// the last successful pass saw are still the ones a later pass compares against. Every pod
+/// disappearing at once is the extreme case of that comparison.
+#[tokio::test]
+async fn pod_removals_survive_a_failed_refresh_and_an_empty_pod_list() {
+    let addr = spawn_scripted_api(vec![
+        ("200 OK", TWO_PODS),
+        (
+            "500 Internal Server Error",
+            r#"{"status":"Failure","code":500}"#,
+        ),
+        ("200 OK", r#"{"items": []}"#),
+    ])
+    .await;
+    let mut discovery = KubernetesPodDiscovery::new(pod_sd_config(addr)).unwrap();
+
+    let first = discovery.refresh().await.unwrap();
+    assert_eq!(sorted_sources(&first), ["pod/ns/goner", "pod/ns/keeper"]);
+    assert!(first.iter().all(|g| !g.targets.is_empty()));
+
+    let failed = discovery.refresh().await;
+    assert!(
+        failed.is_err(),
+        "a 500 from the API server must fail the pass"
+    );
+
+    // Every pod is gone now, and both were still reported by the last successful pass.
+    let third = discovery.refresh().await.unwrap();
+    assert_eq!(
+        sorted_sources(&third),
+        ["pod/ns/goner", "pod/ns/keeper"],
+        "the failed pass must not have cleared the sources to compare against"
+    );
+    assert!(
+        third.iter().all(|g| g.targets.is_empty()),
+        "every pod disappearing must report every source empty, got {third:?}"
+    );
+
+    let fourth = discovery.refresh().await.unwrap();
+    assert!(
+        fourth.is_empty(),
+        "removals are reported once, got {fourth:?}"
+    );
+}
+
+/// Cloning a discovery that has already polled must not carry its reported-source history into
+/// the clone: the clone's consumer never saw those pods, so an empty group for them would drop
+/// targets that this clone never reported.
+#[tokio::test]
+async fn a_clone_does_not_inherit_the_originals_reported_sources() {
+    use std::time::Duration;
+
+    let addr = spawn_scripted_api(vec![("200 OK", TWO_PODS), ("200 OK", r#"{"items": []}"#)]).await;
+    let mut original = KubernetesPodDiscovery::new(pod_sd_config(addr)).unwrap();
+
+    assert_eq!(
+        sorted_sources(&original.refresh().await.unwrap()),
+        ["pod/ns/goner", "pod/ns/keeper"]
+    );
+
+    let mut clone = original
+        .clone()
+        .with_request_timeout(Duration::from_secs(5));
+    let first_pass_of_clone = clone.refresh().await.unwrap();
+    assert!(
+        first_pass_of_clone.is_empty(),
+        "a clone's first pass must report only what it found, got {first_pass_of_clone:?}"
+    );
+
+    // The original still owes its own consumer the two removals.
+    let after = original.refresh().await.unwrap();
+    assert_eq!(sorted_sources(&after), ["pod/ns/goner", "pod/ns/keeper"]);
+    assert!(after.iter().all(|g| g.targets.is_empty()));
+}

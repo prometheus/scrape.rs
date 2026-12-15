@@ -986,7 +986,7 @@ struct ListRequestCtx<'a> {
 }
 
 /// `reqwest`-based Kubernetes Pod service discovery runner (`role: pod`).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct KubernetesPodDiscovery {
     config: KubernetesSdConfig,
     client: Arc<OnceLock<reqwest::Client>>,
@@ -997,6 +997,27 @@ pub struct KubernetesPodDiscovery {
     /// Sources reported by the previous [`KubernetesPodDiscovery::refresh`], used to synthesize
     /// removals for pods that have since disappeared.
     last_sources: BTreeSet<String>,
+}
+
+/// Clones the configuration and the shared HTTP client, but not the reported-source history.
+///
+/// A clone is a fresh discovery of the same configuration, typically a template adjusted with
+/// [`KubernetesPodDiscovery::with_own_namespace_file`] or
+/// [`KubernetesPodDiscovery::with_request_timeout`]. Copying `last_sources` would make its first
+/// [`refresh`](KubernetesPodDiscovery::refresh) report removals for pods the *original* saw, which
+/// the clone never reported to its own consumer.
+impl Clone for KubernetesPodDiscovery {
+    fn clone(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            client: Arc::clone(&self.client),
+            own_namespace_file: self.own_namespace_file.clone(),
+            in_cluster_token_file: self.in_cluster_token_file.clone(),
+            in_cluster_ca_file: self.in_cluster_ca_file.clone(),
+            request_timeout: self.request_timeout,
+            last_sources: BTreeSet::new(),
+        }
+    }
 }
 
 impl KubernetesPodDiscovery {

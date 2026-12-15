@@ -14,10 +14,10 @@
 //! Prometheus-compatible target discovery configuration and target group types with 1:1 parity
 //! with `prometheus/prometheus/discovery`.
 
-pub mod discoverer;
+mod discoverer;
 pub mod dns;
 pub mod kubernetes;
-pub mod manager;
+mod manager;
 
 use std::collections::BTreeMap;
 use std::fmt;
