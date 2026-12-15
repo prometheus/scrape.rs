@@ -27,10 +27,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::iter::FusedIterator;
 
-use crate::format::{
-    Format, FormatType, OPEN_METRICS_VERSION_0_0_1, OPEN_METRICS_VERSION_1_0_0,
-    OPEN_METRICS_VERSION_2_0_0, OPEN_METRICS_VERSION_2_0_0_RC,
-};
+use crate::format::{Format, SampleFormat};
 #[cfg(feature = "dto")]
 use crate::parse::ProtobufParser;
 pub use crate::parse::{CounterResetHint, Histogram, HistogramRef, Span};
@@ -139,26 +136,16 @@ impl<'input> Samples<'input> {
     /// Selects a parser for `format` without decoding any samples.
     /// Unsupported formats fail here; malformed data fails on advancement.
     pub fn new(input: &'input [u8], format: &Format) -> Result<Self, DecodeError> {
-        let parser = match format.format_type() {
-            FormatType::TextPlain => TextParser::Prom(PromParser::new(input)),
-            FormatType::OpenMetrics => {
-                let version = format
-                    .parsed_version()
-                    .map_err(|_| DecodeError::UnsupportedFormat(format.as_str().to_owned()))?;
-                match version.as_deref() {
-                    Some(OPEN_METRICS_VERSION_2_0_0 | OPEN_METRICS_VERSION_2_0_0_RC) => {
-                        TextParser::OpenMetrics2(Box::new(OpenMetrics2Parser::new(input)))
-                    }
-                    None | Some(OPEN_METRICS_VERSION_0_0_1 | OPEN_METRICS_VERSION_1_0_0) => {
-                        TextParser::OpenMetrics(Box::new(OpenMetricsParser::new(input)))
-                    }
-                    Some(_) => {
-                        return Err(DecodeError::UnsupportedFormat(format.as_str().to_owned()));
-                    }
-                }
+        let parser = match format.sample_format() {
+            Some(SampleFormat::PrometheusText) => TextParser::Prom(PromParser::new(input)),
+            Some(SampleFormat::OpenMetrics1) => {
+                TextParser::OpenMetrics(Box::new(OpenMetricsParser::new(input)))
+            }
+            Some(SampleFormat::OpenMetrics2) => {
+                TextParser::OpenMetrics2(Box::new(OpenMetrics2Parser::new(input)))
             }
             #[cfg(feature = "dto")]
-            FormatType::ProtoDelim => {
+            Some(SampleFormat::ProtoDelim) => {
                 return Ok(Self {
                     inner: Inner::Protobuf(Box::new(ProtobufParser::new(input))),
                     finished: false,
@@ -275,6 +262,7 @@ impl fmt::Debug for Sample<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
 enum SampleLabels<'sample> {
     Text(&'sample LabelsBuffer<'sample>),
     #[cfg(feature = "dto")]
@@ -330,12 +318,15 @@ impl ExactSizeIterator for LabelsIter<'_> {
 
 impl FusedIterator for LabelsIter<'_> {}
 
-impl Sample<'_> {
+impl<'sample> Sample<'sample> {
     /// Returns unescaped labels in name order, including `__name__`.
     /// Duplicate label names and empty label values are preserved as decoded.
     /// No strings are copied by this iterator.
-    pub fn labels(&self) -> impl ExactSizeIterator<Item = (&str, &str)> + FusedIterator {
-        let inner = match &self.labels {
+    pub fn labels(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&'sample str, &'sample str)> + FusedIterator + use<'sample>
+    {
+        let inner = match self.labels {
             SampleLabels::Text(labels) => LabelsIterInner::Text(labels.as_slice().iter()),
             #[cfg(feature = "dto")]
             SampleLabels::Protobuf(parser) => LabelsIterInner::Protobuf {

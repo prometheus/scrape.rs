@@ -673,13 +673,19 @@ fn unsupported_formats_fail_at_construction() {
         Format::PROTO_COMPACT,
         Format::new("application/json"),
         Format::new("text/plain; version=9.9.9"),
+        Format::new("text/plain; VERSION=9.9.9"),
+        Format::new("text/plain; version=0.0.4; bad"),
         Format::new("application/openmetrics-text; version=1.0.0"),
+        Format::new("application/openmetrics-text; version=1.0.0; foo=\"; charset=utf-8;\""),
         Format::new("application/openmetrics-text; version=9.9.9; charset=utf-8"),
         Format::new("application/openmetrics-text; version=\"\"; charset=utf-8"),
         Format::new("application/openmetrics-text; version=2.0.0; charset=utf-8; ;"),
         Format::new("application/openmetrics-text; version=9.9.9; charset=utf-8; bad"),
         Format::new("application/openmetrics-text; version=\"2.0.0\\;bad\"; charset=utf-8"),
         Format::new("application/vnd.google.protobuf; proto=other.Message; encoding=delimited"),
+        Format::new(
+            "application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited; bad",
+        ),
     ] {
         // Invalid input must not turn a format error into a decode error.
         let err = Samples::new(b"invalid", &format).unwrap_err();
@@ -692,14 +698,99 @@ fn unsupported_formats_fail_at_construction() {
 }
 
 #[test]
-fn quoted_openmetrics2_version_dispatches_to_openmetrics2() {
-    let format = Format::new("application/openmetrics-text; version=\"2.0.0\"; charset=utf-8");
+fn quoted_format_parameters_dispatch_uniformly() {
+    let text_format = Format::new("text/plain; version=\"1.0.0\"");
+    let mut text = Samples::new(b"{\"utf8.metric\"} 1\n", &text_format).unwrap();
+    assert_eq!(
+        text.next_sample().unwrap().unwrap().value,
+        SampleValue::Scalar(1.0)
+    );
+    assert_fused(&mut text);
+
+    let om1_format =
+        Format::new("application/openmetrics-text; version=\"1.0.0\"; charset=\"utf-8\"");
+    let mut om1 = Samples::new(b"up 1\n# EOF\n", &om1_format).unwrap();
+    assert_eq!(
+        om1.next_sample().unwrap().unwrap().value,
+        SampleValue::Scalar(1.0)
+    );
+    assert_fused(&mut om1);
+
+    let om2_format =
+        Format::new("application/openmetrics-text; version=\"2.0.0\"; charset=\"utf-8\"");
     let input = b"# TYPE requests_total counter\nrequests_total 42 1.25 st@0.5\n# EOF\n";
-    let mut samples = Samples::new(input, &format).unwrap();
-    let sample = samples.next_sample().unwrap().unwrap();
+    let mut om2 = Samples::new(input, &om2_format).unwrap();
+    let sample = om2.next_sample().unwrap().unwrap();
     assert_eq!(sample.value, SampleValue::Scalar(42.0));
     assert_eq!(sample.timestamp_ms, Some(1250));
-    assert_fused(&mut samples);
+    assert_fused(&mut om2);
+
+    #[cfg(feature = "dto")]
+    {
+        use prometheus_expfmt::dto;
+        use prost::Message;
+
+        let proto_format = Format::new(
+            "application/vnd.google.protobuf; proto=\"io.prometheus.client.MetricFamily\"; encoding=\"delimited\"",
+        );
+        let payload = dto::MetricFamily {
+            name: "up".to_owned(),
+            r#type: dto::MetricType::Gauge as i32,
+            metric: vec![dto::Metric {
+                gauge: Some(dto::Gauge { value: 1.0 }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode_length_delimited_to_vec();
+        let mut proto = Samples::new(&payload, &proto_format).unwrap();
+        assert_eq!(
+            proto.next_sample().unwrap().unwrap().value,
+            SampleValue::Scalar(1.0)
+        );
+        assert_fused(&mut proto);
+    }
+}
+
+#[test]
+fn chained_labels_borrow_cursor_lifetime() {
+    for format in text_formats() {
+        let mut samples = Samples::new(b"metric{a=\"1\",b=\"2\"} 7\n# EOF\n", &format).unwrap();
+        let labels: Vec<(&str, &str)> = samples.next_sample().unwrap().unwrap().labels().collect();
+        assert_eq!(labels, vec![("__name__", "metric"), ("a", "1"), ("b", "2")]);
+        assert_fused(&mut samples);
+    }
+
+    #[cfg(feature = "dto")]
+    {
+        use prometheus_expfmt::dto;
+        use prost::Message;
+
+        let payload = dto::MetricFamily {
+            name: "metric".to_owned(),
+            r#type: dto::MetricType::Gauge as i32,
+            metric: vec![dto::Metric {
+                label: vec![
+                    dto::LabelPair {
+                        name: "a".to_owned(),
+                        value: "1".to_owned(),
+                    },
+                    dto::LabelPair {
+                        name: "b".to_owned(),
+                        value: "2".to_owned(),
+                    },
+                ],
+                gauge: Some(dto::Gauge { value: 7.0 }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode_length_delimited_to_vec();
+        let mut samples = Samples::new(&payload, &Format::PROTO_DELIM).unwrap();
+        let labels: Vec<(&str, &str)> = samples.next_sample().unwrap().unwrap().labels().collect();
+        assert_eq!(labels, vec![("__name__", "metric"), ("a", "1"), ("b", "2")]);
+        assert_fused(&mut samples);
+    }
 }
 
 #[test]

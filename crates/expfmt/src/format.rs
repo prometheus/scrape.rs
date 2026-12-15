@@ -190,6 +190,15 @@ impl FromStr for EscapingScheme {
     }
 }
 
+/// Resolved parser kind for [`crate::samples::Samples`], validated uniformly via RFC 2045.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SampleFormat {
+    PrometheusText,
+    OpenMetrics1,
+    OpenMetrics2,
+    ProtoDelim,
+}
+
 /// High-level wire format category deduced from a [`Format`] string.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FormatType {
@@ -338,11 +347,43 @@ impl Format {
         }
     }
 
-    /// Returns the parsed `version` parameter of the media type, distinguishing an absent
-    /// parameter (`Ok(None)`) from a malformed media type (`Err`).
-    pub(crate) fn parsed_version(&self) -> Result<Option<Cow<'_, str>>, &'static str> {
-        let (_, mut params) = parse_media_type_detailed(&self.0)?;
-        Ok(params.remove(VERSION_KEY))
+    /// Parses this format string with the RFC 2045 media-type parser and returns the sample
+    /// parser kind, or `None` if malformed or unsupported by [`crate::samples::Samples`].
+    pub(crate) fn sample_format(&self) -> Option<SampleFormat> {
+        let (media_type, params) = parse_media_type_detailed(&self.0).ok()?;
+        let param = |key: &str| params.get(key).map(Cow::as_ref);
+        match media_type.as_str() {
+            TEXT_TYPE => match param(VERSION_KEY) {
+                None | Some(TEXT_VERSION | TEXT_VERSION_1_0_0) => {
+                    Some(SampleFormat::PrometheusText)
+                }
+                Some(_) => None,
+            },
+            OPEN_METRICS_TYPE => {
+                if param(CHARSET_KEY) != Some(CHARSET_UTF8) {
+                    return None;
+                }
+                match param(VERSION_KEY) {
+                    None | Some(OPEN_METRICS_VERSION_0_0_1 | OPEN_METRICS_VERSION_1_0_0) => {
+                        Some(SampleFormat::OpenMetrics1)
+                    }
+                    Some(OPEN_METRICS_VERSION_2_0_0 | OPEN_METRICS_VERSION_2_0_0_RC) => {
+                        Some(SampleFormat::OpenMetrics2)
+                    }
+                    Some(_) => None,
+                }
+            }
+            PROTO_TYPE => {
+                if param(PROTO_KEY) == Some(PROTO_PROTOCOL)
+                    && param(ENCODING_KEY) == Some(ENCODING_DELIMITED)
+                {
+                    Some(SampleFormat::ProtoDelim)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
     }
 
     /// Returns whether this format is OpenMetrics 2.0 (`2.0.0` or `2.0.0-rc`).
