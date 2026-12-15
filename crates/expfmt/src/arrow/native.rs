@@ -20,6 +20,7 @@
 //! scraped histogram, and an invalid histogram fails the whole scrape, so a check failure here
 //! is a [`DecodeError::InvalidHistogram`].
 
+pub(super) use crate::parse::CUSTOM_BUCKETS_SCHEMA;
 use crate::parse::{Histogram, HistogramRef, Span};
 
 use super::columns::{ExpBucketsCol, ExpHistogramDpTable, HistogramDpTable, f64_to_u64_count};
@@ -29,10 +30,6 @@ use super::staleness::is_stale_nan;
 
 // Custom buckets and float histogram checks are for protobuf input only: OpenMetrics 2.0 has
 // no custom buckets, and its parser validates float histograms.
-
-/// Go's `histogram.CustomBucketsSchema`, the schema of a native histogram with custom buckets
-/// (NHCB).
-pub(super) const CUSTOM_BUCKETS_SCHEMA: i32 = -53;
 
 /// Go's `histogram.ExponentialSchemaMin` and `histogram.ExponentialSchemaMax`.
 pub(super) const EXPONENTIAL_SCHEMAS: std::ops::RangeInclusive<i32> = -4..=8;
