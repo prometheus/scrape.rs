@@ -15,6 +15,8 @@ env:
   # keep file and line numbers in backtraces at a fraction of the size.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  # Keep `mise run` from installing tools that install_args skips.
+  MISE_TASK_RUN_AUTO_INSTALL: "false"
 
 jobs:
   rust:
