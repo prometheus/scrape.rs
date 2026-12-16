@@ -18,8 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fmt;
 use std::fs;
-use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -984,15 +983,96 @@ struct ListRequestCtx<'a> {
     http_cfg: &'a HttpClientConfig,
 }
 
+#[derive(Debug)]
+struct InClusterClient {
+    client: reqwest::Client,
+    /// Contents of the service account CA file the client was built with.
+    ca: Option<Vec<u8>>,
+    /// Number of times the client has been (re)built; used by tests.
+    generation: u64,
+}
+
 /// `reqwest`-based Kubernetes Pod service discovery runner (`role: pod`).
 #[derive(Clone, Debug)]
 pub struct KubernetesPodDiscovery {
     config: KubernetesSdConfig,
     client: Arc<OnceLock<reqwest::Client>>,
+    in_cluster_client: Arc<Mutex<Option<InClusterClient>>>,
     own_namespace_file: String,
     in_cluster_token_file: String,
     in_cluster_ca_file: String,
     request_timeout: Duration,
+}
+
+/// Timing options for [`KubernetesPodDiscovery::run`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KubernetesRunConfig {
+    /// Delay between successful polls (default `30s`).
+    pub interval: Duration,
+    /// Delay before the first retry after a failed poll (default `1s`).
+    /// Each further consecutive failure doubles the delay.
+    pub initial_backoff: Duration,
+    /// Upper bound for the retry delay (default `5m`).
+    pub max_backoff: Duration,
+}
+
+impl Default for KubernetesRunConfig {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_secs(30),
+            initial_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(300),
+        }
+    }
+}
+
+impl KubernetesRunConfig {
+    /// Rejects zero durations (which would busy-loop) and `max_backoff < initial_backoff`.
+    pub fn validate(&self) -> Result<(), DiscoveryError> {
+        if self.interval.is_zero() || self.initial_backoff.is_zero() || self.max_backoff.is_zero() {
+            return Err(DiscoveryError::InvalidConfig(
+                "run loop interval and backoff durations must be greater than zero".to_owned(),
+            ));
+        }
+        if self.max_backoff < self.initial_backoff {
+            return Err(DiscoveryError::InvalidConfig(
+                "run loop max_backoff must be >= initial_backoff".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Exponential backoff: `initial, 2*initial, 4*initial, ...` capped at `max`.
+#[derive(Debug)]
+struct Backoff {
+    initial: Duration,
+    max: Duration,
+    current: Option<Duration>,
+}
+
+impl Backoff {
+    fn new(initial: Duration, max: Duration) -> Self {
+        Self {
+            initial,
+            max,
+            current: None,
+        }
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        let next = match self.current {
+            None => self.initial,
+            Some(prev) => prev.saturating_mul(2),
+        }
+        .min(self.max);
+        self.current = Some(next);
+        next
+    }
+
+    fn reset(&mut self) {
+        self.current = None;
+    }
 }
 
 impl KubernetesPodDiscovery {
@@ -1011,6 +1091,7 @@ impl KubernetesPodDiscovery {
         Ok(Self {
             config,
             client,
+            in_cluster_client: Arc::new(Mutex::new(None)),
             own_namespace_file: IN_CLUSTER_NAMESPACE_FILE.to_owned(),
             in_cluster_token_file: IN_CLUSTER_TOKEN_FILE.to_owned(),
             in_cluster_ca_file: IN_CLUSTER_CA_FILE.to_owned(),
@@ -1029,6 +1110,7 @@ impl KubernetesPodDiscovery {
         Ok(Self {
             config,
             client: cached_client,
+            in_cluster_client: Arc::new(Mutex::new(None)),
             own_namespace_file: IN_CLUSTER_NAMESPACE_FILE.to_owned(),
             in_cluster_token_file: IN_CLUSTER_TOKEN_FILE.to_owned(),
             in_cluster_ca_file: IN_CLUSTER_CA_FILE.to_owned(),
@@ -1053,6 +1135,64 @@ impl KubernetesPodDiscovery {
     /// Returns the validated [`KubernetesSdConfig`].
     pub fn config(&self) -> &KubernetesSdConfig {
         &self.config
+    }
+
+    /// Polls [`KubernetesPodDiscovery::discover`] until `shutdown` completes.
+    ///
+    /// * On success, `on_update` receives the complete snapshot (every pod that currently
+    ///   exists) and the next poll happens after `cfg.interval`. A deleted pod simply no longer
+    ///   appears, so a consumer that replaces its target set with each snapshot drops it.
+    /// * On error, `on_error` receives the error and the delay before the retry, and `on_update`
+    ///   is **not** called, so the consumer keeps its last good targets. Retries back off
+    ///   exponentially up to `cfg.max_backoff`; one success resets the backoff.
+    /// * Polls never overlap: the wait starts after the previous poll finished, and each HTTP
+    ///   request is bounded by the request timeout.
+    /// * In-cluster mode rebuilds its HTTP client on the poll after the service account CA file
+    ///   changes, so a long-running process survives CA rotation.
+    ///
+    /// Returns `Err` only when `cfg` is invalid; otherwise returns `Ok(())` after `shutdown`.
+    ///
+    /// `on_update` is where the embedder forwards targets, for example
+    /// `|groups| async move { control.update_targets(groups).await }` (adapt to the real
+    /// `ScrapeControl::update_targets` signature).
+    pub async fn run<S, U, Fut, E>(
+        &self,
+        cfg: &KubernetesRunConfig,
+        shutdown: S,
+        mut on_update: U,
+        mut on_error: E,
+    ) -> Result<(), DiscoveryError>
+    where
+        S: Future<Output = ()>,
+        U: FnMut(Vec<TargetGroup>) -> Fut,
+        Fut: Future<Output = ()>,
+        E: FnMut(&DiscoveryError, Duration),
+    {
+        cfg.validate()?;
+        tokio::pin!(shutdown);
+        let mut backoff = Backoff::new(cfg.initial_backoff, cfg.max_backoff);
+
+        loop {
+            let wait = tokio::select! {
+                () = &mut shutdown => return Ok(()),
+                res = self.discover() => match res {
+                    Ok(groups) => {
+                        backoff.reset();
+                        on_update(groups).await;
+                        cfg.interval
+                    }
+                    Err(err) => {
+                        let delay = backoff.next_delay();
+                        on_error(&err, delay);
+                        delay
+                    }
+                },
+            };
+            tokio::select! {
+                () = &mut shutdown => return Ok(()),
+                () = tokio::time::sleep(wait) => {}
+            }
+        }
     }
 
     /// Queries the Kubernetes API server over HTTP(S) using `reqwest` and returns the discovered
@@ -1306,28 +1446,54 @@ impl KubernetesPodDiscovery {
             http_cfg.bearer_token = Secret::new(trimmed);
         }
         let client = if let Some(c) = self.client.get() {
+            // Caller-supplied client: used as-is and never rebuilt.
             c.clone()
         } else {
-            if http_cfg.tls_config.ca.is_empty()
+            let uses_service_account_ca = http_cfg.tls_config.ca.is_empty()
                 && http_cfg.tls_config.ca_file.is_empty()
-                && !http_cfg.tls_config.insecure_skip_verify
-            {
-                if !Path::new(&self.in_cluster_ca_file).exists() {
-                    return Err(DiscoveryError::InvalidConfig(format!(
-                        "unable to read in-cluster CA certificate file {}",
-                        self.in_cluster_ca_file
-                    )));
+                && !http_cfg.tls_config.insecure_skip_verify;
+            // Compare file *contents*: Kubernetes rotates projected files by swapping symlinks,
+            // so modification times are unreliable. The file is tiny, so reading it each poll is cheap.
+            let current_ca = if uses_service_account_ca {
+                fs::read(&self.in_cluster_ca_file).ok()
+            } else {
+                None
+            };
+
+            let mut slot = self.lock_in_cluster_client();
+            // Rebuild when nothing is cached yet, or when both the cached and the current CA are
+            // readable and differ. A momentarily unreadable CA file (mid-rotation) keeps the
+            // working client instead of failing the poll.
+            let rebuild = match slot.as_ref() {
+                None => true,
+                Some(s) => {
+                    matches!((&s.ca, &current_ca), (Some(old), Some(new)) if old != new)
                 }
-                http_cfg
-                    .tls_config
-                    .ca_file
-                    .clone_from(&self.in_cluster_ca_file);
+            };
+            if rebuild {
+                if uses_service_account_ca {
+                    if current_ca.is_none() {
+                        return Err(DiscoveryError::InvalidConfig(format!(
+                            "unable to read in-cluster CA certificate file {}",
+                            self.in_cluster_ca_file
+                        )));
+                    }
+                    http_cfg
+                        .tls_config
+                        .ca_file
+                        .clone_from(&self.in_cluster_ca_file);
+                }
+                let built = http_cfg.build_client()?;
+                let generation = slot.as_ref().map_or(1, |s| s.generation + 1);
+                *slot = Some(InClusterClient {
+                    client: built.clone(),
+                    ca: current_ca,
+                    generation,
+                });
+                built
+            } else {
+                slot.as_ref().expect("checked above").client.clone()
             }
-            // Cache the built in-cluster client so subsequent polls reuse the TLS config and
-            // connection pool instead of re-reading the CA bundle on every cycle.
-            let built = http_cfg.build_client()?;
-            let _ = self.client.set(built);
-            self.client.get().expect("client initialized").clone()
         };
         Ok((base_url, client, http_cfg))
     }
@@ -1361,6 +1527,12 @@ impl KubernetesPodDiscovery {
             }
         }
         Ok(names)
+    }
+
+    fn lock_in_cluster_client(&self) -> MutexGuard<'_, Option<InClusterClient>> {
+        self.in_cluster_client
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -1904,6 +2076,10 @@ fn build_list_url(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::sync::Arc;
+
+    use super::super::{KubernetesRole, KubernetesSdConfig};
     use super::*;
 
     #[test]
@@ -2063,6 +2239,167 @@ mod tests {
             .with_own_namespace_file("/dev/null");
         let err = disc.resolve_namespaces().unwrap_err().to_string();
         assert_eq!(err, "could not read own namespace name (empty file)");
+    }
+
+    #[test]
+    fn run_backoff_doubles_caps_and_resets() {
+        let ms = Duration::from_millis;
+        let mut b = Backoff::new(ms(100), ms(500));
+        let seq: Vec<_> = (0..5).map(|_| b.next_delay()).collect();
+        assert_eq!(seq, vec![ms(100), ms(200), ms(400), ms(500), ms(500)]);
+        b.reset();
+        assert_eq!(b.next_delay(), ms(100));
+    }
+
+    #[test]
+    fn run_config_validation() {
+        assert!(KubernetesRunConfig::default().validate().is_ok());
+        let zero_interval = KubernetesRunConfig {
+            interval: Duration::ZERO,
+            ..KubernetesRunConfig::default()
+        };
+        assert!(zero_interval.validate().is_err());
+        let zero_backoff = KubernetesRunConfig {
+            initial_backoff: Duration::ZERO,
+            ..KubernetesRunConfig::default()
+        };
+        assert!(zero_backoff.validate().is_err());
+        let inverted = KubernetesRunConfig {
+            initial_backoff: Duration::from_secs(10),
+            max_backoff: Duration::from_secs(1),
+            ..KubernetesRunConfig::default()
+        };
+        assert!(inverted.validate().is_err());
+    }
+
+    // Two distinct valid CA certificates (the second is a freshly generated ECDSA P-256 CA).
+    const ROTATION_CA_A: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBSzCB8qADAgECAgEBMAoGCCqGSM49BAMCMBwxGjAYBgNVBAMMEVRlc3QgRGlz\n\
+Y292ZXJ5IENBMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAwWjAcMRow\n\
+GAYDVQQDDBFUZXN0IERpc2NvdmVyeSBDQTBZMBMGByqGSM49AgEGCCqGSM49AwEH\n\
+A0IABIh8inO1e0XFBqDBtcxv3BmM0MHgV2PZeF+BswiHPsQ63K6Xt/xGZS9ziRh8\n\
+bErqSNtv7W9shFuHxVmIuf+ROo+jIzAhMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0P\n\
+AQH/BAQDAgGGMAoGCCqGSM49BAMCA0gAMEUCIQCXh/u32CC/j81T+3oEJnRR0P8A\n\
+ZCXcq24++2iU8RQHuAIgTvD813EN4j4Wd++SFXpG+evSLLk+fyJse98OIktvI/E=\n\
+-----END CERTIFICATE-----\n";
+
+    const ROTATION_CA_B: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBlTCCATugAwIBAgIUBOpi9IG2sDwl3PBlgRgyiDRpSlowCgYIKoZIzj0EAwIw\n\
+HzEdMBsGA1UEAwwUUm90YXRlZCBEaXNjb3ZlcnkgQ0EwIBcNMjYxMjEwMjEzNzQ0\n\
+WhgPMjEyNjExMTYyMTM3NDRaMB8xHTAbBgNVBAMMFFJvdGF0ZWQgRGlzY292ZXJ5\n\
+IENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVw2FaNDU1F2mpqLexfidpufK\n\
+pOE57DNEoeBjwxTNCIDbtOAlJf2JRkr/zq5euc31fcbro55LmSDKU2eDbsSfu6NT\n\
+MFEwHQYDVR0OBBYEFAnfeI+GZJX2uQUCTVssCDBJUaQ6MB8GA1UdIwQYMBaAFAnf\n\
+eI+GZJX2uQUCTVssCDBJUaQ6MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwID\n\
+SAAwRQIhAK9+EVQC0U2J46tEf3VidshsOTaOHWN6pNymiup+/2o9AiBZskX5x7Py\n\
+9F3xpEQJkvQjYOHOwANIhWmRCTlUR3qsyQ==\n\
+-----END CERTIFICATE-----\n";
+
+    struct RotationTempDir(std::path::PathBuf);
+
+    impl RotationTempDir {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "scrape-rs-k8s-rotation-{}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for RotationTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn in_cluster_generation(disc: &KubernetesPodDiscovery) -> Option<u64> {
+        disc.lock_in_cluster_client().as_ref().map(|s| s.generation)
+    }
+
+    #[test]
+    fn in_cluster_client_is_rebuilt_only_when_ca_file_changes() {
+        let dir = RotationTempDir::new();
+        let ca_file = dir.0.join("ca.crt");
+        let tok_file = dir.0.join("token");
+        fs::write(&ca_file, ROTATION_CA_A).unwrap();
+        fs::write(&tok_file, "jwt").unwrap();
+
+        let mut disc = KubernetesPodDiscovery::new(KubernetesSdConfig {
+            role: Some(KubernetesRole::Pod),
+            ..KubernetesSdConfig::default()
+        })
+        .unwrap();
+        disc.in_cluster_ca_file = ca_file.to_string_lossy().into_owned();
+        disc.in_cluster_token_file = tok_file.to_string_lossy().into_owned();
+        let resolve = |d: &KubernetesPodDiscovery| {
+            d.resolve_in_cluster_endpoint_and_auth("10.96.0.1", "443")
+                .unwrap();
+        };
+
+        // Nothing is built until the first poll.
+        assert_eq!(in_cluster_generation(&disc), None);
+        resolve(&disc);
+        assert_eq!(in_cluster_generation(&disc), Some(1));
+
+        // Unchanged CA: the client (and its connection pool) is reused.
+        resolve(&disc);
+        assert_eq!(in_cluster_generation(&disc), Some(1));
+
+        // Rotated CA: the client is rebuilt with the new bundle.
+        fs::write(&ca_file, ROTATION_CA_B).unwrap();
+        resolve(&disc);
+        assert_eq!(in_cluster_generation(&disc), Some(2));
+        assert_eq!(
+            disc.lock_in_cluster_client()
+                .as_ref()
+                .unwrap()
+                .ca
+                .as_deref(),
+            Some(ROTATION_CA_B.as_bytes())
+        );
+
+        // CA file briefly missing mid-rotation: keep the working client instead of failing.
+        fs::remove_file(&ca_file).unwrap();
+        resolve(&disc);
+        assert_eq!(in_cluster_generation(&disc), Some(2));
+
+        // Clones share the cache, so a rotation seen through a clone rebuilds for everyone.
+        fs::write(&ca_file, ROTATION_CA_A).unwrap();
+        resolve(&disc.clone());
+        assert_eq!(in_cluster_generation(&disc), Some(3));
+    }
+
+    #[test]
+    fn caller_supplied_client_is_never_rebuilt_on_ca_change() {
+        let dir = RotationTempDir::new();
+        let ca_file = dir.0.join("ca.crt");
+        let tok_file = dir.0.join("token");
+        fs::write(&ca_file, ROTATION_CA_A).unwrap();
+        fs::write(&tok_file, "jwt").unwrap();
+
+        let mut disc = KubernetesPodDiscovery::with_client(
+            KubernetesSdConfig {
+                role: Some(KubernetesRole::Pod),
+                ..KubernetesSdConfig::default()
+            },
+            reqwest::Client::new(),
+        )
+        .unwrap();
+        disc.in_cluster_ca_file = ca_file.to_string_lossy().into_owned();
+        disc.in_cluster_token_file = tok_file.to_string_lossy().into_owned();
+
+        disc.resolve_in_cluster_endpoint_and_auth("10.96.0.1", "443")
+            .unwrap();
+        fs::write(&ca_file, ROTATION_CA_B).unwrap();
+        disc.resolve_in_cluster_endpoint_and_auth("10.96.0.1", "443")
+            .unwrap();
+        // The caller's client is used as-is; the in-cluster slot is never populated.
+        assert_eq!(in_cluster_generation(&disc), None);
     }
 
     #[test]
