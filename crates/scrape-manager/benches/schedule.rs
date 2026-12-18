@@ -20,6 +20,11 @@
 //! `pop_due`/`complete` bookkeeping rather than I/O or decoding. Only public API is used, so the
 //! same file runs against any revision of the scheduler.
 //!
+//! `run_raw` takes ownership of the targets, so each iteration clones the `Vec<ScrapeTarget>`
+//! inside the measured loop. That clone dominates `allocs/op` (several allocations per target) and
+//! is not scheduler cost. It is identical across revisions, so before/after comparisons stay
+//! valid, but do not read the absolute `allocs/op` and `B/op` as scheduler allocations.
+//!
 //! Recommended CLI invocation:
 //! ```sh
 //! cargo bench -p prometheus-scrape-manager --bench schedule -- -bench '^BenchmarkSchedule' -benchtime 500ms -count 6 -cpu 2 -benchmem | tee ${bench}.txt
