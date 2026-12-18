@@ -18,7 +18,10 @@ use std::time::Duration;
 #[cfg(feature = "arrow")]
 use prometheus_expfmt::arrow::{DecodeBudget, DecodeOptions};
 use prometheus_expfmt::format::EscapingScheme;
+use prometheus_relabel::Config as RelabelConfig;
 
+use crate::config::{DEFAULT_SCRAPE_PROTOCOLS, ScrapeProtocol};
+use crate::http_config::HttpClientConfig;
 use crate::scrape::ScrapeError;
 
 /// Default interval between scrapes of the same target (`15s`).
@@ -286,6 +289,36 @@ pub struct ScrapeConfig {
     pub max_data_points_per_batch: usize,
     /// `User-Agent` header value sent on HTTP scrape requests.
     pub user_agent: String,
+    /// Maximum samples accepted per scrape (`0` disables the limit).
+    pub sample_limit: u64,
+    /// Maximum labels per sample (`0` disables the limit).
+    pub label_limit: u64,
+    /// Maximum label name length in bytes (`0` disables the limit).
+    pub label_name_length_limit: u64,
+    /// Maximum label value length in bytes (`0` disables the limit).
+    pub label_value_length_limit: u64,
+    /// Keep scraped labels on conflict with target labels instead of renaming them to `exported_*`.
+    pub honor_labels: bool,
+    /// Use timestamps exposed by the target instead of the scrape time.
+    pub honor_timestamps: bool,
+    /// Track staleness of series that expose explicit timestamps.
+    pub track_timestamps_staleness: bool,
+    /// Scrape native histograms.
+    pub scrape_native_histograms: bool,
+    /// Also ingest the classic series of histograms that expose native buckets. Always `false`.
+    pub always_scrape_classic_histograms: bool,
+    /// Convert classic histograms to native histograms with custom buckets. Always `true`.
+    pub convert_classic_histograms_to_nhcb: bool,
+    /// Target relabeling rules.
+    pub relabel_configs: Vec<RelabelConfig>,
+    /// Metric relabeling rules applied to scraped series.
+    pub metric_relabel_configs: Vec<RelabelConfig>,
+    /// Scrape protocols in order of preference.
+    pub scrape_protocols: Vec<ScrapeProtocol>,
+    /// Protocol assumed when the target omits or sends an unrecognized `Content-Type`.
+    pub fallback_scrape_protocol: Option<ScrapeProtocol>,
+    /// HTTP client settings (TLS, proxy, redirects, authentication and custom headers).
+    pub http_client_config: HttpClientConfig,
     /// Cooperative per-step parsing budget when the `arrow` feature is enabled.
     #[cfg(feature = "arrow")]
     pub decode_budget: DecodeBudget,
@@ -311,6 +344,21 @@ impl Default for ScrapeConfig {
             max_retained_decoder_bytes: DEFAULT_MAX_RETAINED_DECODER_BYTES,
             max_data_points_per_batch: DEFAULT_MAX_DATA_POINTS_PER_BATCH,
             user_agent: DEFAULT_USER_AGENT.to_owned(),
+            sample_limit: 0,
+            label_limit: 0,
+            label_name_length_limit: 0,
+            label_value_length_limit: 0,
+            honor_labels: false,
+            honor_timestamps: true,
+            track_timestamps_staleness: false,
+            scrape_native_histograms: false,
+            always_scrape_classic_histograms: false,
+            convert_classic_histograms_to_nhcb: true,
+            relabel_configs: Vec::new(),
+            metric_relabel_configs: Vec::new(),
+            scrape_protocols: DEFAULT_SCRAPE_PROTOCOLS.to_vec(),
+            fallback_scrape_protocol: None,
+            http_client_config: HttpClientConfig::default(),
             #[cfg(feature = "arrow")]
             decode_budget: DecodeBudget::default(),
             #[cfg(feature = "arrow")]
@@ -417,6 +465,97 @@ impl ScrapeConfig {
     #[must_use]
     pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
         self.user_agent = user_agent.into();
+        self
+    }
+
+    /// Sets [`ScrapeConfig::sample_limit`].
+    #[must_use]
+    pub const fn with_sample_limit(mut self, limit: u64) -> Self {
+        self.sample_limit = limit;
+        self
+    }
+
+    /// Sets [`ScrapeConfig::label_limit`].
+    #[must_use]
+    pub const fn with_label_limit(mut self, limit: u64) -> Self {
+        self.label_limit = limit;
+        self
+    }
+
+    /// Sets [`ScrapeConfig::label_name_length_limit`].
+    #[must_use]
+    pub const fn with_label_name_length_limit(mut self, limit: u64) -> Self {
+        self.label_name_length_limit = limit;
+        self
+    }
+
+    /// Sets [`ScrapeConfig::label_value_length_limit`].
+    #[must_use]
+    pub const fn with_label_value_length_limit(mut self, limit: u64) -> Self {
+        self.label_value_length_limit = limit;
+        self
+    }
+
+    /// Sets [`ScrapeConfig::honor_labels`].
+    #[must_use]
+    pub const fn with_honor_labels(mut self, honor: bool) -> Self {
+        self.honor_labels = honor;
+        self
+    }
+
+    /// Sets [`ScrapeConfig::honor_timestamps`].
+    #[must_use]
+    pub const fn with_honor_timestamps(mut self, honor: bool) -> Self {
+        self.honor_timestamps = honor;
+        self
+    }
+
+    /// Sets [`ScrapeConfig::track_timestamps_staleness`].
+    #[must_use]
+    pub const fn with_track_timestamps_staleness(mut self, track: bool) -> Self {
+        self.track_timestamps_staleness = track;
+        self
+    }
+
+    /// Sets [`ScrapeConfig::scrape_native_histograms`].
+    #[must_use]
+    pub const fn with_scrape_native_histograms(mut self, scrape: bool) -> Self {
+        self.scrape_native_histograms = scrape;
+        self
+    }
+
+    /// Sets [`ScrapeConfig::relabel_configs`].
+    #[must_use]
+    pub fn with_relabel_configs(mut self, configs: Vec<RelabelConfig>) -> Self {
+        self.relabel_configs = configs;
+        self
+    }
+
+    /// Sets [`ScrapeConfig::metric_relabel_configs`].
+    #[must_use]
+    pub fn with_metric_relabel_configs(mut self, configs: Vec<RelabelConfig>) -> Self {
+        self.metric_relabel_configs = configs;
+        self
+    }
+
+    /// Sets [`ScrapeConfig::scrape_protocols`].
+    #[must_use]
+    pub fn with_scrape_protocols(mut self, protocols: Vec<ScrapeProtocol>) -> Self {
+        self.scrape_protocols = protocols;
+        self
+    }
+
+    /// Sets [`ScrapeConfig::fallback_scrape_protocol`].
+    #[must_use]
+    pub const fn with_fallback_scrape_protocol(mut self, protocol: Option<ScrapeProtocol>) -> Self {
+        self.fallback_scrape_protocol = protocol;
+        self
+    }
+
+    /// Sets [`ScrapeConfig::http_client_config`].
+    #[must_use]
+    pub fn with_http_client_config(mut self, config: HttpClientConfig) -> Self {
+        self.http_client_config = config;
         self
     }
 

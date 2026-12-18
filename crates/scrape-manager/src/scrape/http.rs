@@ -24,6 +24,7 @@ use reqwest::header::{
 };
 use tokio::time::Instant;
 
+use crate::http_config::{HttpClientConfig, HttpConfigError};
 use crate::scrape::{BodyBufferPool, PooledBodyBuffer, ScrapeConfig, ScrapeTarget};
 
 const SCRAPE_TIMEOUT_HEADER: &str = "X-Prometheus-Scrape-Timeout-Seconds";
@@ -69,6 +70,15 @@ pub enum ScrapeError {
     #[cfg(feature = "arrow")]
     #[error("failed to decode exposition payload: {0}")]
     Decode(#[from] DecodeError),
+}
+
+impl From<HttpConfigError> for ScrapeError {
+    fn from(err: HttpConfigError) -> Self {
+        match err {
+            HttpConfigError::Http(err) => Self::from(err),
+            other => Self::InvalidConfig(other.to_string()),
+        }
+    }
 }
 
 impl From<reqwest::Error> for ScrapeError {
@@ -199,25 +209,21 @@ pub struct ReqwestFetcher {
     scrape_timeout: Duration,
     enable_compression: bool,
     max_body_bytes: usize,
+    http_client_config: HttpClientConfig,
 }
 
 impl ReqwestFetcher {
-    /// Builds a new [`ReqwestFetcher`] with a default `reqwest::Client` configured from `config`.
+    /// Builds a new [`ReqwestFetcher`] whose `reqwest::Client` comes from
+    /// [`ScrapeConfig::http_client_config`].
     ///
     /// # Errors
     ///
     /// Returns [`ScrapeError`] if `config` fails validation or the HTTP client cannot be built.
     pub fn new(config: &ScrapeConfig) -> Result<Self, ScrapeError> {
         config.validate()?;
-        // Disable automatic `reqwest` response decompression even if downstream crates enable
-        // `reqwest` compression features via Cargo unification, keeping `wire_bytes` and
+        // `build_client` disables automatic response decompression, keeping `wire_bytes` and
         // `max_body_bytes` enforcement exact.
-        let client = reqwest::Client::builder()
-            .no_gzip()
-            .no_brotli()
-            .no_zstd()
-            .no_deflate()
-            .build()?;
+        let client = config.http_client_config.build_client()?;
         Self::with_client(client, config)
     }
 
@@ -231,6 +237,9 @@ impl ReqwestFetcher {
     /// # Errors
     ///
     /// Returns [`ScrapeError::InvalidConfig`] if `config` fails validation.
+    ///
+    /// Authentication and custom headers from [`ScrapeConfig::http_client_config`] are still
+    /// applied to every request.
     pub fn with_client(
         client: reqwest::Client,
         config: &ScrapeConfig,
@@ -253,6 +262,7 @@ impl ReqwestFetcher {
             scrape_timeout: config.scrape_timeout,
             enable_compression: config.enable_compression,
             max_body_bytes: config.effective_max_body_bytes(),
+            http_client_config: config.http_client_config.clone(),
         })
     }
 }
@@ -279,6 +289,7 @@ impl TargetFetcher for ReqwestFetcher {
             .header(ACCEPT_ENCODING, accept_encoding)
             .header(SCRAPE_TIMEOUT_HEADER, self.timeout_header.clone())
             .header(USER_AGENT, self.user_agent.clone());
+        let req = self.http_client_config.apply_to_request(req)?;
 
         // NOTE: Do not lease a `PooledBodyBuffer` while awaiting response headers. Slow targets
         // that stall on TCP connect or server-side metric collection hold zero payload memory.
