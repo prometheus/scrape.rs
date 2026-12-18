@@ -31,5 +31,6 @@ pub mod protobuf;
 pub mod __bench {
     pub use crate::parse::{
         Entry, LabelsBuffer, OpenMetrics2Parser, OpenMetricsParser, Parser, PromParser,
+        ProtobufParser,
     };
 }
