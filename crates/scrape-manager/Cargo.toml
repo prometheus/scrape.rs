@@ -39,6 +39,7 @@ url = { workspace = true }
 benchfmt = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tokio-rustls = { workspace = true }
 

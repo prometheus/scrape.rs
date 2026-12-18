@@ -387,10 +387,13 @@ fn kubernetes_sd_config_validation_matches_prometheus() {
         ..KubernetesSdConfig::default()
     };
     dir_cfg.set_directory("/etc/prometheus");
-    assert_eq!(dir_cfg.kubeconfig_file, "/etc/prometheus/certs/kubeconfig");
     assert_eq!(
-        dir_cfg.http_client_config.bearer_token_file,
-        "/etc/prometheus/secrets/token"
+        Path::new(&dir_cfg.kubeconfig_file),
+        Path::new("/etc/prometheus/certs/kubeconfig")
+    );
+    assert_eq!(
+        Path::new(&dir_cfg.http_client_config.bearer_token_file),
+        Path::new("/etc/prometheus/secrets/token")
     );
 }
 

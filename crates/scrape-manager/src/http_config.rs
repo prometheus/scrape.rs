@@ -23,7 +23,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path, is_separator};
 
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use serde::de::{self, Visitor};
@@ -67,44 +67,84 @@ pub fn join_dir(dir: &str, path: &str) -> String {
     if path.is_empty() || Path::new(path).is_absolute() {
         return path.to_owned();
     }
-    if dir.is_empty() || dir == "." {
+    if dir.is_empty() {
         return clean_path(path);
     }
-    clean_path(&format!("{}/{}", dir.trim_end_matches('/'), path))
+    // Ad for the `filepath.Join` behavior: if `dir` is a Windows drive letter without a trailing separator, +
+    // the result is drive-relative (e.g., `C:` + `foo` = `C:foo`), not rooted (e.g., `C:\foo`).
+    // This matches Go's `filepath.Join` behavior, for Prometheus config compatibility.
+    let mut joined = dir.to_owned();
+    if dir.ends_with(is_separator) {
+        joined.push_str(path.trim_start_matches(is_separator));
+    } else {
+        if !(cfg!(windows) && dir.ends_with(':')) {
+            joined.push(MAIN_SEPARATOR);
+        }
+        joined.push_str(path);
+    }
+    clean_path(&joined)
 }
 
-/// Lexically cleans a slash-separated path matching Go's `filepath.Clean`.
-pub fn clean_path(path: &str) -> String {
-    if path.is_empty() {
-        return ".".to_owned();
-    }
-    let rooted = path.starts_with('/');
-    let mut stack: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                if let Some(&last) = stack.last() {
-                    if last != ".." {
-                        stack.pop();
-                    } else if !rooted {
-                        stack.push("..");
-                    }
-                } else if !rooted {
-                    stack.push("..");
-                }
+/// Separates a Windows drive or UNC share from the path to clean or glob.
+pub(crate) fn split_volume(path: &str) -> (&str, &str) {
+    let end_after = |n| {
+        path.match_indices(is_separator)
+            .nth(n)
+            .map_or(path.len(), |(i, _)| i)
+    };
+    let len = match Path::new(path).components().next() {
+        Some(Component::Prefix(prefix)) => prefix.as_os_str().len(),
+        // Go also recognizes NT device paths and incomplete UNC shares.
+        _ if cfg!(windows) && path.starts_with(r"\??\") => {
+            match path.split(is_separator).nth(2) {
+                Some(name) if name.eq_ignore_ascii_case("UNC") => end_after(4), // \??\UNC\host\share
+                _ => end_after(2),                                              // \??\C:
             }
-            other => stack.push(other),
+        }
+        _ if cfg!(windows) && (path.starts_with(r"\\") || path.starts_with("//")) => end_after(3),
+        _ => return ("", path),
+    };
+    let (volume, tail) = path.split_at(len);
+    if volume.split(is_separator).any(|part| part == "..") {
+        return ("", path);
+    }
+    (volume, tail)
+}
+
+/// Cleans a path lexically with native separators, without accessing the filesystem.
+pub fn clean_path(path: &str) -> String {
+    let (volume, path) = split_volume(path);
+    let rooted = path.starts_with(is_separator);
+    let mut parts = Vec::new();
+    for part in path.split(is_separator) {
+        match part {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|&last| last != "..") => {
+                parts.pop();
+            }
+            ".." if rooted => {}
+            _ => parts.push(part),
         }
     }
-    let joined = stack.join("/");
-    if rooted {
-        format!("/{joined}")
-    } else if joined.is_empty() {
-        ".".to_owned()
-    } else {
-        joined
+
+    // As in filepath.Clean, removing a/.. must not create a drive or device path.
+    if cfg!(windows) && volume.is_empty() {
+        let first = parts.first().copied().unwrap_or_default();
+        let new_drive = !rooted && first.contains(':') && !path.starts_with(first);
+        if new_drive || (rooted && first == "??") {
+            parts.insert(0, ".");
+        }
     }
+
+    let mut clean = volume.replace('/', MAIN_SEPARATOR_STR);
+    if rooted {
+        clean.push(MAIN_SEPARATOR);
+    } else if parts.is_empty() && !volume.starts_with(is_separator) {
+        // An empty relative path is `.` (or `C:.`), but a bare UNC share is a root.
+        clean.push('.');
+    }
+    clean.push_str(&parts.join(MAIN_SEPARATOR_STR));
+    clean
 }
 
 /// Deserializes a `String` while also accepting integer, float, or boolean YAML scalars
