@@ -28,6 +28,17 @@ const NORMAL_NAN: u64 = 0x7ff8_0000_0000_0001;
 
 const CREATED_SUFFIX: &[u8] = b"_created";
 
+/// Outcome of the last `_created` lookahead scan, valid while `lexer.pos <= limit`.
+#[derive(Clone, Copy, Debug)]
+struct Lookahead {
+    /// Byte offset of the first `_created` line, non-series entry, or error reached by the scan.
+    limit: usize,
+    /// Valid millisecond timestamp when `limit` is a `_created` line with a finite in-range value.
+    /// Its series key is stored in `start_timestamp_key`. `None` for non-series entries, errors, or
+    /// unusable `_created` values.
+    created_ts: Option<i64>,
+}
+
 /// Reusable scratch buffers for [`OpenMetricsParser`] so callers can preserve capacity across
 /// scrapes without lifetime coupling.
 #[derive(Default)]
@@ -82,6 +93,7 @@ pub(crate) struct OpenMetricsParserState {
     peek_labels: Vec<LabelSpan>,
     start_timestamp_key: Vec<u8>,
     start_timestamp: Option<i64>,
+    lookahead: Option<Lookahead>,
 }
 
 impl OpenMetricsParserState {
@@ -128,9 +140,14 @@ pub struct OpenMetricsParser<'a> {
     exemplar_labels: Vec<LabelSpan>,
     /// Labels buffer lent to the start timestamp lookahead, so it does not allocate per call.
     peek_labels: Vec<LabelSpan>,
-    /// Go's start timestamp cache: the series key and start timestamp of the last hit.
+    /// Series key shared by the last-hit cache (`start_timestamp`) and the active lookahead
+    /// (`lookahead`). Both can never hold different keys at once: `start_timestamp` only becomes
+    /// `Some` by matching `lookahead`, and any non-matching query clears `start_timestamp`.
     start_timestamp_key: Vec<u8>,
     start_timestamp: Option<i64>,
+    /// Cached boundary from the last forward `_created` scan, avoiding O(n²) rescanning across a
+    /// family.
+    lookahead: Option<Lookahead>,
 }
 
 impl<'a> OpenMetricsParser<'a> {
@@ -160,6 +177,7 @@ impl<'a> OpenMetricsParser<'a> {
             peek_labels: scratch.peek_labels,
             start_timestamp_key: scratch.start_timestamp_key,
             start_timestamp: None,
+            lookahead: None,
         }
     }
 
@@ -184,6 +202,7 @@ impl<'a> OpenMetricsParser<'a> {
             peek_labels: self.peek_labels,
             start_timestamp_key: self.start_timestamp_key,
             start_timestamp: self.start_timestamp,
+            lookahead: self.lookahead,
         }
     }
 
@@ -208,6 +227,7 @@ impl<'a> OpenMetricsParser<'a> {
             peek_labels: state.peek_labels,
             start_timestamp_key: state.start_timestamp_key,
             start_timestamp: state.start_timestamp,
+            lookahead: state.lookahead,
         }
     }
 
@@ -294,6 +314,7 @@ impl<'a> OpenMetricsParser<'a> {
             Token::Type => {
                 self.metric_type = parse_metric_type(raw_text)?;
                 self.start_timestamp = None;
+                self.lookahead = None;
                 Ok(Entry::Type)
             }
             Token::Help => {
@@ -507,6 +528,45 @@ impl<'a> OpenMetricsParser<'a> {
         let name = self.metric_name();
         &name[..self.family_name_len.min(name.len())]
     }
+
+    /// Scans forward from the current cursor to the first `_created` line, non-series entry, or
+    /// parse error, caching the outcome so later series before that boundary do not rescan.
+    fn scan_start_timestamp(&mut self) -> Lookahead {
+        let mut peek = OpenMetricsParser::new(self.lexer.input);
+        peek.lexer = self.lexer.clone();
+        peek.peeking = true;
+        peek.metric_type = self.metric_type;
+        peek.labels = std::mem::take(&mut self.peek_labels);
+        let lookahead = loop {
+            if !matches!(peek.next_entry(), Ok(Some(Entry::Series))) {
+                break Lookahead {
+                    limit: peek.line_start,
+                    created_ts: None,
+                };
+            }
+            let Some(peeked_family) = peek.metric_name().strip_suffix(CREATED_SUFFIX) else {
+                continue;
+            };
+            let millis = peek.value * 1000.0;
+            // Go converts NaN and Inf into a timestamp that looks valid; also ignore values
+            // outside the representable i64 millisecond range instead of saturating to i64::MAX.
+            let created_ts = (i64::MIN as f64..i64::MAX as f64)
+                .contains(&millis)
+                .then_some(millis as i64);
+            if created_ts.is_some() {
+                self.start_timestamp_key.clear();
+                self.start_timestamp_key
+                    .extend(peek.series_key(peeked_family));
+            }
+            break Lookahead {
+                limit: peek.line_start,
+                created_ts,
+            };
+        };
+        self.peek_labels = std::mem::take(&mut peek.labels);
+        self.lookahead = Some(lookahead);
+        lookahead
+    }
 }
 
 impl<'a> Parser<'a> for OpenMetricsParser<'a> {
@@ -598,8 +658,8 @@ impl<'a> Parser<'a> for OpenMetricsParser<'a> {
         Some(exemplar)
     }
 
-    /// Peeks ahead for the `_created` line of the current series, like Go's `StartTimestamp`,
-    /// including its cache of the last hit.
+    /// Peeks ahead for the `_created` line of the current series, matching Go's `StartTimestamp`
+    /// results while caching the lookahead boundary so each family is lexed in O(n).
     fn start_timestamp(&mut self) -> Option<i64> {
         if !requires_start_timestamp(self.metric_type) {
             self.start_timestamp = None;
@@ -613,32 +673,14 @@ impl<'a> Parser<'a> for OpenMetricsParser<'a> {
         {
             return Some(cached);
         }
-        let mut peek = OpenMetricsParser::new(self.lexer.input);
-        peek.lexer = self.lexer.clone();
-        peek.peeking = true;
-        peek.metric_type = self.metric_type;
-        peek.labels = std::mem::take(&mut self.peek_labels);
-        let found = loop {
-            if !matches!(peek.next_entry(), Ok(Some(Entry::Series))) {
-                break None;
-            }
-            let Some(peeked_family) = peek.metric_name().strip_suffix(CREATED_SUFFIX) else {
-                continue;
-            };
-            let same_series = peek.series_key(peeked_family).eq(self.series_key(family));
-            let millis = peek.value * 1000.0;
-            // Go converts NaN and Inf into a timestamp that looks valid; also ignore values
-            // outside the representable i64 millisecond range instead of saturating to i64::MAX.
-            break (same_series && (i64::MIN as f64..i64::MAX as f64).contains(&millis))
-                .then_some(millis as i64);
+        let lookahead = match self.lookahead {
+            Some(cached) if self.lexer.pos <= cached.limit => cached,
+            _ => self.scan_start_timestamp(),
         };
-        self.peek_labels = std::mem::take(&mut peek.labels);
-        if found.is_some() {
-            let mut key = std::mem::take(&mut self.start_timestamp_key);
-            key.clear();
-            key.extend(self.series_key(family));
-            self.start_timestamp_key = key;
-        }
+        let found = lookahead.created_ts.filter(|_| {
+            self.series_key(family)
+                .eq(self.start_timestamp_key.iter().copied())
+        });
         self.start_timestamp = found;
         found
     }
@@ -990,6 +1032,92 @@ mod tests {
             start_timestamps(input.as_bytes()),
             [("my.counter_total".to_owned(), Some(7000))]
         );
+    }
+
+    #[test]
+    fn start_timestamp_large_family_last_series_created() {
+        use std::fmt::Write as _;
+
+        let n = 5_000usize;
+        let mut input = String::with_capacity(n * 32 + 64);
+        input.push_str("# TYPE c counter\n");
+        for i in 0..n {
+            let _ = writeln!(input, "c_total{{i=\"{i}\"}} {i}");
+        }
+        let _ = writeln!(input, "c_created{{i=\"{}\"}} 42", n - 1);
+        input.push_str("# EOF\n");
+
+        let got = start_timestamps(input.as_bytes());
+        assert_eq!(got.len(), n);
+        assert!(got[..n - 1].iter().all(|(_, ts)| ts.is_none()));
+        assert_eq!(got[n - 1].1, Some(42_000));
+    }
+
+    #[test]
+    fn start_timestamp_interleaved_created_lines() {
+        // Exercises lookahead caching across interleaved `_created` lines, cache expiry past
+        // `_created`, non-finite `_created` values, and mid-family metadata entries.
+        let input = concat!(
+            "# TYPE foo counter\n",
+            // First `_created` belongs to a="2", so Go returns None for a="1" and 200s for a="2".
+            "foo_total{a=\"1\"} 1\n",
+            "foo_total{a=\"2\"} 2\n",
+            "foo_created{a=\"2\"} 200\n",
+            "foo_created{a=\"1\"} 100\n",
+            // Past both `_created` lines: lookahead must rescan and find a="3".
+            "foo_total{a=\"3\"} 3\n",
+            "foo_created{a=\"3\"} 300\n",
+            // a="4" hits its `_created`, a="5" misses and clears the last-hit cache, so a second
+            // a="4" after `_created` misses.
+            "foo_total{a=\"4\"} 4\n",
+            "foo_total{a=\"5\"} 5\n",
+            "foo_created{a=\"4\"} 400\n",
+            "foo_total{a=\"4\"} 4\n",
+            // Non-finite `_created` stops lookahead for the first a="6"; the second a="6" is past
+            // it and rescans to find 600s.
+            "foo_total{a=\"6\"} 6\n",
+            "foo_created{a=\"6\"} NaN\n",
+            "foo_total{a=\"6\"} 6\n",
+            "foo_created{a=\"6\"} 600\n",
+            // Mid-family `# HELP` stops lookahead for a="7" without resetting `metric_type`, so
+            // a="8" past `# HELP` rescans and finds 800s.
+            "foo_total{a=\"7\"} 7\n",
+            "# HELP foo still counter\n",
+            "foo_total{a=\"8\"} 8\n",
+            "foo_created{a=\"8\"} 800\n",
+            "# EOF\n",
+        );
+
+        let want = vec![
+            ("foo_total".to_owned(), None),
+            ("foo_total".to_owned(), Some(200_000)),
+            ("foo_total".to_owned(), Some(300_000)),
+            ("foo_total".to_owned(), Some(400_000)),
+            ("foo_total".to_owned(), None),
+            ("foo_total".to_owned(), None),
+            ("foo_total".to_owned(), None),
+            ("foo_total".to_owned(), Some(600_000)),
+            ("foo_total".to_owned(), None),
+            ("foo_total".to_owned(), Some(800_000)),
+        ];
+        assert_eq!(start_timestamps(input.as_bytes()), want);
+
+        // Detaching and reattaching parser state between entries must preserve the same results.
+        let bytes = input.as_bytes();
+        let mut state = OpenMetricsParser::new(bytes).into_state();
+        let mut roundtripped = Vec::new();
+        loop {
+            let mut parser = OpenMetricsParser::from_state(bytes, state);
+            let Some(entry) = parser.next_entry().unwrap() else {
+                break;
+            };
+            if entry == Entry::Series {
+                let name = String::from_utf8_lossy(parser.metric_name()).into_owned();
+                roundtripped.push((name, parser.start_timestamp()));
+            }
+            state = parser.into_state();
+        }
+        assert_eq!(roundtripped, want);
     }
 
     #[test]
