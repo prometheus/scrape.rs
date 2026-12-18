@@ -1115,7 +1115,7 @@ dependencies = [
 
 [[package]]
 name = "prometheus-expfmt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1130,7 +1130,7 @@ dependencies = [
 
 [[package]]
 name = "prometheus-relabel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "benchfmt",
  "md-5",
@@ -1142,7 +1142,7 @@ dependencies = [
 
 [[package]]
 name = "prometheus-scrape-manager"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "benchfmt",

@@ -8,19 +8,22 @@ members = [
 exclude = ["tests/otap-compat"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
 repository = "https://github.com/prometheus/scrape.rs"
 
 [workspace.dependencies]
-prometheus-expfmt = { version = "0.1.0", path = "crates/expfmt", default-features = false }
-prometheus-relabel = { version = "0.1.0", path = "crates/relabel" }
+prometheus-expfmt = { version = "0.2.0", path = "crates/expfmt", default-features = false }
+prometheus-relabel = { version = "0.2.0", path = "crates/relabel" }
 
-arrow-array = { version = "59", default-features = false }
-arrow-buffer = { version = "59", default-features = false }
-arrow-schema = { version = "59", default-features = false }
+# NOTE: Widening the Arrow range changes which Arrow versions the public APIs expose, so it needs
+# a minor release while the crates are 0.x. Update the CI `arrow` matrix and `msrv` job when you
+# change this range.
+arrow-array = { version = ">=59, <61", default-features = false }
+arrow-buffer = { version = ">=59, <61", default-features = false }
+arrow-schema = { version = ">=59, <61", default-features = false }
 base64 = "0.23"
 benchfmt = { git = "https://github.com/bwplotka/benchfmt.rs" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

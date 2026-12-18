@@ -65,12 +65,76 @@ run = "mbx clippy --locked -p prometheus-expfmt --all-targets --no-default-featu
 # force both trees into one directory.
 [tasks.otap-lint]
 description = "Check the OTAP compatibility suite with Clippy; extra arguments go to cargo"
+depends = ["otap-pin-arrow"]
 usage = 'arg "<cargo_args>" var=#true required=#false help="Extra arguments for cargo clippy"'
 run = 'eval "set -- ${usage_cargo_args:-}"; mbx clippy --manifest-path tests/otap-compat/Cargo.toml --all-targets "$@" -- -D warnings'
 
 [tasks.otap-test]
 description = "Run the OTAP compatibility suite"
+depends = ["otap-pin-arrow"]
 run = "mbx test --manifest-path tests/otap-compat/Cargo.toml"
+
+# A fresh resolve here can pick a newer Arrow major for prometheus-expfmt than the one
+# otel-arrow-dfe-pdata uses, and the two `RecordBatch` types stop matching.
+[tasks.otap-pin-arrow]
+description = "Resolve the OTAP compatibility suite to the Arrow version otel-arrow-dfe-pdata uses"
+shell = "bash -c"
+run = '''
+set -euo pipefail
+m=tests/otap-compat/Cargo.toml
+target="$(cargo tree --manifest-path "$m" -p otel-arrow-dfe-pdata --depth 1 -e normal,dev --prefix none --format '{p}' | sed -n -E 's/^arrow-schema v([^ ]+).*/\1/p' | sort -u)"
+if [ -z "$target" ] || [ "$(echo "$target" | wc -l)" -ne 1 ]; then
+  echo "expected one arrow-schema version under otel-arrow-dfe-pdata, got: '${target}'" >&2
+  exit 1
+fi
+ARROW_PIN_MANIFEST="$m" mise run arrow-pin "$target"
+'''
+
+# `cargo update --precise` only pins the first `-p` spec, so each Arrow crate is updated on its
+# own, from every version currently locked.
+[tasks.arrow-pin]
+description = "Rewrite Cargo.lock to an exact Arrow version, such as 60.2.0; do not commit the result"
+usage = 'arg "<version>" help="Exact Arrow version"'
+shell = "bash -c"
+run = '''
+set -euo pipefail
+manifest="${ARROW_PIN_MANIFEST:-Cargo.toml}"
+for crate in arrow-array arrow-data arrow-buffer arrow-schema; do
+  locked="$(cargo tree --manifest-path "$manifest" --all-features -e normal,build,dev --prefix none --format '{p}' | sed -n -E "s/^${crate} v([^ ]+).*/\1/p" | sort -u)"
+  for old in $locked; do
+    if [ "$old" != "${usage_version}" ]; then
+      cargo update --manifest-path "$manifest" -p "${crate}@${old}" --precise "${usage_version}"
+    fi
+  done
+done
+'''
+
+[tasks.arrow-check]
+description = "Fail unless Cargo.lock resolves a single Arrow major version, optionally a specific one such as 59"
+usage = 'arg "[expected]" help="Arrow version prefix every Arrow crate must match, such as 59 or 60.2.0"'
+shell = "bash -c"
+run = '''
+set -euo pipefail
+expected="${usage_expected:-}"
+versions="$(cargo tree --locked --all-features -e normal,build,dev --prefix none --format '{p}' | sed -n -E 's/^arrow(-[a-z-]+)? v([^ ]+).*/\2/p' | sort -u)"
+if [ -z "$versions" ]; then
+  echo "no Arrow crates in the dependency graph" >&2
+  exit 1
+fi
+echo "Arrow versions: $(echo "$versions" | tr '\n' ' ')"
+if [ "$(echo "$versions" | cut -d. -f1 | sort -u | wc -l)" -ne 1 ]; then
+  echo "Cargo.lock resolves more than one Arrow major version" >&2
+  exit 1
+fi
+if [ -n "$expected" ]; then
+  for v in $versions; do
+    case "$v" in
+      "$expected" | "$expected".*) ;;
+      *) echo "Arrow $v does not match the expected version $expected" >&2; exit 1 ;;
+    esac
+  done
+fi
+'''
 
 [tasks.build-benches]
 description = "Compile benchmarks without running them"
@@ -98,6 +162,7 @@ run = [
 description = "Run every check the CI Rust job runs, in CI order"
 run = [
     "mise run fmt-check",
+    "mise run arrow-check 59",
     "mise run lint",
     "mise run lint-no-default",
     "mise run lint-arrow-no-dto",

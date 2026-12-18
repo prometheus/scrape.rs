@@ -60,11 +60,22 @@ Run the workspace unit and fixture test suite:
 mise run test
 ```
 
+The crates accept Arrow 59 and 60 (`>=59, <61`). Cargo prefers the newest match on a fresh resolve or `cargo update`, so a dependent project that uses Arrow 59 elsewhere must pin its Arrow crates to `59.x` in its own lockfile, for example with `cargo update -p arrow-array --precise 59.3.2` and the same for `arrow-buffer`, `arrow-data`, and `arrow-schema`. `Cargo.lock` here stays on Arrow 59. To test against Arrow 60 the way CI does, rewrite the lockfile, run the checks, and then restore it with `git checkout Cargo.lock`:
+
+```sh
+mise run arrow-pin 60.2.0
+mise run arrow-check 60.2.0
+mise run lint
+mise run test
+```
+
 Run the [`otel-arrow-dfe-pdata`](https://github.com/open-telemetry/otel-arrow/tree/main/rust/otap-dataflow/crates/pdata) compatibility test suite, a separate workspace with its own manifest:
 
 ```sh
 mise run otap-test
 ```
+
+The suite's `Cargo.lock` is gitignored, so a fresh resolve picks Arrow 60 for `prometheus-expfmt` while `otel-arrow-dfe-pdata` uses Arrow 59. `otap-lint` and `otap-test` run `mise run otap-pin-arrow` first to align them. If you run plain Cargo in `tests/otap-compat` instead, run that task once before building.
 
 Run the Go differential fixture extractor and tests (requires Go):
 
