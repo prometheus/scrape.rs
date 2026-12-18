@@ -17,15 +17,21 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, oneshot};
 
 use prometheus_scrape_manager::config::load as load_prometheus_config;
 use prometheus_scrape_manager::discovery::kubernetes::{
     Job, KubernetesAttachMetadataConfig, KubernetesMetadataContext, KubernetesNamespaceDiscovery,
-    KubernetesPodDiscovery, KubernetesRole, KubernetesSdConfig, KubernetesSelectorConfig,
-    Namespace, Node, OwnerReference, Pod, ReplicaSet, build_pod_target_group,
-    build_pod_target_groups,
+    KubernetesPodDiscovery, KubernetesRole, KubernetesRunConfig, KubernetesSdConfig,
+    KubernetesSelectorConfig, Namespace, Node, OwnerReference, Pod, ReplicaSet,
+    build_pod_target_group, build_pod_target_groups,
 };
-use prometheus_scrape_manager::discovery::{ADDRESS_LABEL, DiscoveryConfigs, LabelSet};
+use prometheus_scrape_manager::discovery::{
+    ADDRESS_LABEL, DiscoveryConfigs, DiscoveryError, LabelSet, TargetGroup,
+};
 use prometheus_scrape_manager::http_config::{
     Authorization, BasicAuth, Header, Headers, HttpClientConfig, OAuth2, Secret, TlsConfig,
     TlsVersion,
@@ -74,6 +80,12 @@ async fn read_http_head<S: AsyncReadExt + Unpin>(stream: &mut S) -> Option<Strin
     } else {
         Some(String::from_utf8_lossy(&buf).into_owned())
     }
+}
+
+struct StubState {
+    pods: Vec<String>,
+    fail: bool,
+    requests: usize,
 }
 
 fn label_set(pairs: &[(&str, &str)]) -> LabelSet {
@@ -1718,4 +1730,268 @@ async fn kubernetes_pod_discovery_http_json_errors_remaining_endpoints_and_with_
         *seen_paths.lock().unwrap(),
         vec!["/api/v1/namespaces/job-only/pods?resourceVersion=0".to_owned()]
     );
+}
+
+/// Minimal fake Kubernetes API: answers every request with the current pod list, or HTTP 500
+/// while `fail` is set.
+struct StubApi {
+    addr: SocketAddr,
+    state: Arc<Mutex<StubState>>,
+}
+
+impl StubApi {
+    async fn start() -> Self {
+        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(StubState {
+            pods: Vec::new(),
+            fail: false,
+            requests: 0,
+        }));
+        let srv_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let st = Arc::clone(&srv_state);
+                tokio::spawn(async move {
+                    if read_http_head(&mut stream).await.is_none() {
+                        return;
+                    }
+                    let (status, body) = {
+                        let mut s = st.lock().unwrap();
+                        s.requests += 1;
+                        if s.fail {
+                            (
+                                "500 Internal Server Error",
+                                r#"{"status":"Failure","code":500}"#.to_owned(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                format!(r#"{{"metadata":{{}},"items":[{}]}}"#, s.pods.join(",")),
+                            )
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        Self { addr, state }
+    }
+
+    fn set_pods(&self, pods: Vec<String>) {
+        self.state.lock().unwrap().pods = pods;
+    }
+
+    fn set_failing(&self, fail: bool) {
+        self.state.lock().unwrap().fail = fail;
+    }
+
+    fn requests(&self) -> usize {
+        self.state.lock().unwrap().requests
+    }
+
+    fn discovery(&self) -> KubernetesPodDiscovery {
+        KubernetesPodDiscovery::new(KubernetesSdConfig {
+            api_server: Some(format!("http://{}", self.addr)),
+            role: Some(KubernetesRole::Pod),
+            ..KubernetesSdConfig::default()
+        })
+        .unwrap()
+    }
+}
+
+fn pod_json(name: &str, ip: &str, port: u16) -> String {
+    format!(
+        r#"{{"metadata":{{"name":"{name}","namespace":"default","uid":"uid-{name}"}},"spec":{{"nodeName":"node-1","containers":[{{"name":"app","image":"app:1","ports":[{{"name":"metrics","containerPort":{port},"protocol":"TCP"}}]}}]}},"status":{{"phase":"Running","podIP":"{ip}","hostIP":"192.168.0.1"}}}}"#
+    )
+}
+
+fn fast_cfg() -> KubernetesRunConfig {
+    KubernetesRunConfig {
+        interval: Duration::from_millis(20),
+        initial_backoff: Duration::from_millis(10),
+        max_backoff: Duration::from_millis(40),
+    }
+}
+
+/// Sorted `__address__` values across all target groups.
+fn addrs(groups: &[TargetGroup]) -> Vec<String> {
+    let mut v: Vec<String> = groups
+        .iter()
+        .flat_map(|g| g.targets.iter())
+        .filter_map(|t| t.get(ADDRESS_LABEL).cloned())
+        .collect();
+    v.sort();
+    v
+}
+
+/// Waits (up to 10s) for an update whose addresses satisfy `pred`, skipping earlier ones.
+async fn recv_until(
+    rx: &mut mpsc::UnboundedReceiver<Vec<TargetGroup>>,
+    pred: impl Fn(&[String]) -> bool,
+) -> Vec<String> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let groups = rx.recv().await.expect("run loop ended early");
+            let a = addrs(&groups);
+            if pred(&a) {
+                return a;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for the expected update")
+}
+
+#[tokio::test]
+async fn run_loop_reflects_added_changed_and_deleted_pods() {
+    let api = StubApi::start().await;
+    api.set_pods(vec![pod_json("a", "10.0.0.1", 8080)]);
+    let disc = api.discovery();
+    let cfg = fast_cfg();
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let (utx, mut urx) = mpsc::unbounded_channel();
+
+    let run = disc.run(
+        &cfg,
+        async move {
+            let _ = stop_rx.await;
+        },
+        move |groups| {
+            let _ = utx.send(groups);
+            async {}
+        },
+        |_err, _delay| {},
+    );
+
+    let driver = async {
+        let first = recv_until(&mut urx, |a| !a.is_empty()).await;
+        assert_eq!(first, vec!["10.0.0.1:8080"]);
+
+        // changed (pod a gets a new IP) and added (pod b)
+        api.set_pods(vec![
+            pod_json("a", "10.0.0.9", 8080),
+            pod_json("b", "10.0.0.2", 9090),
+        ]);
+        let second = recv_until(&mut urx, |a| a.len() == 2).await;
+        assert_eq!(second, vec!["10.0.0.2:9090", "10.0.0.9:8080"]);
+
+        // deleted (pod a removed)
+        api.set_pods(vec![pod_json("b", "10.0.0.2", 9090)]);
+        let third = recv_until(&mut urx, |a| a.len() == 1).await;
+        assert_eq!(third, vec!["10.0.0.2:9090"]);
+
+        let _ = stop_tx.send(());
+    };
+
+    let (res, ()) = tokio::join!(run, driver);
+    res.unwrap();
+}
+
+#[tokio::test]
+async fn run_loop_keeps_last_good_targets_on_api_error_and_retries_with_backoff() {
+    let api = StubApi::start().await;
+    api.set_pods(vec![pod_json("a", "10.0.0.1", 8080)]);
+    let disc = api.discovery();
+    let cfg = fast_cfg();
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let (utx, mut urx) = mpsc::unbounded_channel();
+    let (etx, mut erx) = mpsc::unbounded_channel::<Duration>();
+
+    let run = disc.run(
+        &cfg,
+        async move {
+            let _ = stop_rx.await;
+        },
+        move |groups| {
+            let _ = utx.send(groups);
+            async {}
+        },
+        move |_err, delay| {
+            let _ = etx.send(delay);
+        },
+    );
+
+    let driver = async {
+        recv_until(&mut urx, |a| a == ["10.0.0.1:8080"]).await;
+
+        // The API starts failing: errors are reported with doubling, capped delays.
+        api.set_failing(true);
+        let mut delays = Vec::new();
+        for _ in 0..3 {
+            let d = tokio::time::timeout(Duration::from_secs(10), erx.recv())
+                .await
+                .expect("timed out waiting for an error report")
+                .expect("run loop ended early");
+            delays.push(d);
+        }
+        let ms = Duration::from_millis;
+        assert_eq!(delays, vec![ms(10), ms(20), ms(40)]);
+
+        // Failures never push an empty or partial target set: every update delivered so far
+        // (all of them from before the failure began) is still the last good snapshot.
+        while let Ok(groups) = urx.try_recv() {
+            assert_eq!(addrs(&groups), vec!["10.0.0.1:8080"]);
+        }
+
+        // Recovery: the loop kept retrying and now picks up the new state.
+        let before = api.requests();
+        api.set_pods(vec![pod_json("a", "10.0.0.5", 8080)]);
+        api.set_failing(false);
+        let recovered = recv_until(&mut urx, |a| a == ["10.0.0.5:8080"]).await;
+        assert_eq!(recovered, vec!["10.0.0.5:8080"]);
+        assert!(api.requests() > before);
+
+        let _ = stop_tx.send(());
+    };
+
+    let (res, ()) = tokio::join!(run, driver);
+    res.unwrap();
+}
+
+#[tokio::test]
+async fn run_loop_rejects_invalid_config_and_honours_shutdown() {
+    let api = StubApi::start().await;
+    let disc = api.discovery();
+
+    // Invalid config is rejected before any request is made.
+    let bad = KubernetesRunConfig {
+        interval: Duration::ZERO,
+        ..KubernetesRunConfig::default()
+    };
+    let err = disc
+        .run(&bad, std::future::pending::<()>(), |_| async {}, |_, _| {})
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DiscoveryError::InvalidConfig(_)));
+    assert_eq!(api.requests(), 0);
+
+    // A shutdown that is already complete stops the loop without delivering any update.
+    let updates = Arc::new(Mutex::new(0usize));
+    let updates_cb = Arc::clone(&updates);
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        disc.run(
+            &KubernetesRunConfig::default(),
+            std::future::ready(()),
+            move |_| {
+                *updates_cb.lock().unwrap() += 1;
+                async {}
+            },
+            |_, _| {},
+        ),
+    )
+    .await
+    .expect("run loop did not stop on shutdown");
+    res.unwrap();
+    assert_eq!(*updates.lock().unwrap(), 0);
 }
