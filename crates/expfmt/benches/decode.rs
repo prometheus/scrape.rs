@@ -105,25 +105,61 @@ fn filter_counter_gauge_families(raw: &str) -> Vec<u8> {
     out.into_bytes()
 }
 
-/// OpenMetrics 2.0 payload with the classic histograms of [`protobuf_cases`] as composite
-/// values.
+/// OpenMetrics 2.0 payloads with the classic and native histograms of [`protobuf_cases`] as
+/// composite values.
 fn openmetrics2_cases() -> Vec<(&'static str, Vec<u8>)> {
-    let mut classic = String::new();
-    for family in 0..200 {
-        let name = format!("http_request_duration_seconds_{family}");
-        classic.push_str(&format!(
-            "# HELP {name} Request latency.\n# TYPE {name} histogram\n"
-        ));
-        for series in 0..10 {
-            classic.push_str(&format!(
-                "{name}{{handler=\"/api/v{series}\",method=\"GET\"}} {{count:40,sum:1234.5,\
-                 bucket:[0.005:0,0.01:0,0.025:7,0.05:7,0.1:14,0.25:14,0.5:21,1:21,2.5:28,5:28,\
-                 10:35,+Inf:40]}}\n"
+    let families = |value: &dyn Fn(i32) -> String| {
+        let mut out = String::new();
+        for family in 0..200 {
+            let name = format!("http_request_duration_seconds_{family}");
+            out.push_str(&format!(
+                "# HELP {name} Request latency.\n# TYPE {name} histogram\n"
             ));
+            for series in 0..10 {
+                out.push_str(&format!(
+                    "{name}{{handler=\"/api/v{series}\",method=\"GET\"}} {}\n",
+                    value(series)
+                ));
+            }
         }
-    }
-    classic.push_str("# EOF\n");
-    vec![("om2.histograms.200mfs.classic", classic.into_bytes())]
+        out.push_str("# EOF\n");
+        out.into_bytes()
+    };
+    // The absolute counts of the protobuf case's bucket deltas.
+    let counts: Vec<i64> = (0..20)
+        .scan(0, |count, i| {
+            *count += if i % 3 == 0 { 2 } else { -1 };
+            Some(*count)
+        })
+        .collect();
+    let total: i64 = counts.iter().sum();
+    let counts = counts
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    vec![
+        (
+            "om2.histograms.200mfs.classic",
+            families(&|_| {
+                "{count:40,sum:1234.5,bucket:[0.005:0,0.01:0,0.025:7,0.05:7,0.1:14,0.25:14,\
+                 0.5:21,1:21,2.5:28,5:28,10:35,+Inf:40]}"
+                    .to_owned()
+            }),
+        ),
+        (
+            "om2.histograms.200mfs.native",
+            families(&|series| {
+                let spans = format!("[{}:12,6:8]", series - 5);
+                format!(
+                    "{{count:{},sum:1234.5,schema:3,zero_threshold:1e-128,zero_count:3,\
+                     negative_spans:{spans},negative_buckets:[{counts}],\
+                     positive_spans:{spans},positive_buckets:[{counts}]}}",
+                    2 * total + 3
+                )
+            }),
+        ),
+    ]
 }
 
 /// Delimited protobuf payloads: the `prometheus/common` `expfmt` fixture, and 200 histogram
