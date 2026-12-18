@@ -42,7 +42,7 @@ required-features = ["arrow"]
 [[bench]]
 name = "parse"
 harness = false
-required-features = ["__bench"]
+required-features = ["__bench", "dto"]
 
 [lints]
 workspace = true
