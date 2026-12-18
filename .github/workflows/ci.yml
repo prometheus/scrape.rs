@@ -52,8 +52,10 @@ jobs:
 
       - name: Check formatting
         run: mise run fmt-check
-      - name: Check for a single Arrow major version
-        run: mise run arrow-check
+      # The committed Cargo.lock must stay on Arrow 59 so this job keeps
+      # covering it.
+      - name: Check that Cargo.lock is on Arrow 59
+        run: mise run arrow-check 59
       - name: Run clippy
         run: mise run lint
       - name: Run clippy (no default features)
@@ -101,22 +103,21 @@ jobs:
         with:
           github-cache-mode: objects
           isolate-objects-cache: "true"
+          # Without a distinct generation this job shares the rust job's cache
+          # keys, and whichever finishes first on main would overwrite the other.
+          cache-generation: v1-arrow-${{ matrix.arrow }}
       - name: Pin Arrow ${{ matrix.arrow }} in Cargo.lock
         run: mise run arrow-pin ${{ matrix.arrow }}
-      - name: Check for a single Arrow major version
-        run: mise run arrow-check
+      - name: Check that Cargo.lock is on Arrow ${{ matrix.arrow }}
+        run: mise run arrow-check ${{ matrix.arrow }}
       - name: Run clippy
         run: mise run lint
-      - name: Run clippy (no default features)
-        run: mise run lint-no-default
       - name: Run clippy (arrow without dto)
         run: mise run lint-arrow-no-dto
       - name: Build (all features)
         run: mise run build
       - name: Run tests (all features)
         run: mise run test
-      - name: Run tests (no default features)
-        run: mise run test-no-default
 
   msrv:
     name: MSRV (1.88)
@@ -127,14 +128,27 @@ jobs:
     # rustup treats `1.88` as a separate toolchain and downloads it again.
     env:
       RUSTUP_TOOLCHAIN: "1.88.0"
+      # `mise run` would otherwise install the pinned Rust and mr-boxington, but
+      # the arrow-pin task only needs the 1.88 cargo already on PATH.
+      MISE_AUTO_INSTALL: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88
+      - name: Install mise
+        uses: jdx/mise-action@v5
+        with:
+          version: "2026.11.14"
+          install: false
+          cache: false
       - uses: Swatinem/rust-cache@v2
       - name: Check MSRV (all features)
         run: cargo check --workspace --all-targets --all-features
       - name: Check MSRV (no default features)
         run: cargo check --workspace --all-targets --no-default-features
+      - name: Pin Arrow 60.2.0 in Cargo.lock
+        run: mise run arrow-pin 60.2.0
+      - name: Check MSRV with Arrow 60.2.0 (all features)
+        run: cargo check --workspace --all-targets --all-features --locked
 
   go-fixtures:
     name: Go testdata sync check

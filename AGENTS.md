@@ -45,7 +45,7 @@ also check Arrow 60, then restore the lockfile with `git checkout Cargo.lock`:
 
 ```sh
 mise run arrow-pin 60.2.0
-mise run arrow-check
+mise run arrow-check 60.2.0
 mise run lint
 mise run test
 ```
