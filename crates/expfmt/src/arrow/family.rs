@@ -58,9 +58,10 @@ pub(super) struct CurrentFamily {
     pub(super) help: Vec<u8>,
     pub(super) unit: Vec<u8>,
     pub(super) batch_id: Option<u16>,
-    /// Row of the family's exponential histogram points in the current batch. A protobuf
-    /// histogram family can mix exponential and custom-bucket native histograms, which OTAP
-    /// stores as two metric rows with the same name and metadata.
+    /// Row of the family's exponential histogram points in the current batch. A histogram
+    /// family can mix exponential histograms with custom-bucket (protobuf) or classic
+    /// (OpenMetrics 2.0) ones, which OTAP stores as two metric rows with the same name and
+    /// metadata.
     pub(super) exp_batch_id: Option<u16>,
     pub(super) tracker_family_idx: Option<u32>,
 }
@@ -218,7 +219,6 @@ impl CurrentFamily {
     }
 
     /// Same as [`CurrentFamily::emit_into_batch`] for the row of exponential histogram points.
-    #[cfg(feature = "dto")]
     #[inline]
     pub(super) fn emit_exp_histogram_into_batch(
         &mut self,

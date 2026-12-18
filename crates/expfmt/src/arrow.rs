@@ -22,8 +22,6 @@
 mod columns;
 mod family;
 mod intern;
-// Only protobuf input carries native histograms until OpenMetrics 2.0 is dispatched.
-#[cfg(feature = "dto")]
 mod native;
 mod options;
 #[cfg(feature = "dto")]
@@ -58,6 +56,7 @@ use self::columns::{
 };
 use self::family::{CurrentFamily, FamilyAssembly, SeriesRole};
 use self::intern::StringInterner;
+use self::native::{NativeView, invalid_histogram, push_exponential};
 pub use self::options::{
     CounterSuffixPolicy, DECODE_BUDGET_DURATION_CHECK_INTERVAL, DEFAULT_DECODE_BUDGET_MAX_BYTES,
     DEFAULT_DECODE_BUDGET_MAX_DURATION, DEFAULT_DECODE_BUDGET_MAX_ENTRIES,
@@ -84,6 +83,15 @@ fn next_scrape_id() -> u64 {
 }
 
 type SpanAndTraceId = (Option<[u8; 8]>, Option<[u8; 16]>);
+
+/// Where the text loop writes an exemplar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExemplarRows {
+    Number,
+    ExpHistogram,
+    /// Staged on a classic histogram group until its family is flushed.
+    Staged,
+}
 
 /// Outcome of a single bounded decode step in [`DecodeStream::step`] or
 /// [`ArrowDecoder::step_decode`].
@@ -523,7 +531,8 @@ impl ArrowDecoder {
     /// are converted to like in Go, become explicit-bucket `HistogramDataPoints`. A family that
     /// mixes both gets one metric row of each type. Float histograms are dropped. A
     /// native histogram that Go's `Validate` would reject fails the scrape with
-    /// [`DecodeError::InvalidHistogram`].
+    /// [`DecodeError::InvalidHistogram`]. OpenMetrics 2.0 native histograms map the same way,
+    /// but its parser runs `Validate`, so an invalid one fails with [`DecodeError::InvalidValue`].
     ///
     /// Single-batch `decode` returns [`DecodeError::CapacityOverflow`] if a scrape contains more
     /// than 65,536 distinct metric families (OTAP's `u16` `UnivariateMetrics.id` limit). Use
@@ -1421,11 +1430,16 @@ impl ArrowDecoder {
 
             match entry {
                 Entry::Comment => {}
-                // TODO(#22): Decode OpenMetrics 2.0 native histograms.
                 Entry::Histogram => {
-                    return Err(DecodeError::UnsupportedFormat(
-                        "OpenMetrics 2.0 native histograms".to_owned(),
-                    ));
+                    if let Some(batch) = self.ingest_native_histogram::<CHUNKED, TRACKED>(
+                        parser,
+                        tracker,
+                        opts,
+                        default_ts_ns,
+                        max_data_points,
+                    )? {
+                        return Ok(DecodeStep::Batch(batch));
+                    }
                 }
                 Entry::Help => {
                     self.ingest_help_entry::<TRACKED>(parser, tracker, opts, default_ts_ns)?
@@ -1746,7 +1760,8 @@ impl ArrowDecoder {
         while !is_stale
             && let Some((ex_val, ex_ts_ms, ex_spans)) = parser.raw_exemplar_parts(exemplar)
         {
-            self.append_number_exemplar(
+            self.append_exemplar(
+                ExemplarRows::Number,
                 dp_id,
                 ex_val,
                 ex_ts_ms,
@@ -1984,6 +1999,103 @@ impl ArrowDecoder {
         Ok(batch)
     }
 
+    /// Appends an OpenMetrics 2.0 native histogram like the protobuf loop does: an integer
+    /// histogram becomes an exponential point, and a float histogram is dropped. The parser
+    /// accepts only exponential schemas, runs Go's `Validate`, and stores Go's normal NaN bits,
+    /// so the histogram is never NHCB, invalid, or a stale marker.
+    ///
+    /// Like a composite value, a point that does not fit is staged into the next batch after
+    /// the current one is finished, and the function is kept out of line.
+    #[inline(never)]
+    fn ingest_native_histogram<const CHUNKED: bool, const TRACKED: bool>(
+        &mut self,
+        parser: &mut ActiveParser<'_>,
+        tracker: &mut Option<&mut StalenessTracker>,
+        opts: &DecodeOptions,
+        default_ts_ns: Option<i64>,
+        max_data_points: usize,
+    ) -> Result<Option<OtapMetricRecords>, DecodeError> {
+        let start_ts_ns = parser
+            .start_timestamp()
+            .and_then(|ms| ms.checked_mul(1_000_000));
+        let ActiveParser::OpenMetrics2(om2) = parser else {
+            unreachable!("only OpenMetrics 2.0 lines have native histogram values")
+        };
+        let (_, label_spans, full_input, sample_ts_ms, _) = om2.raw_series_parts();
+        let view = NativeView::new(om2.histogram().2)
+            .map_err(|reason| invalid_histogram(&self.current_family, reason))?;
+        if view.is_float {
+            // Labels are still checked, like for points of dropped untyped families.
+            self.check_uninterned_labels(label_spans, full_input, true)?;
+            self.current_family.has_samples = true;
+            return Ok(None);
+        }
+
+        // A classic point staged in the same family also writes its row when the family is
+        // flushed, so both rows must fit the batch.
+        let new_rows = usize::from(self.current_family.exp_batch_id.is_none())
+            + usize::from(!self.assembly.is_empty() && self.current_family.batch_id.is_none());
+        let split = CHUNKED
+            && (self.batch_data_points() >= max_data_points
+                || self.metrics.len() + new_rows > MAX_METRICS_PER_BATCH);
+        let batch = if split {
+            self.flush_pending_family::<TRACKED>(tracker, opts, default_ts_ns)?;
+            let batch = self.finish_batches(default_ts_ns.is_some())?;
+            self.reset_batch_for_mode::<TRACKED>(tracker);
+            Some(batch)
+        } else {
+            None
+        };
+
+        let dp_index = self.exp_hist_dp.base.len();
+        let dp_id = u32::try_from(dp_index).map_err(|_| DecodeError::CapacityOverflow {
+            table: "ExpHistogramDataPoints",
+            count: dp_index + 1,
+        })?;
+        self.extract_series_labels_into_temp(label_spans, full_input, None)?;
+        push_exponential(&mut self.exp_hist_dp, &view, &self.current_family)?;
+        let parent_id = self
+            .current_family
+            .emit_exp_histogram_into_batch(&mut self.metrics, opts)?;
+        let ts_ns = match sample_ts_ms {
+            Some(ms) => Some(ms_to_ns(ms)?),
+            None => default_ts_ns,
+        };
+        self.exp_hist_dp
+            .attrs
+            .extend_for_parent(dp_id, &self.temp_attrs);
+        self.exp_hist_dp.base.push(parent_id, start_ts_ns, ts_ns);
+        let mut exemplar = 0;
+        while let Some((ex_val, ex_ts_ms, ex_spans)) = om2.raw_exemplar_parts(exemplar) {
+            self.append_exemplar(
+                ExemplarRows::ExpHistogram,
+                dp_id,
+                ex_val,
+                Some(ex_ts_ms),
+                ex_spans,
+                full_input,
+                default_ts_ns,
+            )?;
+            exemplar += 1;
+        }
+
+        if TRACKED && let Some(tr) = tracker.as_deref_mut() {
+            if sample_ts_ms.is_none() || opts.track_timestamps_staleness {
+                tr.record_series(
+                    &mut self.current_family,
+                    DpKind::ExpHistogram,
+                    &self.temp_attrs,
+                    &self.key_interner,
+                    &self.val_interner,
+                    false,
+                )?;
+            } else {
+                tr.sync_existing_family(&mut self.current_family)?;
+            }
+        }
+        Ok(batch)
+    }
+
     /// Checks whether the current assembled series line belongs to a data-point group already
     /// staged in `self.assembly` without interning new keys or values into the active batch.
     fn series_matches_staged_group(&mut self, parser: &ActiveParser<'_>, role: SeriesRole) -> bool {
@@ -2110,8 +2222,11 @@ impl ArrowDecoder {
         Ok(special_val)
     }
 
-    fn append_number_exemplar(
+    /// Appends an exemplar of data point `dp_id` to the number or exponential histogram rows.
+    #[allow(clippy::too_many_arguments)]
+    fn append_exemplar(
         &mut self,
+        rows: ExemplarRows,
         dp_id: u32,
         ex_val: f64,
         ex_ts_ms: Option<i64>,
@@ -2119,16 +2234,26 @@ impl ArrowDecoder {
         full_input: &[u8],
         default_ts_ns: Option<i64>,
     ) -> Result<(), DecodeError> {
-        let ex_id = self.num_dp.exemplars.next_id("NumberDpExemplars")?;
+        let ex_id = match rows {
+            ExemplarRows::Number => self.num_dp.exemplars.next_id("NumberDpExemplars")?,
+            ExemplarRows::ExpHistogram => self
+                .exp_hist_dp
+                .exemplars
+                .next_id("ExpHistogramDpExemplars")?,
+            ExemplarRows::Staged => unreachable!("stage_pending_histogram_exemplar stages them"),
+        };
         let ts_ns = match ex_ts_ms {
             Some(ms) => ms_to_ns(ms)?,
             None => default_ts_ns.unwrap_or(0),
         };
         let (span_id, trace_id) =
-            self.extract_exemplar_labels(ex_id, ex_spans, full_input, true)?;
-        self.num_dp
-            .exemplars
-            .push_row(dp_id, ts_ns, ex_val, span_id, trace_id);
+            self.extract_exemplar_labels(ex_id, ex_spans, full_input, rows)?;
+        let exemplars = match rows {
+            ExemplarRows::Number => &mut self.num_dp.exemplars,
+            ExemplarRows::ExpHistogram => &mut self.exp_hist_dp.exemplars,
+            ExemplarRows::Staged => unreachable!("stage_pending_histogram_exemplar stages them"),
+        };
+        exemplars.push_row(dp_id, ts_ns, ex_val, span_id, trace_id);
         Ok(())
     }
 
@@ -2146,7 +2271,7 @@ impl ArrowDecoder {
             None => default_ts_ns.unwrap_or(0),
         };
         let attr_start = self.assembly.exemplar_attrs.len() as u32;
-        let ids = self.extract_exemplar_labels(0, ex_spans, full_input, false)?;
+        let ids = self.extract_exemplar_labels(0, ex_spans, full_input, ExemplarRows::Staged)?;
         let attr_len = (self.assembly.exemplar_attrs.len() as u32) - attr_start;
         self.assembly
             .push_exemplar(group_idx, ts_ns, ex_val, ids, attr_start, attr_len);
@@ -2158,17 +2283,17 @@ impl ArrowDecoder {
         ex_id: u32,
         ex_spans: &[LabelSpan],
         full_input: &[u8],
-        into_number_exemplar_attrs: bool,
+        rows: ExemplarRows,
     ) -> Result<SpanAndTraceId, DecodeError> {
         let mut span_id: Option<[u8; 8]> = None;
         let mut trace_id: Option<[u8; 16]> = None;
         let mut seen_span_id = false;
         let mut seen_trace_id = false;
 
-        let attr_start = if into_number_exemplar_attrs {
-            self.num_dp.exemplars.attrs.len()
-        } else {
-            self.assembly.exemplar_attrs.len()
+        let attr_start = match rows {
+            ExemplarRows::Number => self.num_dp.exemplars.attrs.len(),
+            ExemplarRows::ExpHistogram => self.exp_hist_dp.exemplars.attrs.len(),
+            ExemplarRows::Staged => self.assembly.exemplar_attrs.len(),
         };
         let mut prev_key_id: Option<u32> = None;
         let mut sorted_by_key_id = true;
@@ -2222,18 +2347,22 @@ impl ArrowDecoder {
                 "ExemplarAttrs.str",
             )?;
 
-            if into_number_exemplar_attrs {
-                self.num_dp.exemplars.attrs.push(ex_id, key_id, val_id);
-            } else {
-                self.assembly.exemplar_attrs.push((key_id, val_id));
+            match rows {
+                ExemplarRows::Number => self.num_dp.exemplars.attrs.push(ex_id, key_id, val_id),
+                ExemplarRows::ExpHistogram => {
+                    self.exp_hist_dp.exemplars.attrs.push(ex_id, key_id, val_id);
+                }
+                ExemplarRows::Staged => self.assembly.exemplar_attrs.push((key_id, val_id)),
             }
         }
 
         if !sorted_by_key_id {
-            let slice = if into_number_exemplar_attrs {
-                &mut self.num_dp.exemplars.attrs.pairs[attr_start..]
-            } else {
-                &mut self.assembly.exemplar_attrs[attr_start..]
+            let slice = match rows {
+                ExemplarRows::Number => &mut self.num_dp.exemplars.attrs.pairs[attr_start..],
+                ExemplarRows::ExpHistogram => {
+                    &mut self.exp_hist_dp.exemplars.attrs.pairs[attr_start..]
+                }
+                ExemplarRows::Staged => &mut self.assembly.exemplar_attrs[attr_start..],
             };
             Self::sort_and_check_duplicates(slice, &self.key_interner, &self.current_family)?;
         }

@@ -1814,3 +1814,194 @@ fn classic_histograms_may_have_a_negative_infinity_bucket() {
         [f64::NEG_INFINITY, 1.0]
     );
 }
+
+/// Native, classic, float, and gauge histograms in OpenMetrics 2.0 text, with the data of
+/// [`native_histogram_families`]. Native points come first in a family, because the decoder
+/// writes a family's classic points when the family ends.
+const OPENMETRICS_2_HISTOGRAMS: &str = r#"# HELP rpc_seconds RPC latency.
+# TYPE rpc_seconds histogram
+rpc_seconds{method="get"} {count:11,sum:12.5,schema:3,zero_threshold:1e-128,zero_count:1,negative_spans:[0:1],negative_buckets:[4],positive_spans:[-1:2,2:1],positive_buckets:[2,3,1]} 1700000000 st@1600000000 # {trace_id="0102030405060708090a0b0c0d0e0f10"} 0.3 1700000000.001 # {user="y"} 0.5 1700000000.002 # {z="1",method="x"} 0.6 1700000000.003
+rpc_seconds{method="put"} {count:1,sum:12.5,schema:0,zero_threshold:1e-128,zero_count:1}
+rpc_seconds{method="classic"} {count:2,sum:1,bucket:[1:2,+Inf:2]} 1700000000
+# TYPE float histogram
+float {count:2.5,sum:1,schema:0,zero_threshold:1e-128,zero_count:0.5,positive_spans:[0:1],positive_buckets:[2.0]} 1700000000
+# TYPE gauge gaugehistogram
+gauge {gcount:3,gsum:12.5,schema:0,zero_threshold:1e-128,zero_count:1,positive_spans:[1:1],positive_buckets:[2]} 1700000000
+gauge{kind="untimed"} {gcount:1,gsum:12.5,schema:0,zero_threshold:1e-128,zero_count:1}
+# EOF
+"#;
+
+/// `with_untimed` keeps the two native points without a timestamp.
+fn native_histogram_families(with_untimed: bool) -> Vec<u8> {
+    let mut get = native(3, vec![span(-1, 2), span(2, 1)], vec![2, 1, -2]);
+    get.start_timestamp = Some(timestamp(1_600_000_000_000));
+    get.negative_span = vec![span(0, 1)];
+    get.negative_delta = vec![4];
+    get.sample_count += 4;
+    get.exemplars = vec![
+        dto::Exemplar {
+            label: labels(&[("trace_id", "0102030405060708090a0b0c0d0e0f10")]),
+            value: 0.3,
+            timestamp: Some(timestamp(1_700_000_000_001)),
+        },
+        dto::Exemplar {
+            label: labels(&[("user", "y")]),
+            value: 0.5,
+            timestamp: Some(timestamp(1_700_000_000_002)),
+        },
+        dto::Exemplar {
+            label: labels(&[("z", "1"), ("method", "x")]),
+            value: 0.6,
+            timestamp: Some(timestamp(1_700_000_000_003)),
+        },
+    ];
+    let mut put = histogram_metric(&[("method", "put")], native(0, vec![], vec![]));
+    put.timestamp_ms = 0;
+    let float = dto::Histogram {
+        sample_count_float: 2.5,
+        sample_sum: 1.0,
+        schema: 0,
+        zero_threshold: 1e-128,
+        zero_count_float: 0.5,
+        positive_span: vec![span(0, 1)],
+        positive_count: vec![2.0],
+        ..dto::Histogram::default()
+    };
+    encode(&[
+        family(
+            "rpc_seconds",
+            "RPC latency.",
+            dto::MetricType::Histogram,
+            [
+                Some(histogram_metric(&[("method", "get")], get)),
+                with_untimed.then_some(put),
+                Some(classic_histogram(
+                    &[("method", "classic")],
+                    &[(1.0, 2)],
+                    2,
+                    1.0,
+                )),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        ),
+        family(
+            "float",
+            "",
+            dto::MetricType::Histogram,
+            vec![histogram_metric(&[], float)],
+        ),
+        family(
+            "gauge",
+            "",
+            dto::MetricType::GaugeHistogram,
+            [
+                Some(histogram_metric(&[], native(0, vec![span(1, 1)], vec![2]))),
+                with_untimed.then(|| {
+                    let mut untimed =
+                        histogram_metric(&[("kind", "untimed")], native(0, vec![], vec![]));
+                    untimed.timestamp_ms = 0;
+                    untimed
+                }),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        ),
+    ])
+}
+
+fn decode_om2(
+    dec: &mut ArrowDecoder,
+    input: &str,
+    opts: &DecodeOptions,
+) -> Result<OtapMetricRecords, DecodeError> {
+    dec.decode(input.as_bytes(), &Format::OPEN_METRICS_2_0_0, opts)
+}
+
+#[test]
+fn openmetrics_2_native_histograms_decode_like_protobuf() {
+    let opts = DecodeOptions::default();
+    let from_text = decode_om2(&mut ArrowDecoder::new(), OPENMETRICS_2_HISTOGRAMS, &opts).unwrap();
+    let from_proto = decode(&native_histogram_families(true), &opts).unwrap();
+    for (payload_type, batch) in from_proto.iter() {
+        assert_eq!(Some(batch), from_text.get(payload_type), "{payload_type:?}");
+    }
+    assert_eq!(from_text, from_proto);
+    assert_eq!(metric_types(&from_text), [4, 3, 4]);
+    assert_eq!(
+        from_text.exp_histogram_dp_exemplars().unwrap().num_rows(),
+        3
+    );
+}
+
+#[test]
+fn openmetrics_2_native_histograms_chunk_like_protobuf() {
+    let input = native_histogram_families(true);
+    for max_data_points in [1, 2, 3] {
+        let opts = DecodeOptions::default().with_max_data_points_per_batch(max_data_points);
+        let mut dec = ArrowDecoder::new();
+        let from_proto: Vec<_> = dec
+            .decode_stream(&input, &Format::PROTO_DELIM, &opts)
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let from_text: Vec<_> = dec
+            .decode_stream(
+                OPENMETRICS_2_HISTOGRAMS.as_bytes(),
+                &Format::OPEN_METRICS_2_0_0,
+                &opts,
+            )
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(from_text, from_proto, "max_data_points={max_data_points}");
+    }
+}
+
+#[test]
+fn openmetrics_2_histograms_go_stale_like_protobuf() {
+    let timed: String = OPENMETRICS_2_HISTOGRAMS
+        .lines()
+        .filter(|line| !line.contains("method=\"put\"") && !line.contains("untimed"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let scrapes = [
+        (OPENMETRICS_2_HISTOGRAMS, native_histogram_families(true)),
+        (timed.as_str(), native_histogram_families(false)),
+        ("# EOF\n", Vec::new()),
+    ];
+    for track in [false, true] {
+        let opts = DecodeOptions::default()
+            .with_timestamp_ms(1_700_000_015_000)
+            .with_track_timestamps_staleness(track);
+        let mut dec = ArrowDecoder::new();
+        let mut text_tracker = StalenessTracker::new();
+        let mut proto_tracker = StalenessTracker::new();
+        let mut points = Vec::new();
+        for (text, proto) in &scrapes {
+            let from_text = dec
+                .decode_with_staleness(
+                    text.as_bytes(),
+                    &Format::OPEN_METRICS_2_0_0,
+                    &opts,
+                    &mut text_tracker,
+                )
+                .unwrap();
+            let from_proto = dec
+                .decode_with_staleness(proto, &Format::PROTO_DELIM, &opts, &mut proto_tracker)
+                .unwrap();
+            assert_eq!(from_text, from_proto, "track={track}");
+            if !from_text.is_empty() {
+                points.push((metric_types(&from_text), from_text.num_data_points()));
+            }
+        }
+        // The points without a timestamp are tracked and go stale in the second scrape, on the
+        // rows of the points that stay. Points with their own timestamps go stale only when they
+        // are tracked, and the dropped float histogram never is.
+        let mut expected = vec![(vec![4, 3, 4], 5), (vec![4, 3, 4], 5)];
+        if track {
+            expected.push((vec![4, 3, 4], 3));
+        }
+        assert_eq!(points, expected, "track={track}");
+    }
+}
