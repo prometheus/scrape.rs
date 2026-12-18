@@ -18,6 +18,7 @@
 //! cargo bench -p prometheus-expfmt --features __bench --bench parse -- -bench '^BenchmarkParse' -benchtime 1s -count 6 -cpu 2 -benchmem | tee ${bench}.txt
 //! ```
 
+use std::fmt::Write as _;
 use std::fs;
 use std::hint::black_box;
 use std::path::Path;
@@ -48,6 +49,21 @@ fn read_all<'a>(mut parser: impl Parser<'a>, labels: &mut LabelsBuffer<'a>) {
         }
         black_box(parser.start_timestamp());
     }
+}
+
+/// Generates a single OpenMetrics counter family with `series` series and no `_created` lines.
+fn openmetrics_counter_family(series: usize) -> Vec<u8> {
+    let mut out = String::with_capacity(series * 72 + 64);
+    out.push_str("# HELP c x\n# TYPE c counter\n");
+    for i in 0..series {
+        let _ = writeln!(
+            out,
+            "c_total{{namespace=\"ns{}\",pod=\"pod-{i}\",container=\"app\"}} {i}",
+            i % 300
+        );
+    }
+    out.push_str("# EOF\n");
+    out.into_bytes()
 }
 
 fn main() {
@@ -87,6 +103,21 @@ fn main() {
                 read_all(PromParser::new(black_box(input)), &mut labels);
             }
         });
+    }
+
+    for series in [1_000usize, 10_000] {
+        let input: &'static [u8] = openmetrics_counter_family(series).leak();
+        suite = suite.bench(
+            format!("Parse/case=counter.{series}s/format=om"),
+            move |b| {
+                let mut labels = LabelsBuffer::new();
+                b.set_bytes(input.len() as u64);
+                b.report_allocs();
+                while b.keep_running() {
+                    read_all(OpenMetricsParser::new(black_box(input)), &mut labels);
+                }
+            },
+        );
     }
 
     suite.run();

@@ -20,6 +20,7 @@
 //! cargo bench -p prometheus-expfmt --bench decode -- -bench '^BenchmarkDecode' -benchtime 1s -count 6 -cpu 2 -benchmem | tee ${bench}.txt
 //! ```
 
+use std::fmt::Write as _;
 use std::fs;
 use std::future::Future;
 use std::hint::black_box;
@@ -210,6 +211,28 @@ fn protobuf_cases(root: &Path) -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
+/// Generates a single counter family with `series` series and no `_created` lines, in either
+/// OpenMetrics 1.0 or Prometheus text format.
+fn counter_family_payload(series: usize, openmetrics: bool) -> Vec<u8> {
+    let mut out = String::with_capacity(series * 72 + 64);
+    if openmetrics {
+        out.push_str("# HELP c x\n# TYPE c counter\n");
+    } else {
+        out.push_str("# HELP c_total x\n# TYPE c_total counter\n");
+    }
+    for i in 0..series {
+        let _ = writeln!(
+            out,
+            "c_total{{namespace=\"ns{}\",pod=\"pod-{i}\",container=\"app\"}} {i}",
+            i % 300
+        );
+    }
+    if openmetrics {
+        out.push_str("# EOF\n");
+    }
+    out.into_bytes()
+}
+
 fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/textparse");
     let nometa = fs::read(root.join("alltypes.237mfs.nometa.prom.txt")).unwrap();
@@ -223,6 +246,17 @@ fn main() {
     // Declared before `suite`, which borrows the payloads.
     #[cfg(feature = "dto")]
     let protobuf = protobuf_cases(&root);
+
+    let counter_families: Vec<(usize, Vec<u8>, Vec<u8>)> = [1_000usize, 10_000]
+        .into_iter()
+        .map(|series| {
+            (
+                series,
+                counter_family_payload(series, false),
+                counter_family_payload(series, true),
+            )
+        })
+        .collect();
 
     let mut suite = Suite::from_env("prometheus-expfmt").with_alloc(&ALLOC);
 
@@ -414,6 +448,29 @@ fn main() {
                     }
                 },
             );
+    }
+
+    for (series, text_payload, om_payload) in &counter_families {
+        for (format_name, format, payload) in [
+            ("text", &Format::TEXT, text_payload.as_slice()),
+            ("om", &Format::OPEN_METRICS_1_0_0, om_payload.as_slice()),
+        ] {
+            let bytes = payload.len() as u64;
+            suite = suite.bench(
+                format!("Decode/case=counter.{series}s/format={format_name}/mode=decode"),
+                move |b| {
+                    let mut decoder = ArrowDecoder::new();
+                    black_box(decoder.decode(payload, format, &opts).unwrap());
+
+                    b.set_bytes(bytes);
+                    b.report_allocs();
+                    while b.keep_running() {
+                        let records = decoder.decode(black_box(payload), format, &opts).unwrap();
+                        black_box(records);
+                    }
+                },
+            );
+        }
     }
 
     suite.run();
