@@ -23,6 +23,7 @@ pub mod format;
 pub(crate) mod parse;
 #[cfg(feature = "dto")]
 pub mod protobuf;
+pub mod samples;
 
 /// Parser access for `benches/parse.rs`, which cannot reach the crate-internal `parse` module.
 /// Not a stable API.

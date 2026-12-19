@@ -25,9 +25,11 @@ mise run fmt-check
 mise run lint
 mise run lint-no-default
 mise run lint-arrow-no-dto
+mise run lint-dto-no-arrow
 mise run build
 mise run test
 mise run test-no-default
+mise run test-dto-no-arrow
 ```
 
 `mise run ci` runs all of them in CI order, plus the OTAP compatibility suite below.

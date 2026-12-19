@@ -15,19 +15,17 @@
 //! [`protobufparse.go`](https://github.com/prometheus/prometheus/blob/v0.315.1/model/textparse/protobufparse.go).
 
 use std::borrow::Cow;
+use std::iter::FusedIterator;
 use std::sync::LazyLock;
 
 use prost::Message;
 
 use super::float::{FloatBuf, format_openmetrics_float};
 use super::{
-    CounterResetHint, Entry, Histogram, HistogramRef, LabelsBuffer, METRIC_NAME_LABEL, MetricType,
-    ParseError, Parser, QUANTILE_LABEL, Span,
+    CUSTOM_BUCKETS_SCHEMA, CounterResetHint, Entry, Histogram, HistogramRef, LabelsBuffer,
+    METRIC_NAME_LABEL, MetricType, ParseError, Parser, QUANTILE_LABEL, Span,
 };
 use crate::dto;
-
-/// Go's `histogram.CustomBucketsSchema`.
-const CUSTOM_BUCKETS_SCHEMA: i32 = -53;
 
 /// Go's `binary.MaxVarintLen32`, the longest length prefix Go accepts.
 const MAX_VARINT_LEN_32: usize = 5;
@@ -427,7 +425,9 @@ impl<'a> ProtobufParser<'a> {
     }
 
     /// Labels of the current sample, borrowing the decoded family and parser scratch.
-    pub(crate) fn sample_labels(&self) -> impl Iterator<Item = (&str, &str)> {
+    pub(crate) fn sample_labels<'s>(
+        &'s self,
+    ) -> impl ExactSizeIterator<Item = (&'s str, &'s str)> + FusedIterator + use<'s, 'a> {
         self.label_order.iter().map(|&index| self.label_at(index))
     }
 

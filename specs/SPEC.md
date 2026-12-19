@@ -93,7 +93,7 @@ Decoding is split into three chained layers so streaming callers pay zero per-sa
 
 ### Layer 0: Zero-copy streaming parser
 
-Modeled on Prometheus's [`model/textparse.Parser`](https://github.com/prometheus/prometheus/blob/main/model/textparse/interface.go), the low-level parser advances entry-by-entry over a byte slice. The parser trait and its implementations are internal to the crate. The public `protobuf::ProtobufSamples` adapter (`dto` feature) borrows one scalar or native histogram sample at a time, including float histograms, without Arrow. The cursor returns the first decode error once, then ends. The protobuf parser still decodes one full family at a time:
+Modeled on Prometheus's [`model/textparse.Parser`](https://github.com/prometheus/prometheus/blob/main/model/textparse/interface.go), the low-level parser advances entry-by-entry over a byte slice. The parser trait and its implementations are internal to the crate. Format-agnostic borrowed value and native histogram view types (`SampleValue`, `HistogramRef`, `IntHistogram`, `FloatHistogram`, `Span`, `CounterResetHint`, `CUSTOM_BUCKETS_SCHEMA`) live in `samples` without requiring `arrow` or `dto`. The public `protobuf::ProtobufSamples` adapter (currently behind `dto` until `#59` removes `ProtobufParser`'s `prost` dependency) borrows one scalar or native histogram sample at a time, including float histograms, without Arrow. It rejects duplicate label names (including wire `__name__` and colliding summary `quantile`), preserves empty label values, and leaves full `Histogram.Validate` checks to the caller. The cursor is fused on EOF and errors, returning the first decode error once. The protobuf parser still decodes one full family at a time:
 
 ```rust
 pub enum Entry {

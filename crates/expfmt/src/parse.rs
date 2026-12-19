@@ -47,6 +47,10 @@ pub const BUCKET_LABEL: &str = "le";
 /// Label name for the quantile of a summary sample, Go's `model.QuantileLabel`.
 pub const QUANTILE_LABEL: &str = "quantile";
 
+/// Schema value for native histograms with custom buckets (NHCB), Go's
+/// `histogram.CustomBucketsSchema`.
+pub const CUSTOM_BUCKETS_SCHEMA: i32 = -53;
+
 /// Kind of the entry the parser is positioned on after [`Parser::next_entry`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]

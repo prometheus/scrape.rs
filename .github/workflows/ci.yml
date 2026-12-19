@@ -62,6 +62,8 @@ jobs:
         run: mise run lint-no-default
       - name: Run clippy (arrow without dto)
         run: mise run lint-arrow-no-dto
+      - name: Run clippy (dto without arrow)
+        run: mise run lint-dto-no-arrow
       # Every other step passes --all-targets or builds test harnesses, which
       # unifies [dev-dependencies] features. A plain build is the only step
       # that catches a crate relying on a feature only a dev-dependency turns
@@ -72,6 +74,8 @@ jobs:
         run: mise run test
       - name: Run tests (no default features)
         run: mise run test-no-default
+      - name: Run tests (dto without arrow)
+        run: mise run test-dto-no-arrow
       - name: Run clippy (OTAP compatibility suite)
         run: mise run otap-lint
       - name: Run OTAP compatibility tests
@@ -99,6 +103,8 @@ jobs:
         run: cargo check --workspace --all-targets --all-features
       - name: Check MSRV (no default features)
         run: cargo check --workspace --all-targets --no-default-features
+      - name: Check MSRV (dto without arrow)
+        run: cargo check -p prometheus-expfmt --all-targets --no-default-features --features dto
 
   go-fixtures:
     name: Go testdata sync check
