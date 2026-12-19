@@ -43,7 +43,7 @@ use std::iter::FusedIterator;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::format::{Format, FormatType};
+use crate::format::{Format, FormatType, is_open_metrics_20_version};
 use crate::parse::{
     Entry, LabelSpan, METRIC_NAME_LABEL, MetricType, OmScratch, OpenMetrics2Parser,
     OpenMetrics2ParserState, OpenMetricsParser, OpenMetricsParserState, ParseError, Parser,
@@ -1114,7 +1114,8 @@ impl ArrowDecoder {
                 let spans = std::mem::take(&mut self.prom_spans);
                 ActiveParser::Prom(PromParser::with_scratch(input, spans))
             }
-            FormatType::OpenMetrics if format.is_open_metrics_2_0() => {
+            // `Format::is_open_metrics_2_0` would parse the media type a second time.
+            FormatType::OpenMetrics if is_open_metrics_20_version(format.version()) => {
                 let mut state = std::mem::take(&mut self.om2_state);
                 state.reset();
                 ActiveParser::OpenMetrics2(OpenMetrics2Parser::from_state(input, state))

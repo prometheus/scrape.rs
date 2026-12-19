@@ -1099,7 +1099,7 @@ pub fn negotiate_accept(
     Format::new(format!("{}{default_suffix}", Format::TEXT))
 }
 
-fn is_open_metrics_20_version(v: &str) -> bool {
+pub(crate) fn is_open_metrics_20_version(v: &str) -> bool {
     v == OPEN_METRICS_VERSION_2_0_0 || v == OPEN_METRICS_VERSION_2_0_0_RC
 }
 
