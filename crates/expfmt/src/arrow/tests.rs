@@ -576,15 +576,23 @@ fn decodes_prometheus_text_1_0_0_with_utf8_names() {
         assert_eq!(names.value(0), "http.requests.total", "format={format}");
     }
 
-    // Resolving a format only authorizes negotiation; formats without a decoder still report
-    // `UnsupportedFormat`, which OpenMetrics 2.0 does until its parser lands.
+    // Both OpenMetrics 2.0 versions dispatch to the OpenMetrics 2.0 parser, which reads the
+    // same payload once it ends with `# EOF`.
     let mut dec = ArrowDecoder::new();
+    let om2_payload = format!("{payload}# EOF\n");
     for format in [Format::OPEN_METRICS_2_0_0, Format::OPEN_METRICS_2_0_0_RC] {
-        assert!(
-            matches!(
-                dec.decode(payload.as_bytes(), &format, &opts),
-                Err(DecodeError::UnsupportedFormat(_))
-            ),
+        assert_eq!(
+            dec.decode(payload.as_bytes(), &format, &opts)
+                .unwrap_err()
+                .to_string(),
+            "data does not end with # EOF",
+            "format={format}"
+        );
+        let records = dec.decode(om2_payload.as_bytes(), &format, &opts).unwrap();
+        assert_eq!(
+            records,
+            dec.decode(payload.as_bytes(), &Format::TEXT_1_0_0, &opts)
+                .unwrap(),
             "format={format}"
         );
     }

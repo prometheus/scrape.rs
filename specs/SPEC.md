@@ -203,6 +203,19 @@ Known gaps:
 - `ProtoText` and `ProtoCompact` return `DecodeError::UnsupportedFormat` (see Phase 3).
 - The protobuf loop allocates for each decoded `MetricFamily` through `prost`. Zero-copy protobuf decoding is tracked in #59.
 
+#### OpenMetrics 2.0 input
+
+`ArrowDecoder` decodes OpenMetrics 2.0 text (`Format::OPEN_METRICS_2_0_0` and `Format::OPEN_METRICS_2_0_0_RC`) with the text loop, so the options, batching, budget, cursor, and staleness rules of OpenMetrics 1.0 apply. The parser state, including its label, exemplar, and histogram buffers, is reused across scrapes like the other parsers' scratch.
+
+- Metadata and scalar series map like OpenMetrics 1.0, but a series stays in the current family only when its name matches exactly. Like Go's [`resetOnFamilyChange`](https://github.com/prometheus/prometheus/blob/v0.315.1/model/textparse/openmetrics2parse.go#L171-L177), OpenMetrics 2.0 has no `_total`, `_bucket`, `_sum`, `_count`, or `_info` series of a family, so `foo_total` after `# TYPE foo counter` starts an untyped family. A counter family is named with its `_total` suffix, which maps to the same metric as the OpenMetrics 1.0 family without it.
+- A classic histogram, gauge histogram, or summary composite value becomes the data point that the text loop assembles from the `_count`, `_sum`, and `_bucket` or quantile series Go's parser explodes it into. The decoder reads the line's labels once instead of once per flat series, and the value counts as one entry against `DecodeBudget::max_entries`.
+  - Go adds `le` or `quantile` to each flat series, so a histogram line with its own `le` label, or a summary line with its own `quantile` label and at least one quantile, has that label twice and fails the scrape with `DecodeError::DuplicateLabel`.
+  - A chunk boundary never falls inside a composite value. When the value does not fit the current chunk, the decoder finishes the chunk and stages the value into the next one. If that value is invalid, the scrape fails without returning the finished chunk, where OpenMetrics 1.0 input returns the chunk and fails on the next step.
+  - A repeated series of a family merges into one data point, like in OpenMetrics 1.0 input. Go keeps the first sample of a repeated series with the same timestamp ([scrape.go#L1933-L1934](https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/scrape.go#L1933-L1934)), and both samples when the timestamps differ.
+- `st@` sets the start time of counters, histograms, and summaries, like `_created` in OpenMetrics 1.0. Go reads `st@0` as unset. Go's scrape loop also appends a start timestamp for gauge, unknown, info, and stateset series ([scrape.go#L1936-L1953](https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/scrape.go#L1936-L1953)), but OTLP gauges have no start time, so the decoder ignores it there.
+- Go's scrape loop appends every exemplar of a line, so all of them are kept: those of a number point go to `NumberDpExemplars`, and those of a classic histogram to `HistogramDpExemplars`. Summary exemplars are dropped, like in OpenMetrics 1.0.
+- Native histogram values return `DecodeError::UnsupportedFormat` until #22 maps them.
+
 ### Target and metric relabeling architecture
 
 The `relabel` module implements Prometheus `relabel_configs`, `metric_relabel_configs`, and `honor_labels` across three execution tiers matched to data cardinality:
@@ -292,6 +305,7 @@ To verify that `ArrowDecoder` meets the [`open-telemetry/otel-arrow#3277`](https
 
 ### Phase 3: OpenMetrics 2.0 and Prometheus protobuf decoding
 - Implement Layer 0, Layer 1, and Layer 2 support for OpenMetrics 2.0 matching [`openmetrics2parse.go`](https://github.com/prometheus/prometheus/blob/main/model/textparse/openmetrics2parse.go) (native histograms in text format, `st@` start timestamps, composite values) and add `specs/expfmt/openmetrics_2_0.abnf`.
+  - Status: Layer 0 parses OpenMetrics 2.0, and Layer 1 decodes it except for native histograms, as described in [OpenMetrics 2.0 input](#openmetrics-20-input).
 - Implement delimited protobuf decoding (`FmtProtoDelim`), including native sparse histograms, start timestamps, and exemplars, matching [`protobufparse.go`](https://github.com/prometheus/prometheus/blob/main/model/textparse/protobufparse.go).
   - Status: Layer 0 and Layer 1 decode delimited protobuf, including native histograms as described in [Protobuf input and native histograms](#protobuf-input-and-native-histograms). Layer 2 and the Go encoder harness are still to do.
 - Histograms are only returned as native histograms, converting explicit-bucket histograms to NHCB (#37). Classic `_bucket`, `_sum`, and `_count` histogram series are left out on purpose; we can add classic support later if users need it ([discussion](https://github.com/prometheus/scrape.rs/pull/25#discussion_r4476081239)).

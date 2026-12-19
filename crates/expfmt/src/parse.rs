@@ -29,6 +29,7 @@ mod protobufparse;
 
 pub(crate) use float::parse_go_float;
 pub use om2parse::OpenMetrics2Parser;
+pub(crate) use om2parse::OpenMetrics2ParserState;
 pub use omparse::OpenMetricsParser;
 pub(crate) use omparse::{OmScratch, OpenMetricsParserState};
 pub use promparse::PromParser;
