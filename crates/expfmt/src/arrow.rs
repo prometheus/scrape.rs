@@ -284,6 +284,15 @@ impl<'input> ActiveParser<'input> {
         }
     }
 
+    /// Returns the byte offset of the current metadata entry's text, for OpenMetrics units.
+    fn text_offset(&self) -> usize {
+        match self {
+            Self::OpenMetrics(p) => p.text_offset(),
+            Self::OpenMetrics2(p) => p.text_offset(),
+            _ => 0,
+        }
+    }
+
     #[inline]
     fn raw_help(&self) -> (&'input [u8], &'input [u8]) {
         match self {
@@ -1105,7 +1114,7 @@ impl ArrowDecoder {
                 let spans = std::mem::take(&mut self.prom_spans);
                 ActiveParser::Prom(PromParser::with_scratch(input, spans))
             }
-            FormatType::OpenMetrics if format.version().starts_with("2.") => {
+            FormatType::OpenMetrics if format.is_open_metrics_2_0() => {
                 let mut state = std::mem::take(&mut self.om2_state);
                 state.reset();
                 ActiveParser::OpenMetrics2(OpenMetrics2Parser::from_state(input, state))
@@ -1253,10 +1262,15 @@ impl ArrowDecoder {
     }
 
     #[inline]
+    /// Starts a new family unless `raw_name` names the current one. Unless `raw_only` is set, a
+    /// name that unescapes to the current family's name stays in it too. OpenMetrics 2.0 sets
+    /// it, because Go's parser resets the family on any other raw name.
+    #[allow(clippy::too_many_arguments)]
     fn transition_family_for_metadata<const TRACKED: bool>(
         &mut self,
         raw_name: &[u8],
         name_offset: usize,
+        raw_only: bool,
         tracker: &mut Option<&mut StalenessTracker>,
         opts: &DecodeOptions,
         default_ts_ns: Option<i64>,
@@ -1270,7 +1284,9 @@ impl ArrowDecoder {
             });
         }
         let unescaped = unescape_bytes_into(raw_name, true, &mut self.unescape_buf);
-        if self.current_family.active && self.current_family.unescaped_name.as_slice() == unescaped
+        if !raw_only
+            && self.current_family.active
+            && self.current_family.unescaped_name.as_slice() == unescaped
         {
             self.current_family.raw_name.clear();
             self.current_family.raw_name.extend_from_slice(raw_name);
@@ -1283,6 +1299,28 @@ impl ArrowDecoder {
         self.current_family
             .start_new(raw_name, &self.series_name_buf);
         Ok(())
+    }
+
+    /// Moves to the family of an OpenMetrics 2.0 `# HELP` or `# UNIT` line without text. Go's
+    /// parser resets the family on every metadata line, so the decoder must not keep samples of
+    /// another name in the current family. The line sets no help or unit.
+    #[cold]
+    fn enter_family_without_text<const TRACKED: bool>(
+        &mut self,
+        raw_name: &[u8],
+        name_offset: usize,
+        tracker: &mut Option<&mut StalenessTracker>,
+        opts: &DecodeOptions,
+        default_ts_ns: Option<i64>,
+    ) -> Result<(), DecodeError> {
+        self.transition_family_for_metadata::<TRACKED>(
+            raw_name,
+            name_offset,
+            true,
+            tracker,
+            opts,
+            default_ts_ns,
+        )
     }
 
     /// Runs the entry loop of the active parser: protobuf has its own loop, so the text loop
@@ -1431,14 +1469,11 @@ impl ArrowDecoder {
                         }
                     } else {
                         let unescaped = unescape_bytes_into(raw_name, true, &mut self.unescape_buf);
-                        // OpenMetrics 2.0 has no `_total`, `_bucket`, `_sum`, or `_count` series
-                        // of a family: like Go's `resetOnFamilyChange`, another name is another
-                        // family. Its parser returns composite values for histogram and summary
-                        // types, so a same-name series is a scalar.
+                        // OpenMetrics 2.0 has no `_total`, `_bucket`, `_sum`, `_count`, or
+                        // `_info` series of a family: like Go's `resetOnFamilyChange`, another
+                        // raw name is another family.
                         let role = if parser.is_openmetrics2() {
-                            (self.current_family.active
-                                && self.current_family.unescaped_name.as_slice() == unescaped)
-                                .then_some(SeriesRole::Scalar)
+                            None
                         } else {
                             self.current_family.classify_series(unescaped)
                         };
@@ -1526,6 +1561,15 @@ impl ArrowDecoder {
         // Match `prometheus/common/expfmt/text_parse.go`: a bare `# HELP name` line without
         // docstring text is a no-op and does not count as setting HELP or transitioning families.
         if raw_help.is_empty() {
+            if parser.is_openmetrics2() {
+                return self.enter_family_without_text::<TRACKED>(
+                    raw_name,
+                    name_offset,
+                    tracker,
+                    opts,
+                    default_ts_ns,
+                );
+            }
             if !raw_name.is_ascii() && std::str::from_utf8(raw_name).is_err() {
                 return Err(DecodeError::InvalidUtf8 {
                     offset: name_offset,
@@ -1536,6 +1580,7 @@ impl ArrowDecoder {
         self.transition_family_for_metadata::<TRACKED>(
             raw_name,
             name_offset,
+            parser.is_openmetrics2(),
             tracker,
             opts,
             default_ts_ns,
@@ -1569,6 +1614,7 @@ impl ArrowDecoder {
         self.transition_family_for_metadata::<TRACKED>(
             raw_name,
             name_offset,
+            parser.is_openmetrics2(),
             tracker,
             opts,
             default_ts_ns,
@@ -1597,11 +1643,28 @@ impl ArrowDecoder {
         let (raw_name, raw_unit) = parser.unit();
         let name_offset = parser.name_offset();
         if raw_unit.is_empty() {
+            if parser.is_openmetrics2() {
+                return self.enter_family_without_text::<TRACKED>(
+                    raw_name,
+                    name_offset,
+                    tracker,
+                    opts,
+                    default_ts_ns,
+                );
+            }
             return Ok(());
+        }
+        // OpenMetrics 2.0 does not require the unit to be a suffix of the name, so nothing else
+        // checks that it is UTF-8.
+        if !raw_unit.is_ascii() && std::str::from_utf8(raw_unit).is_err() {
+            return Err(DecodeError::InvalidUtf8 {
+                offset: parser.text_offset(),
+            });
         }
         self.transition_family_for_metadata::<TRACKED>(
             raw_name,
             name_offset,
+            parser.is_openmetrics2(),
             tracker,
             opts,
             default_ts_ns,

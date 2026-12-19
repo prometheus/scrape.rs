@@ -205,9 +205,13 @@ Known gaps:
 
 #### OpenMetrics 2.0 input
 
-`ArrowDecoder` decodes OpenMetrics 2.0 text (`Format::OPEN_METRICS_2_0_0` and `Format::OPEN_METRICS_2_0_0_RC`) with the text loop, so the options, batching, budget, cursor, and staleness rules of OpenMetrics 1.0 apply. The parser state, including its label, exemplar, and histogram buffers, is reused across scrapes like the other parsers' scratch.
+`ArrowDecoder` decodes OpenMetrics 2.0 text (`Format::OPEN_METRICS_2_0_0` and `Format::OPEN_METRICS_2_0_0_RC`, the versions `Format::is_open_metrics_2_0` accepts) with the text loop, so the options, batching, budget, cursor, and staleness rules of OpenMetrics 1.0 apply. The parser state, including its label, exemplar, and histogram buffers, is reused across scrapes like the other parsers' scratch.
 
-- Metadata and scalar series map like OpenMetrics 1.0, but a series stays in the current family only when its name matches exactly. Like Go's [`resetOnFamilyChange`](https://github.com/prometheus/prometheus/blob/v0.315.1/model/textparse/openmetrics2parse.go#L171-L177), OpenMetrics 2.0 has no `_total`, `_bucket`, `_sum`, `_count`, or `_info` series of a family, so `foo_total` after `# TYPE foo counter` starts an untyped family. A counter family is named with its `_total` suffix, which maps to the same metric as the OpenMetrics 1.0 family without it.
+- Metadata and scalar series map like OpenMetrics 1.0, but families follow Go's [`resetOnFamilyChange`](https://github.com/prometheus/prometheus/blob/v0.315.1/model/textparse/openmetrics2parse.go#L171-L177):
+  - A line stays in the current family only when its raw name matches byte for byte, so two names that unescape the same are two families. OpenMetrics 2.0 has no `_total`, `_bucket`, `_sum`, `_count`, or `_info` series of a family, so `foo_total` after `# TYPE foo counter` starts an untyped family.
+  - A `# HELP` or `# UNIT` line without text moves to its family too, without setting help or unit.
+  - A counter family is named with its `_total` suffix, which maps to the same metric as the OpenMetrics 1.0 family without it.
+- A unit does not have to be a suffix of the name, so a unit that is not valid UTF-8 fails with `DecodeError::InvalidUtf8`.
 - A classic histogram, gauge histogram, or summary composite value becomes the data point that the text loop assembles from the `_count`, `_sum`, and `_bucket` or quantile series Go's parser explodes it into. The decoder reads the line's labels once instead of once per flat series, and the value counts as one entry against `DecodeBudget::max_entries`.
   - Go adds `le` or `quantile` to each flat series, so a histogram line with its own `le` label, or a summary line with its own `quantile` label and at least one quantile, has that label twice and fails the scrape with `DecodeError::DuplicateLabel`.
   - A chunk boundary never falls inside a composite value. When the value does not fit the current chunk, the decoder finishes the chunk and stages the value into the next one. If that value is invalid, the scrape fails without returning the finished chunk, where OpenMetrics 1.0 input returns the chunk and fails on the next step.

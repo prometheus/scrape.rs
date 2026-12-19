@@ -247,6 +247,11 @@ impl<'a> OpenMetricsParser<'a> {
         (self.metric_name(), &self.lexer.input[self.text])
     }
 
+    /// Returns the byte offset of the current metadata entry's text in `input`.
+    pub(crate) fn text_offset(&self) -> usize {
+        self.text.start
+    }
+
     /// Returns the raw metric name, validated UTF-8 label spans, full input slice, optional
     /// timestamp in milliseconds, and sample value for `Entry::Series`.
     pub(crate) fn raw_series_parts(&self) -> (&'a [u8], &[LabelSpan], &'a [u8], Option<i64>, f64) {

@@ -21,7 +21,8 @@ use super::*;
 
 /// Every metric type, with classic composite values, `st@` start timestamps, and exemplars.
 /// `rpc_seconds{method="put"}` and `queue` repeat, and merge into one point each, like in
-/// OpenMetrics 1.0 input.
+/// OpenMetrics 1.0 input. `rpc_seconds{method="odd"}` has a `NaN` and an unparsable bound, which
+/// are skipped like in OpenMetrics 1.0.
 const OPENMETRICS_2: &str = r#"# HELP requests_total Requests.
 # TYPE requests_total counter
 requests_total{code="200",path="/a"} 5 1700000000 st@1600000000.5 # {trace_id="0102030405060708090a0b0c0d0e0f10",span_id="0102030405060708"} 1 1700000000.25
@@ -37,6 +38,7 @@ latency{job="b"} {count:0,sum:0,quantile:[]}
 rpc_seconds{method="get"} {count:4,sum:9,bucket:[0.1:1,0.5:1,1:3,+Inf:4]} 1700000000 st@1600000000 # {span_id="0102030405060708"} 0.3 1700000000.5 # {z="1",method="x"} 0.4 1700000000.6
 rpc_seconds{method="put"} {count:0,sum:0,bucket:[+Inf:0]} st@1600000002
 rpc_seconds{method="put"} {count:1,sum:1,bucket:[+Inf:1]}
+rpc_seconds{method="odd"} {count:2,sum:1,bucket:[NaN:0,bad:0,1:1,+Inf:2]}
 # TYPE queue gaugehistogram
 queue {gcount:3,gsum:2,bucket:[1:1,+Inf:3]} 1700000000
 queue {gcount:5,gsum:6,bucket:[2:2,+Inf:4]} 1700000001
@@ -86,6 +88,12 @@ rpc_seconds_created{method="put"} 1600000002
 rpc_seconds_count{method="put"} 1
 rpc_seconds_sum{method="put"} 1
 rpc_seconds_bucket{method="put",le="+Inf"} 1
+rpc_seconds_count{method="odd"} 2
+rpc_seconds_sum{method="odd"} 1
+rpc_seconds_bucket{method="odd",le="NaN"} 0
+rpc_seconds_bucket{method="odd",le="bad"} 0
+rpc_seconds_bucket{method="odd",le="1"} 1
+rpc_seconds_bucket{method="odd",le="+Inf"} 2
 # TYPE queue gaugehistogram
 queue_gcount 3 1700000000
 queue_gsum 2 1700000000
@@ -107,6 +115,12 @@ mystery 7
 
 fn decode(input: &str, opts: &DecodeOptions) -> Result<OtapMetricRecords, DecodeError> {
     ArrowDecoder::new().decode(input.as_bytes(), &Format::OPEN_METRICS_2_0_0, opts)
+}
+
+fn decode_stream(input: &str, opts: &DecodeOptions) -> Vec<Result<OtapMetricRecords, DecodeError>> {
+    ArrowDecoder::new()
+        .decode_stream(input.as_bytes(), &Format::OPEN_METRICS_2_0_0, opts)
+        .collect()
 }
 
 fn decode_om1(input: &str, opts: &DecodeOptions) -> OtapMetricRecords {
@@ -170,9 +184,15 @@ fn timestamps(batch: &RecordBatch, column: &str) -> Vec<Option<i64>> {
 
 #[test]
 fn decodes_like_exploded_openmetrics_1() {
-    for policy in [CounterSuffixPolicy::Keep, CounterSuffixPolicy::Strip] {
+    // The payload has composite values and `st@`, which only the OpenMetrics 2.0 parser reads.
+    for (policy, format) in [
+        (CounterSuffixPolicy::Keep, Format::OPEN_METRICS_2_0_0),
+        (CounterSuffixPolicy::Strip, Format::OPEN_METRICS_2_0_0_RC),
+    ] {
         let opts = DecodeOptions::default().with_counter_suffix_policy(policy);
-        let om2 = decode(OPENMETRICS_2, &opts).unwrap();
+        let om2 = ArrowDecoder::new()
+            .decode(OPENMETRICS_2.as_bytes(), &format, &opts)
+            .unwrap();
         let om1 = decode_om1(OPENMETRICS_1, &opts);
         for (payload_type, batch) in om1.iter() {
             assert_eq!(
@@ -182,7 +202,7 @@ fn decodes_like_exploded_openmetrics_1() {
             );
         }
         assert_eq!(om2, om1);
-        assert_eq!(om2.num_data_points(), 12);
+        assert_eq!(om2.num_data_points(), 13);
         assert_eq!(om2.histogram_dp_exemplars().unwrap().num_rows(), 2);
     }
 }
@@ -233,7 +253,7 @@ fn goes_stale_like_exploded_openmetrics_1() {
                 assert_eq!(stepped, om1, "{case}");
                 points = om1.iter().map(OtapMetricRecords::num_data_points).sum();
             }
-            assert_eq!(points, 12 - 3 + stale, "{case}");
+            assert_eq!(points, 13 - 3 + stale, "{case}");
         }
     }
 }
@@ -342,31 +362,151 @@ fn bound_label_on_a_composite_line_is_a_duplicate() {
     let points = records.summary_data_points().unwrap();
     assert_eq!(f64s(points, "sum"), [2.0]);
     assert_eq!(records.summary_dp_attrs().unwrap().num_rows(), 1);
+
+    // A repeat of that line is the same group, so it does not start a new chunk.
+    let input = "# TYPE s summary\n\
+        s{quantile=\"x\"} {count:1,sum:2,quantile:[]}\n\
+        s{quantile=\"x\"} {count:3,sum:4,quantile:[]}\n\
+        # EOF\n";
+    let chunks: Vec<_> = decode_stream(input, &opts.with_max_data_points_per_batch(1))
+        .into_iter()
+        .map(|chunk| chunk.unwrap().num_data_points())
+        .collect();
+    assert_eq!(chunks, [1]);
+}
+
+#[test]
+fn composite_timestamps_out_of_range() {
+    let opts = DecodeOptions::default();
+    // `st@0` is unset, like in Go, and so is a start timestamp past the `i64` nanosecond range,
+    // like an out-of-range `_created`.
+    let input = "# TYPE h histogram\n\
+        h{a=\"0\"} {count:1,sum:1,bucket:[+Inf:1]} st@0\n\
+        h{a=\"1\"} {count:1,sum:1,bucket:[+Inf:1]} st@9300000000\n\
+        h{a=\"2\"} {count:1,sum:1,bucket:[+Inf:1]} st@2.5\n\
+        # EOF\n";
+    let records = decode(input, &opts).unwrap();
+    assert_eq!(
+        timestamps(
+            records.histogram_data_points().unwrap(),
+            "start_time_unix_nano"
+        ),
+        [None, None, Some(2_500_000_000)]
+    );
+    for (line, expected) in [
+        (
+            "h {count:1,sum:1,bucket:[+Inf:1]} 9300000000",
+            "timestamp 9300000000000 ms overflows i64 nanoseconds",
+        ),
+        (
+            "h {count:1,sum:1,bucket:[+Inf:1]} st@1 st@2",
+            "duplicate start timestamp at byte 57",
+        ),
+    ] {
+        let input = format!("# TYPE h histogram\n{line}\n# EOF\n");
+        assert_eq!(decode(&input, &opts).unwrap_err().to_string(), expected);
+    }
+}
+
+#[test]
+fn invalid_composite_starting_a_chunk_fails_without_it() {
+    // As SPEC says, the finished chunk is not returned. OpenMetrics 1.0 returns it first.
+    let input = "# TYPE h histogram\n\
+        h{a=\"1\"} {count:1,sum:1,bucket:[+Inf:1]}\n\
+        h{b=\"1\",b=\"2\"} {count:1,sum:1,bucket:[+Inf:1]}\n\
+        # EOF\n";
+    let results = decode_stream(
+        input,
+        &DecodeOptions::default().with_max_data_points_per_batch(1),
+    );
+    let errors: Vec<_> = results
+        .iter()
+        .map(|result| result.as_ref().map(|_| ()).map_err(ToString::to_string))
+        .collect();
+    assert_eq!(
+        errors,
+        [Err(
+            r#"duplicate or reserved label "b" on metric "h""#.to_owned()
+        )]
+    );
+}
+
+#[test]
+fn replayed_series_keeps_its_timestamps_and_exemplars() {
+    // The counter does not fit the chunk after the histogram, so the next step replays it from
+    // the parser state.
+    let input = "# TYPE h histogram\n\
+        h {count:1,sum:1,bucket:[+Inf:1]}\n\
+        # TYPE c_total counter\n\
+        c_total 1 1700000000 st@1600000000 # {a=\"1\"} 2 1700000000.5 # {a=\"2\"} 3 1700000000.75\n\
+        # EOF\n";
+    let opts = DecodeOptions::default().with_max_data_points_per_batch(1);
+    let chunks = decode_steps(&mut ArrowDecoder::new(), input, &opts, None);
+    assert_eq!(chunks.len(), 2);
+    let points = chunks[1].number_data_points().unwrap();
+    assert_eq!(
+        timestamps(points, "start_time_unix_nano"),
+        [Some(1_600_000_000_000_000_000)]
+    );
+    assert_eq!(
+        timestamps(points, "time_unix_nano"),
+        [Some(1_700_000_000_000_000_000)]
+    );
+    let exemplars = chunks[1].number_dp_exemplars().unwrap();
+    assert_eq!(f64s(exemplars, "double_value"), [2.0, 3.0]);
 }
 
 #[test]
 fn another_name_starts_another_family() {
     // Go's TestOpenMetrics2ParseFamilyResetOnSuffixedMetric: OpenMetrics 2.0 drops the suffix
-    // grouping of OpenMetrics 1.0, so the typed families below get no samples.
+    // grouping of OpenMetrics 1.0, so each typed family below gets no samples.
     let opts = DecodeOptions::default();
-    for series in [
-        "foo_total 1",
-        "foo_created 1",
-        "h_bucket{le=\"+Inf\"} 1",
-        "s_count 1",
-        "i_info 1",
+    for (typed, series) in [
+        ("# TYPE foo counter", "foo_total 1"),
+        ("# TYPE foo counter", "foo_created 1"),
+        ("# TYPE h histogram", "h_bucket{le=\"+Inf\"} 1"),
+        ("# TYPE s summary", "s_count 1"),
+        ("# TYPE i info", "i_info 1"),
+        ("# TYPE g gaugehistogram", "g_gcount 1"),
+        // Go's parser also moves to the family of a metadata line without text, and compares
+        // raw names, so the series is untyped and keeps its value.
+        ("# TYPE h histogram\n# HELP x ", "h 1"),
+        ("# TYPE s summary\n# HELP x ", "s 1"),
+        ("# TYPE c counter\n# HELP x ", "c 1"),
+        ("# TYPE s summary\n# UNIT x ", "s 1"),
+        ("# TYPE c counter\n# UNIT x ", "c 1"),
+        // `"a\\b"` and `"a\b"` unescape to the same name.
+        ("# TYPE \"a\\\\b\" histogram", "{\"a\\b\"} 1"),
     ] {
-        let typed = format!(
-            "# TYPE foo counter\n# TYPE h histogram\n# TYPE s summary\n# TYPE i info\n{series}\n# EOF\n"
-        );
-        let records = decode(&typed, &opts).unwrap();
+        let records = decode(&format!("{typed}\n{series}\n# EOF\n"), &opts).unwrap();
         assert_eq!(
             records,
             decode(&format!("{series}\n# EOF\n"), &opts).unwrap(),
-            "{series}"
+            "{typed}"
         );
-        assert_eq!(records.num_data_points(), 1, "{series}");
+        assert_eq!(records.num_data_points(), 1, "{typed}");
     }
+    // A metadata line with another raw name moves on too, so the help belongs to an untyped
+    // family, not to the counter.
+    let input = "# TYPE \"a\\\\b\" counter\n# HELP \"a\\b\" x\n{\"a\\b\"} 1\n# EOF\n";
+    let untyped = "# HELP \"a\\b\" x\n{\"a\\b\"} 1\n# EOF\n";
+    assert_eq!(
+        decode(input, &opts).unwrap(),
+        decode(untyped, &opts).unwrap()
+    );
+}
+
+#[test]
+fn unit_must_be_utf8() {
+    // OpenMetrics 2.0 does not require the unit to be a suffix of the name.
+    let err = ArrowDecoder::new()
+        .decode(
+            b"# UNIT a \xff\na 1\n# EOF\n",
+            &Format::OPEN_METRICS_2_0_0,
+            &DecodeOptions::default(),
+        )
+        .unwrap_err();
+    assert_eq!(err.to_string(), "invalid UTF-8 at byte 9");
 }
 
 #[test]
@@ -423,6 +563,24 @@ fn parser_state_is_reused_across_scrapes() {
         .unwrap();
     let kept = dec.om2_state.retained_memory_bytes();
     dec.finish_decode(&mut stale_cursor);
+    assert_eq!(dec.om2_state.retained_memory_bytes(), kept);
+
+    // A live cursor holds the state, and ending a stepped cursor hands its state back.
+    let mut dec = ArrowDecoder::new();
+    dec.decode(OPENMETRICS_2.as_bytes(), &Format::OPEN_METRICS_2_0_0, &opts)
+        .unwrap();
+    let mut cursor = dec
+        .start_decode_stream(&Format::OPEN_METRICS_2_0_0, &opts)
+        .unwrap();
+    assert_eq!(dec.om2_state.retained_memory_bytes(), 0);
+    let budget = DecodeBudget::default().with_max_entries(1);
+    for _ in 0..8 {
+        let step = dec
+            .step_decode(&mut cursor, OPENMETRICS_2.as_bytes(), budget)
+            .unwrap();
+        assert_eq!(step, DecodeStep::Pending);
+    }
+    dec.finish_decode(&mut cursor);
     assert_eq!(dec.om2_state.retained_memory_bytes(), kept);
 }
 

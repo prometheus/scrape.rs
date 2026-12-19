@@ -463,6 +463,11 @@ impl<'a> OpenMetrics2Parser<'a> {
         (self.metric_name(), self.bytes(self.text))
     }
 
+    /// Returns the byte offset of the current metadata entry's text in the input.
+    pub(crate) fn text_offset(&self) -> usize {
+        self.text.start
+    }
+
     /// Returns the escaped metric name and label spans of the current line, the input they
     /// index, the timestamp in ms, and the value, which a classic composite value does not set.
     pub(crate) fn raw_series_parts(&self) -> (&'a [u8], &[LabelSpan], &'a [u8], Option<i64>, f64) {
