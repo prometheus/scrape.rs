@@ -1936,6 +1936,37 @@ fn openmetrics_2_native_histograms_decode_like_protobuf() {
     );
 }
 
+/// Decodes `input` into chunks with `tracker`, streamed, or stepped with a budget of one entry
+/// so the parser state goes through the cursor after every entry.
+fn tracked_chunks(
+    dec: &mut ArrowDecoder,
+    input: &[u8],
+    format: &Format,
+    opts: &DecodeOptions,
+    tracker: &mut StalenessTracker,
+    stepped: bool,
+) -> Vec<OtapMetricRecords> {
+    if !stepped {
+        return dec
+            .decode_stream_with_staleness(input, format, opts, tracker)
+            .collect::<Result<_, _>>()
+            .unwrap();
+    }
+    let budget = DecodeBudget::default().with_max_entries(1);
+    let mut cursor = dec.start_decode_stream(format, opts).unwrap();
+    let mut chunks = Vec::new();
+    loop {
+        match dec
+            .step_decode_with_staleness(&mut cursor, input, budget, tracker)
+            .unwrap()
+        {
+            DecodeStep::Pending => {}
+            DecodeStep::Batch(chunk) => chunks.push(chunk),
+            DecodeStep::Done => return chunks,
+        }
+    }
+}
+
 #[test]
 fn openmetrics_2_native_histograms_chunk_like_protobuf() {
     let input = native_histogram_families(true);
@@ -1955,6 +1986,15 @@ fn openmetrics_2_native_histograms_chunk_like_protobuf() {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(from_text, from_proto, "max_data_points={max_data_points}");
+        let stepped = tracked_chunks(
+            &mut dec,
+            OPENMETRICS_2_HISTOGRAMS.as_bytes(),
+            &Format::OPEN_METRICS_2_0_0,
+            &opts,
+            &mut StalenessTracker::new(),
+            true,
+        );
+        assert_eq!(stepped, from_proto, "max_data_points={max_data_points}");
     }
 }
 
@@ -1971,37 +2011,55 @@ fn openmetrics_2_histograms_go_stale_like_protobuf() {
         ("# EOF\n", Vec::new()),
     ];
     for track in [false, true] {
-        let opts = DecodeOptions::default()
-            .with_timestamp_ms(1_700_000_015_000)
-            .with_track_timestamps_staleness(track);
-        let mut dec = ArrowDecoder::new();
-        let mut text_tracker = StalenessTracker::new();
-        let mut proto_tracker = StalenessTracker::new();
-        let mut points = Vec::new();
-        for (text, proto) in &scrapes {
-            let from_text = dec
-                .decode_with_staleness(
-                    text.as_bytes(),
-                    &Format::OPEN_METRICS_2_0_0,
+        for max_data_points in [1, 2, 3, usize::MAX] {
+            let opts = DecodeOptions::default()
+                .with_timestamp_ms(1_700_000_015_000)
+                .with_track_timestamps_staleness(track)
+                .with_max_data_points_per_batch(max_data_points);
+            let case = format!("track={track} max_data_points={max_data_points}");
+            let mut dec = ArrowDecoder::new();
+            let mut trackers = [(); 3].map(|()| StalenessTracker::new());
+            let [proto_tracker, streamed_tracker, stepped_tracker] = &mut trackers;
+            let mut points = Vec::new();
+            for (text, proto) in &scrapes {
+                let from_proto = tracked_chunks(
+                    &mut dec,
+                    proto,
+                    &Format::PROTO_DELIM,
                     &opts,
-                    &mut text_tracker,
-                )
-                .unwrap();
-            let from_proto = dec
-                .decode_with_staleness(proto, &Format::PROTO_DELIM, &opts, &mut proto_tracker)
-                .unwrap();
-            assert_eq!(from_text, from_proto, "track={track}");
-            if !from_text.is_empty() {
-                points.push((metric_types(&from_text), from_text.num_data_points()));
+                    proto_tracker,
+                    false,
+                );
+                for (tracker, stepped) in [
+                    (&mut *streamed_tracker, false),
+                    (&mut *stepped_tracker, true),
+                ] {
+                    let from_text = tracked_chunks(
+                        &mut dec,
+                        text.as_bytes(),
+                        &Format::OPEN_METRICS_2_0_0,
+                        &opts,
+                        tracker,
+                        stepped,
+                    );
+                    assert_eq!(from_text, from_proto, "{case} stepped={stepped}");
+                }
+                if let [records] = from_proto.as_slice()
+                    && max_data_points == usize::MAX
+                {
+                    points.push((metric_types(records), records.num_data_points()));
+                }
+            }
+            if max_data_points == usize::MAX {
+                // The points without a timestamp are tracked and go stale in the second scrape,
+                // on the rows of the points that stay. Points with their own timestamps go stale
+                // only when they are tracked, and the dropped float histogram never is.
+                let mut expected = vec![(vec![4, 3, 4], 5), (vec![4, 3, 4], 5)];
+                if track {
+                    expected.push((vec![4, 3, 4], 3));
+                }
+                assert_eq!(points, expected, "{case}");
             }
         }
-        // The points without a timestamp are tracked and go stale in the second scrape, on the
-        // rows of the points that stay. Points with their own timestamps go stale only when they
-        // are tracked, and the dropped float histogram never is.
-        let mut expected = vec![(vec![4, 3, 4], 5), (vec![4, 3, 4], 5)];
-        if track {
-            expected.push((vec![4, 3, 4], 3));
-        }
-        assert_eq!(points, expected, "track={track}");
     }
 }

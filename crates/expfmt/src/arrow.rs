@@ -516,8 +516,9 @@ impl ArrowDecoder {
     ///
     /// # Contiguous families and batching
     ///
-    /// Input parsing streams `Entry` items one by one from `PromParser`, `OpenMetricsParser`, or,
-    /// with the `dto` feature, `ProtobufParser` for [`Format::PROTO_DELIM`], directly into
+    /// Input parsing streams `Entry` items one by one from `PromParser`, `OpenMetricsParser`,
+    /// `OpenMetrics2Parser`, or, with the `dto` feature, `ProtobufParser` for
+    /// [`Format::PROTO_DELIM`], directly into
     /// reusable columnar staging vectors and label string interners without materializing
     /// intermediate per-sample structs or per-string allocations.
     /// Metric families are decoded as contiguous runs, with `# HELP`, `# TYPE`, and `# UNIT`
@@ -2032,9 +2033,10 @@ impl ArrowDecoder {
         }
 
         // A classic point staged in the same family also writes its row when the family is
-        // flushed, so both rows must fit the batch.
+        // flushed, so both rows must fit the batch. Classic rows are written only by that flush,
+        // so a staged point always means one more row.
         let new_rows = usize::from(self.current_family.exp_batch_id.is_none())
-            + usize::from(!self.assembly.is_empty() && self.current_family.batch_id.is_none());
+            + usize::from(!self.assembly.is_empty());
         let split = CHUNKED
             && (self.batch_data_points() >= max_data_points
                 || self.metrics.len() + new_rows > MAX_METRICS_PER_BATCH);
