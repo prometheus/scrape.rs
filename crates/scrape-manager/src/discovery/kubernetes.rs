@@ -30,7 +30,8 @@ use crate::http_config::{
 };
 
 use super::{
-    ADDRESS_LABEL, DiscoveryError, LabelSet, TargetGroup, deserialize_null_default, is_false,
+    ADDRESS_LABEL, Discoverer, DiscoveryError, LabelSet, RefreshFuture, TargetGroup,
+    deserialize_null_default, is_false,
 };
 
 const IN_CLUSTER_TOKEN_FILE: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
@@ -985,7 +986,7 @@ struct ListRequestCtx<'a> {
 }
 
 /// `reqwest`-based Kubernetes Pod service discovery runner (`role: pod`).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct KubernetesPodDiscovery {
     config: KubernetesSdConfig,
     client: Arc<OnceLock<reqwest::Client>>,
@@ -993,6 +994,30 @@ pub struct KubernetesPodDiscovery {
     in_cluster_token_file: String,
     in_cluster_ca_file: String,
     request_timeout: Duration,
+    /// Sources reported by the previous [`KubernetesPodDiscovery::refresh`], used to synthesize
+    /// removals for pods that have since disappeared.
+    last_sources: BTreeSet<String>,
+}
+
+/// Clones the configuration and the shared HTTP client, but not the reported-source history.
+///
+/// A clone is a fresh discovery of the same configuration, typically a template adjusted with
+/// [`KubernetesPodDiscovery::with_own_namespace_file`] or
+/// [`KubernetesPodDiscovery::with_request_timeout`]. Copying `last_sources` would make its first
+/// [`refresh`](KubernetesPodDiscovery::refresh) report removals for pods the *original* saw, which
+/// the clone never reported to its own consumer.
+impl Clone for KubernetesPodDiscovery {
+    fn clone(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            client: Arc::clone(&self.client),
+            own_namespace_file: self.own_namespace_file.clone(),
+            in_cluster_token_file: self.in_cluster_token_file.clone(),
+            in_cluster_ca_file: self.in_cluster_ca_file.clone(),
+            request_timeout: self.request_timeout,
+            last_sources: BTreeSet::new(),
+        }
+    }
 }
 
 impl KubernetesPodDiscovery {
@@ -1000,7 +1025,7 @@ impl KubernetesPodDiscovery {
     /// and building a [`reqwest::Client`] when `api_server` is configured.
     ///
     /// In-cluster mode (`api_server: None`) lazily builds its TLS client once using the service
-    /// account CA bundle on the first [`KubernetesPodDiscovery::discover`] call and reuses that
+    /// account CA bundle on the first [`KubernetesPodDiscovery::refresh`] call and reuses that
     /// client and connection pool across subsequent polls.
     pub fn new(mut config: KubernetesSdConfig) -> Result<Self, DiscoveryError> {
         validate_pod_runner_config(&mut config)?;
@@ -1015,6 +1040,7 @@ impl KubernetesPodDiscovery {
             in_cluster_token_file: IN_CLUSTER_TOKEN_FILE.to_owned(),
             in_cluster_ca_file: IN_CLUSTER_CA_FILE.to_owned(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            last_sources: BTreeSet::new(),
         })
     }
 
@@ -1033,6 +1059,7 @@ impl KubernetesPodDiscovery {
             in_cluster_token_file: IN_CLUSTER_TOKEN_FILE.to_owned(),
             in_cluster_ca_file: IN_CLUSTER_CA_FILE.to_owned(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            last_sources: BTreeSet::new(),
         })
     }
 
@@ -1059,10 +1086,16 @@ impl KubernetesPodDiscovery {
     /// pod [`TargetGroup`]s.
     ///
     /// Unlike Prometheus Go (which runs a separate informer per namespace in `Discovery.Run`),
-    /// `discover` returns a single snapshot `Result` and fails fast if any configured namespace
-    /// query errors so callers can surface RBAC/API errors and keep their last known-good targets
+    /// `refresh` polls for a single snapshot and fails fast if any configured namespace query
+    /// errors so callers can surface RBAC/API errors and keep their last known-good targets
     /// instead of silently dropping targets from a failing namespace.
-    pub async fn discover(&self) -> Result<Vec<TargetGroup>, DiscoveryError> {
+    ///
+    /// Pods that have disappeared since the previous successful call are reported as groups with
+    /// no targets, satisfying the [`Discoverer`] update contract. Prometheus emits the same empty
+    /// group from its informer in
+    /// [`pod.go`](https://github.com/prometheus/prometheus/blob/v0.315.1/discovery/kubernetes/pod.go#L239)
+    /// when a pod leaves the store.
+    pub async fn refresh(&mut self) -> Result<Vec<TargetGroup>, DiscoveryError> {
         let (base_url, client, effective_http) = self.resolve_endpoint_and_auth()?;
         let namespaces = self.resolve_namespaces()?;
         let req_ctx = ListRequestCtx {
@@ -1148,7 +1181,20 @@ impl KubernetesPodDiscovery {
             }
         }
 
-        Ok(build_pod_target_groups(&all_pods, &metadata, attach))
+        let mut groups = build_pod_target_groups(&all_pods, &metadata, attach);
+
+        let current: BTreeSet<String> = groups.iter().map(|g| g.source.clone()).collect();
+        groups.extend(
+            self.last_sources
+                .difference(&current)
+                .map(|source| TargetGroup {
+                    source: source.clone(),
+                    ..TargetGroup::default()
+                }),
+        );
+        self.last_sources = current;
+
+        Ok(groups)
     }
 
     fn build_get_request(
@@ -1361,6 +1407,12 @@ impl KubernetesPodDiscovery {
             }
         }
         Ok(names)
+    }
+}
+
+impl Discoverer for KubernetesPodDiscovery {
+    fn refresh(&mut self) -> RefreshFuture<'_> {
+        Box::pin(KubernetesPodDiscovery::refresh(self))
     }
 }
 
