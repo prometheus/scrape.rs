@@ -72,11 +72,12 @@ pub trait DiscoverySink {
     /// `Manager.allGroups` ([prometheus/prometheus#12858](https://github.com/prometheus/prometheus/issues/12858)).
     ///
     /// Updates are throttled, so a burst of provider refreshes collapses into one call. Awaiting
-    /// here applies backpressure: providers keep refreshing while this future is pending, the way
-    /// Go's provider goroutines keep running while `Manager.sender` blocks on `syncCh`, but their
+    /// here applies backpressure: providers keep refreshing while this future is pending, but their
     /// results accumulate into the next call instead of queueing up as separate ones. The target
     /// set passed in is therefore the one taken when the call started; updates that land while it
-    /// runs are applied once it returns.
+    /// runs are applied once it returns. Go gets the same effect without waiting: `Manager.sender`
+    /// tries a non-blocking send on `syncCh` and, if the receiver is busy, retries with a fresh
+    /// target set on its next backoff cycle.
     ///
     /// Groups are borrowed from the manager's own state for the duration of the call, the way
     /// Prometheus `Manager.allGroups` hands out `*targetgroup.Group` pointers: a target set of any
@@ -112,12 +113,13 @@ pub trait DiscoverySink {
 ///
 /// # Threading
 ///
-/// A registered [`Discoverer`] is `Send`, so a `DiscoveryManager` is `Send` too and the future
-/// returned by [`run`](Self::run) is `Send` whenever the sink it is given is. [`DiscoverySink`]
-/// deliberately carries no `Send` bound, so a sink holding `Rc`/`RefCell` state keeps that future
-/// `!Send` and must be driven by the task that owns it or by a `tokio::task::LocalSet`. This
-/// matches [`ScrapeManager`](crate::scrape::ScrapeManager), which is `Send` exactly when its
-/// fetcher and sink are.
+/// A registered [`Discoverer`] is `Send`, so a `DiscoveryManager` is `Send` too. The future
+/// returned by [`run`](Self::run) borrows the sink and awaits
+/// [`on_targets`](DiscoverySink::on_targets), so it is `Send` only when the sink is `Sync` and
+/// `on_targets` returns a `Send` future. [`DiscoverySink`] deliberately requires neither, so a
+/// sink holding `Rc`/`RefCell` state keeps that future `!Send`, and it must be driven by the task
+/// that owns it or by a `tokio::task::LocalSet`. The `run_*` futures of
+/// [`ScrapeManager`](crate::scrape::ScrapeManager) follow the same rule for their sinks.
 ///
 /// # Example
 ///
@@ -163,11 +165,13 @@ pub struct DiscoveryManager {
     targets: Vec<BTreeMap<String, TargetGroup>>,
     /// Deltas taken off each provider while [`DiscoverySink::on_targets`] borrows `targets`, in
     /// `providers` order and keyed by source like `targets`. An empty group is kept here as a
-    /// removal tombstone until it is applied.
+    /// removal tombstone until it is applied, but only for a source `targets` holds.
     ///
     /// Keyed by source rather than queued, so a stalled sink holds at most one group per source
     /// however many passes land meanwhile: a later group for a source replaces an earlier one,
-    /// which is what applying both in order to `targets` would leave behind anyway. Kept on the
+    /// which is what applying both in order to `targets` would leave behind anyway. Sources that
+    /// come and go during one call leave nothing behind, so this stays bounded by the live sources
+    /// plus those in `targets`. Kept on the
     /// manager rather than in `run`, so a `run` cancelled mid-send loses no delta a discoverer
     /// has already accounted for; the next `run` applies them before anything else.
     staged: Vec<BTreeMap<String, TargetGroup>>,
@@ -352,12 +356,13 @@ impl DiscoveryManager {
                             flow = &mut send => break flow,
                             // Keeps provider tickers running and in-flight API server or resolver
                             // requests being polled for as long as the sink takes, the way Go's
-                            // provider goroutines keep running while `Manager.sender` blocks.
+                            // provider goroutines keep running while the receiver is busy and
+                            // `Manager.sender` retries its non-blocking send each cycle.
                             // Staged rather than merged: `targets` stays borrowed until the call
                             // returns.
                             Some((idx, pass)) = drivers.next() => {
                                 if let Some(groups) = take_groups(&names, sink, idx, pass) {
-                                    stage_groups(&mut staged[idx], groups);
+                                    stage_groups(&mut staged[idx], &targets[idx], groups);
                                     restaged = true;
                                 }
                             }
@@ -404,12 +409,24 @@ fn take_groups<S: DiscoverySink>(
     }
 }
 
-/// Records one provider's delta for [`apply_staged`], keeping empty groups as removal
-/// tombstones. A later group for a source replaces an earlier one, which leaves the same result
-/// as applying both in order with [`update_group`].
-fn stage_groups(staged: &mut BTreeMap<String, TargetGroup>, groups: Vec<TargetGroup>) {
+/// Records one provider's delta for [`apply_staged`]. A later group for a source replaces an
+/// earlier one, which leaves the same result as applying both in order with [`update_group`].
+///
+/// An empty group is kept as a removal tombstone only when `current`, the provider's entry in
+/// `targets`, holds its source. Otherwise there is nothing to remove later, so the source is
+/// dropped from `staged`: keeping it would grow `staged` by one tombstone for every short-lived
+/// source, such as a Kubernetes Job pod, that came and went while the sink was stalled.
+fn stage_groups(
+    staged: &mut BTreeMap<String, TargetGroup>,
+    current: &BTreeMap<String, TargetGroup>,
+    groups: Vec<TargetGroup>,
+) {
     for group in groups {
-        staged.insert(group.source.clone(), group);
+        if group.targets.is_empty() && !current.contains_key(&group.source) {
+            staged.remove(&group.source);
+        } else {
+            staged.insert(group.source.clone(), group);
+        }
     }
 }
 
@@ -1509,6 +1526,76 @@ mod tests {
             ["g2", "g3"],
             "both the removal and the addition staged during the cancelled call must apply"
         );
+    }
+
+    /// Negative control for clearing `pending` only after `on_targets` returns. Nothing lands
+    /// during the cancelled call, so no staged group can set `pending` again on resume; clearing
+    /// it before the call would leave the second `run` waiting forever.
+    #[tokio::test(start_paused = true)]
+    async fn run_cancelled_mid_send_without_a_new_pass_resends_the_target_set() {
+        let mut manager = DiscoveryManager::new().with_update_interval(Duration::from_millis(100));
+        manager.add_provider(
+            "tp1",
+            ["job"],
+            Duration::from_millis(200),
+            Scripted::new(vec![Ok(vec![group("g1", &["1"])])]),
+        );
+
+        // Sends at 100ms and is cancelled at 300ms, still inside the call.
+        let stalled = Recorder::slow(2, Duration::from_secs(10));
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(300), manager.run(&stalled)).await;
+        assert!(cancelled.is_err(), "run must still be inside the sink call");
+        assert_eq!(stalled.updates.borrow().len(), 1);
+        assert!(
+            manager.staged[0].is_empty(),
+            "no pass may land during the call"
+        );
+
+        let sink = Recorder::new(1);
+        tokio::time::timeout(Duration::from_secs(10), manager.run(&sink))
+            .await
+            .expect("the interrupted target set must be sent on resume");
+        assert_eq!(sources(&sink.updates.borrow()[0], "job"), ["g1"]);
+    }
+
+    /// Sources that appear and disappear while the sink is stalled must not leave a tombstone
+    /// each, while the removal of a source the sink was already handed must be kept.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_sink_stages_no_tombstones_for_short_lived_sources() {
+        const JOBS: usize = 50;
+
+        let mut passes = vec![Ok(vec![group("old", &["1"])]), Ok(vec![group("old", &[])])];
+        for i in 0..JOBS {
+            passes.push(Ok(vec![group(&format!("job{i}"), &["2"])]));
+            passes.push(Ok(vec![group(&format!("job{i}"), &[])]));
+        }
+        passes.push(Ok(vec![group("live", &["3"])]));
+        let count = passes.len();
+
+        let mut manager = DiscoveryManager::new().with_update_interval(Duration::from_millis(100));
+        // The first pass is sent at 100ms; every later one lands during the stalled call.
+        manager.add_provider(
+            "tp1",
+            ["job"],
+            Duration::from_millis(200),
+            Scripted::new(passes),
+        );
+
+        let stalled = Recorder::slow(1, Duration::from_secs(3600));
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(200 * count as u64),
+            manager.run(&stalled),
+        )
+        .await;
+        assert!(cancelled.is_err(), "run must still be inside the sink call");
+
+        let staged: Vec<&str> = manager.staged[0].keys().map(String::as_str).collect();
+        assert_eq!(staged, ["live", "old"]);
+
+        let sink = Recorder::new(1);
+        manager.run(&sink).await;
+        assert_eq!(sources(&sink.updates.borrow()[0], "job"), ["live"]);
     }
 
     /// A sink that never returns must not make the manager queue every pass a provider reports

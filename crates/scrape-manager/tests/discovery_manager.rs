@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::ControlFlow;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use prometheus_scrape_manager::discovery::kubernetes::{
@@ -285,9 +285,9 @@ fn decode_qname(query: &[u8]) -> (String, usize) {
     (format!("{}.", labels.join(".")), offset + 1 + 4)
 }
 
-/// Minimal DNS server answering `app.local` with one A record until `removed` is set and
-/// `NXDOMAIN` after it, and always failing `broken.local` with `SERVFAIL`.
-async fn spawn_dns(removed: Arc<AtomicBool>) -> SocketAddr {
+/// Minimal DNS server answering every name with one A record until `removed` is set. After it,
+/// `app.local` gets `NXDOMAIN` and `broken.local` gets `SERVFAIL`, counted in `servfails`.
+async fn spawn_dns(removed: Arc<AtomicBool>, servfails: Arc<AtomicUsize>) -> SocketAddr {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     tokio::spawn(async move {
@@ -297,7 +297,10 @@ async fn spawn_dns(removed: Arc<AtomicBool>) -> SocketAddr {
             let (qname, qend) = decode_qname(query);
             // 2 = SERVFAIL, 3 = NXDOMAIN, 0 = NOERROR with one answer.
             let rcode: u16 = match qname.as_str() {
-                "broken.local." => 2,
+                "broken.local." if removed.load(Ordering::SeqCst) => {
+                    servfails.fetch_add(1, Ordering::SeqCst);
+                    2
+                }
                 "app.local." if removed.load(Ordering::SeqCst) => 3,
                 _ => 0,
             };
@@ -331,13 +334,14 @@ async fn spawn_dns(removed: Arc<AtomicBool>) -> SocketAddr {
 /// how long the two mechanisms take to report on a loaded runner.
 struct UntilConverged {
     removed: Arc<AtomicBool>,
+    servfails: Arc<AtomicUsize>,
     updates: RefCell<Vec<BTreeMap<String, Vec<TargetGroup>>>>,
 }
 
 impl UntilConverged {
     fn initial(merged: &BTreeMap<String, Vec<TargetGroup>>) -> bool {
         sources(merged, "k8s") == ["pod/ns/goner", "pod/ns/keeper"]
-            && sources(merged, "dns") == ["app.local"]
+            && sources(merged, "dns") == ["app.local", "broken.local"]
     }
 }
 
@@ -347,9 +351,11 @@ impl DiscoverySink for UntilConverged {
         if Self::initial(&merged) {
             self.removed.store(true, Ordering::SeqCst);
         }
-        let converged = self.removed.load(Ordering::SeqCst)
+        // `broken.local` is queried once per pass and passes do not overlap, so a second
+        // `SERVFAIL` means the pass that got the first one is already part of `merged`.
+        let converged = self.servfails.load(Ordering::SeqCst) >= 2
             && sources(&merged, "k8s") == ["pod/ns/keeper"]
-            && merged["dns"].is_empty();
+            && merged["dns"].iter().all(|g| g.source != "app.local");
         self.updates.borrow_mut().push(merged);
         if converged {
             ControlFlow::Break(())
@@ -364,13 +370,14 @@ impl DiscoverySink for UntilConverged {
 ///
 /// Both report a removal in the way the update contract prescribes, and the manager must apply
 /// both: Kubernetes synthesizes an empty group for the pod that left the API server, DNS emits
-/// an empty group for the name that started returning `NXDOMAIN`. The name that fails with
-/// `SERVFAIL` is left out of the batch entirely, so it never reaches the sink.
+/// an empty group for the name that started returning `NXDOMAIN`. The name that starts failing
+/// with `SERVFAIL` is left out of the batch instead, so it keeps the target it resolved to before.
 #[tokio::test]
 async fn kubernetes_and_dns_discoverers_report_targets_and_removals_through_the_manager() {
     let removed = Arc::new(AtomicBool::new(false));
     let api_addr = spawn_pod_api(Arc::clone(&removed)).await;
-    let dns_addr = spawn_dns(Arc::clone(&removed)).await;
+    let servfails = Arc::new(AtomicUsize::new(0));
+    let dns_addr = spawn_dns(Arc::clone(&removed), Arc::clone(&servfails)).await;
 
     let pods = KubernetesPodDiscovery::new(
         serde_json::from_str::<KubernetesSdConfig>(&format!(
@@ -402,6 +409,7 @@ async fn kubernetes_and_dns_discoverers_report_targets_and_removals_through_the_
 
     let sink = UntilConverged {
         removed,
+        servfails,
         updates: RefCell::new(Vec::new()),
     };
     tokio::time::timeout(Duration::from_secs(10), manager.run(&sink))
@@ -412,20 +420,20 @@ async fn kubernetes_and_dns_discoverers_report_targets_and_removals_through_the_
     let first = updates
         .iter()
         .find(|u| UntilConverged::initial(u))
-        .expect("both pods and the A record must be discovered before the removals");
+        .expect("both pods and both A records must be discovered before the removals");
     assert_eq!(address(first, "k8s", "pod/ns/keeper"), "10.0.0.1:9100");
     assert_eq!(address(first, "k8s", "pod/ns/goner"), "10.0.0.2:9100");
     assert_eq!(address(first, "dns", "app.local"), "10.0.0.5:9100");
-    assert!(
-        updates
-            .iter()
-            .all(|u| u["dns"].iter().all(|g| g.source != "broken.local")),
-        "a name that answers SERVFAIL must be omitted, not reported empty"
-    );
+    assert_eq!(address(first, "dns", "broken.local"), "10.0.0.5:9100");
 
     let last = updates.last().unwrap();
     assert_eq!(sources(last, "k8s"), ["pod/ns/keeper"]);
-    assert!(last["dns"].is_empty(), "NXDOMAIN must clear its source");
+    assert_eq!(
+        sources(last, "dns"),
+        ["broken.local"],
+        "NXDOMAIN must clear its source, and SERVFAIL must keep the previous targets"
+    );
+    assert_eq!(address(last, "dns", "broken.local"), "10.0.0.5:9100");
 }
 
 /// A sink that can cross threads, unlike the `RefCell` collectors above.
@@ -438,8 +446,8 @@ impl DiscoverySink for ChannelSink {
     }
 }
 
-/// A manager over `Send` discoverers with a `Send` sink must be spawnable on a multi-threaded
-/// runtime: that is what the `Send` bound on `RefreshFuture` buys, and dropping it makes this
+/// A manager over `Send` discoverers with a `Send + Sync` sink whose `on_targets` future is `Send`
+/// must be spawnable on a multi-threaded runtime: that is what the `Send` bound on `RefreshFuture` buys, and dropping it makes this
 /// fail to compile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_manager_with_a_send_sink_can_be_spawned() {
