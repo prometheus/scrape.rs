@@ -12,8 +12,8 @@
 // limitations under the License.
 
 //! Throughput and allocation benchmarks for `prometheus_expfmt::arrow::ArrowDecoder` over the
-//! upstream Prometheus `model/textparse` fixture corpus, plus delimited protobuf payloads with
-//! classic and native histograms.
+//! upstream Prometheus `model/textparse` fixture corpus, plus OpenMetrics 2.0 and delimited
+//! protobuf payloads with classic and native histograms.
 //!
 //! Recommended CLI invocation:
 //! ```sh
@@ -103,6 +103,63 @@ fn filter_counter_gauge_families(raw: &str) -> Vec<u8> {
         out.push('\n');
     }
     out.into_bytes()
+}
+
+/// OpenMetrics 2.0 payloads with the classic and native histograms of [`protobuf_cases`] as
+/// composite values.
+fn openmetrics2_cases() -> Vec<(&'static str, Vec<u8>)> {
+    let families = |value: &dyn Fn(i32) -> String| {
+        let mut out = String::new();
+        for family in 0..200 {
+            let name = format!("http_request_duration_seconds_{family}");
+            out.push_str(&format!(
+                "# HELP {name} Request latency.\n# TYPE {name} histogram\n"
+            ));
+            for series in 0..10 {
+                out.push_str(&format!(
+                    "{name}{{handler=\"/api/v{series}\",method=\"GET\"}} {}\n",
+                    value(series)
+                ));
+            }
+        }
+        out.push_str("# EOF\n");
+        out.into_bytes()
+    };
+    // The absolute counts of the protobuf case's bucket deltas.
+    let counts: Vec<i64> = (0..20)
+        .scan(0, |count, i| {
+            *count += if i % 3 == 0 { 2 } else { -1 };
+            Some(*count)
+        })
+        .collect();
+    let total: i64 = counts.iter().sum();
+    let counts = counts
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    vec![
+        (
+            "om2.histograms.200mfs.classic",
+            families(&|_| {
+                "{count:40,sum:1234.5,bucket:[0.005:0,0.01:0,0.025:7,0.05:7,0.1:14,0.25:14,\
+                 0.5:21,1:21,2.5:28,5:28,10:35,+Inf:40]}"
+                    .to_owned()
+            }),
+        ),
+        (
+            "om2.histograms.200mfs.native",
+            families(&|series| {
+                let spans = format!("[{}:12,6:8]", series - 5);
+                format!(
+                    "{{count:{},sum:1234.5,schema:3,zero_threshold:1e-128,zero_count:3,\
+                     negative_spans:{spans},negative_buckets:[{counts}],\
+                     positive_spans:{spans},positive_buckets:[{counts}]}}",
+                    2 * total + 3
+                )
+            }),
+        ),
+    ]
 }
 
 /// Delimited protobuf payloads: the `prometheus/common` `expfmt` fixture, and 200 histogram
@@ -221,8 +278,17 @@ fn main() {
     let stream_256_opts = opts.with_max_data_points_per_batch(256);
     let budget = DecodeBudget::default();
     // Declared before `suite`, which borrows the payloads.
+    #[cfg_attr(not(feature = "dto"), allow(unused_mut))]
+    let mut encoded: Vec<_> = openmetrics2_cases()
+        .into_iter()
+        .map(|(case, payload)| (case, &Format::OPEN_METRICS_2_0_0, payload))
+        .collect();
     #[cfg(feature = "dto")]
-    let protobuf = protobuf_cases(&root);
+    encoded.extend(
+        protobuf_cases(&root)
+            .into_iter()
+            .map(|(case, payload)| (case, &Format::PROTO_DELIM, payload)),
+    );
 
     let mut suite = Suite::from_env("prometheus-expfmt").with_alloc(&ALLOC);
 
@@ -356,11 +422,9 @@ fn main() {
             );
     }
 
-    #[cfg(feature = "dto")]
-    for (case, payload) in &protobuf {
+    for &(case, format, ref payload) in &encoded {
         let payload = payload.as_slice();
         let bytes = payload.len() as u64;
-        let format = &Format::PROTO_DELIM;
         suite = suite
             .bench(format!("Decode/case={case}/mode=decode"), move |b| {
                 let mut decoder = ArrowDecoder::new();

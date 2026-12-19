@@ -22,8 +22,6 @@
 mod columns;
 mod family;
 mod intern;
-// Only protobuf input carries native histograms until OpenMetrics 2.0 is dispatched.
-#[cfg(feature = "dto")]
 mod native;
 mod options;
 #[cfg(feature = "dto")]
@@ -33,6 +31,8 @@ mod schema;
 mod staleness;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_om2;
 #[cfg(all(test, feature = "dto"))]
 mod tests_proto;
 
@@ -43,9 +43,9 @@ use std::time::{Duration, Instant};
 
 use crate::format::{Format, FormatType};
 use crate::parse::{
-    Entry, LabelSpan, METRIC_NAME_LABEL, MetricType, OmScratch, OpenMetricsParser,
-    OpenMetricsParserState, ParseError, Parser, PromParser, PromParserState, parse_go_float,
-    unescape_bytes_into,
+    Entry, LabelSpan, METRIC_NAME_LABEL, MetricType, OmScratch, OpenMetrics2Parser,
+    OpenMetrics2ParserState, OpenMetricsParser, OpenMetricsParserState, ParseError, Parser,
+    PromParser, PromParserState, parse_go_float, unescape_bytes_into,
 };
 #[cfg(feature = "dto")]
 use crate::parse::{ProtobufParser, ProtobufParserState};
@@ -56,6 +56,7 @@ use self::columns::{
 };
 use self::family::{CurrentFamily, FamilyAssembly, SeriesRole};
 use self::intern::StringInterner;
+use self::native::{NativeView, invalid_histogram, push_exponential};
 pub use self::options::{
     CounterSuffixPolicy, DECODE_BUDGET_DURATION_CHECK_INTERVAL, DEFAULT_DECODE_BUDGET_MAX_BYTES,
     DEFAULT_DECODE_BUDGET_MAX_DURATION, DEFAULT_DECODE_BUDGET_MAX_ENTRIES,
@@ -83,6 +84,15 @@ fn next_scrape_id() -> u64 {
 
 type SpanAndTraceId = (Option<[u8; 8]>, Option<[u8; 16]>);
 
+/// Where the text loop writes an exemplar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExemplarRows {
+    Number,
+    ExpHistogram,
+    /// Staged on a classic histogram group until its family is flushed.
+    Staged,
+}
+
 /// Outcome of a single bounded decode step in [`DecodeStream::step`] or
 /// [`ArrowDecoder::step_decode`].
 #[derive(Clone, Debug, PartialEq)]
@@ -106,6 +116,7 @@ pub enum DecodeStep {
 enum ActiveParserState {
     Prom(PromParserState),
     OpenMetrics(OpenMetricsParserState),
+    OpenMetrics2(OpenMetrics2ParserState),
     #[cfg(feature = "dto")]
     Protobuf(ProtobufParserState),
     Invalid,
@@ -118,6 +129,9 @@ impl ActiveParserState {
             Self::Prom(state) => ActiveParser::Prom(PromParser::from_state(input, state)),
             Self::OpenMetrics(state) => {
                 ActiveParser::OpenMetrics(OpenMetricsParser::from_state(input, state))
+            }
+            Self::OpenMetrics2(state) => {
+                ActiveParser::OpenMetrics2(OpenMetrics2Parser::from_state(input, state))
             }
             #[cfg(feature = "dto")]
             Self::Protobuf(state) => {
@@ -141,6 +155,7 @@ impl ActiveParserState {
                     decoder.om_scratch = scratch;
                 }
             }
+            Self::OpenMetrics2(state) => decoder.keep_om2_state(state),
             #[cfg(feature = "dto")]
             Self::Protobuf(state) => decoder.proto.keep_state(state),
             Self::Invalid => {}
@@ -202,6 +217,7 @@ impl DecodeCursor {
 enum ActiveParser<'input> {
     Prom(PromParser<'input>),
     OpenMetrics(OpenMetricsParser<'input>),
+    OpenMetrics2(OpenMetrics2Parser<'input>),
     /// Driven by `ArrowDecoder::ingest_proto_entries`, never by the text accessors below.
     #[cfg(feature = "dto")]
     Protobuf(ProtobufParser<'input>),
@@ -211,7 +227,25 @@ enum ActiveParser<'input> {
 impl<'input> ActiveParser<'input> {
     #[inline]
     fn is_openmetrics(&self) -> bool {
-        matches!(self, Self::OpenMetrics(_))
+        matches!(self, Self::OpenMetrics(_) | Self::OpenMetrics2(_))
+    }
+
+    #[inline]
+    fn is_openmetrics2(&self) -> bool {
+        matches!(self, Self::OpenMetrics2(_))
+    }
+
+    /// Returns whether the current series is the first flat series of an OpenMetrics 2.0
+    /// classic composite value, which is ingested whole, and skips the others.
+    #[inline]
+    fn begin_composite(&mut self) -> bool {
+        match self {
+            Self::OpenMetrics2(p) if p.raw_composite().is_some() => {
+                p.skip_composite();
+                true
+            }
+            _ => false,
+        }
     }
 
     #[inline]
@@ -219,6 +253,7 @@ impl<'input> ActiveParser<'input> {
         match self {
             Self::Prom(p) => p.pos(),
             Self::OpenMetrics(p) => p.pos(),
+            Self::OpenMetrics2(p) => p.pos(),
             #[cfg(feature = "dto")]
             Self::Protobuf(p) => p.pos(),
             Self::Invalid => 0,
@@ -230,6 +265,7 @@ impl<'input> ActiveParser<'input> {
         match self {
             Self::Prom(p) => ActiveParserState::Prom(p.into_state()),
             Self::OpenMetrics(p) => ActiveParserState::OpenMetrics(p.into_state()),
+            Self::OpenMetrics2(p) => ActiveParserState::OpenMetrics2(p.into_state()),
             #[cfg(feature = "dto")]
             Self::Protobuf(p) => ActiveParserState::Protobuf(p.into_state()),
             Self::Invalid => ActiveParserState::Invalid,
@@ -241,6 +277,7 @@ impl<'input> ActiveParser<'input> {
         match self {
             Self::Prom(p) => p.next_entry(),
             Self::OpenMetrics(p) => p.next_entry(),
+            Self::OpenMetrics2(p) => p.next_entry(),
             _ => Ok(None),
         }
     }
@@ -250,6 +287,7 @@ impl<'input> ActiveParser<'input> {
         match self {
             Self::Prom(p) => p.name_offset(),
             Self::OpenMetrics(p) => p.name_offset(),
+            Self::OpenMetrics2(p) => p.name_offset(),
             _ => 0,
         }
     }
@@ -259,6 +297,7 @@ impl<'input> ActiveParser<'input> {
         match self {
             Self::Prom(p) => p.raw_help(),
             Self::OpenMetrics(p) => p.raw_help(),
+            Self::OpenMetrics2(p) => p.raw_help(),
             _ => (b"", b""),
         }
     }
@@ -268,6 +307,7 @@ impl<'input> ActiveParser<'input> {
         match self {
             Self::Prom(p) => p.metric_type(),
             Self::OpenMetrics(p) => p.metric_type(),
+            Self::OpenMetrics2(p) => p.metric_type(),
             _ => (b"", MetricType::Unknown),
         }
     }
@@ -277,6 +317,7 @@ impl<'input> ActiveParser<'input> {
         match self {
             Self::Prom(p) => p.unit(),
             Self::OpenMetrics(p) => p.unit(),
+            Self::OpenMetrics2(p) => p.unit(),
             _ => (b"", b""),
         }
     }
@@ -286,14 +327,19 @@ impl<'input> ActiveParser<'input> {
         match self {
             Self::Prom(p) => p.raw_series_parts(),
             Self::OpenMetrics(p) => p.raw_series_parts(),
+            Self::OpenMetrics2(p) => p.raw_series_parts(),
             _ => (b"", &[], b"", None, 0.0),
         }
     }
 
+    /// Returns exemplar `index` of the current series. OpenMetrics 1.0 has at most one.
     #[inline]
-    fn raw_exemplar_parts(&self) -> Option<(f64, Option<i64>, &[LabelSpan])> {
+    fn raw_exemplar_parts(&self, index: usize) -> Option<(f64, Option<i64>, &[LabelSpan])> {
         match self {
-            Self::OpenMetrics(p) => p.raw_exemplar_parts(),
+            Self::OpenMetrics(p) => p.raw_exemplar_parts().filter(|_| index == 0),
+            Self::OpenMetrics2(p) => p
+                .raw_exemplar_parts(index)
+                .map(|(value, ts_ms, labels)| (value, Some(ts_ms), labels)),
             _ => None,
         }
     }
@@ -302,6 +348,8 @@ impl<'input> ActiveParser<'input> {
     fn start_timestamp(&mut self) -> Option<i64> {
         match self {
             Self::OpenMetrics(p) => p.start_timestamp(),
+            // Go reads `st@0` as unset, like a zero protobuf start timestamp.
+            Self::OpenMetrics2(p) => p.start_timestamp().filter(|&ms| ms != 0),
             _ => None,
         }
     }
@@ -319,6 +367,10 @@ impl<'input> ActiveParser<'input> {
                 if scratch.retained_memory_bytes() > decoder.om_scratch.retained_memory_bytes() {
                     decoder.om_scratch = scratch;
                 }
+            }
+            Self::OpenMetrics2(p) => {
+                let parser = std::mem::replace(p, OpenMetrics2Parser::new(b""));
+                decoder.keep_om2_state(parser.into_state());
             }
             #[cfg(feature = "dto")]
             Self::Protobuf(p) => {
@@ -340,6 +392,7 @@ pub struct ArrowDecoder {
     scrape_id: u64,
     prom_spans: Vec<LabelSpan>,
     om_scratch: OmScratch,
+    om2_state: OpenMetrics2ParserState,
     #[cfg(feature = "dto")]
     proto: proto::ProtoScratch,
     unescape_buf: Vec<u8>,
@@ -387,6 +440,7 @@ impl ArrowDecoder {
             scrape_id: 0,
             prom_spans: Vec::with_capacity(16),
             om_scratch: OmScratch::default(),
+            om2_state: OpenMetrics2ParserState::default(),
             #[cfg(feature = "dto")]
             proto: proto::ProtoScratch::default(),
             unescape_buf: Vec::new(),
@@ -412,6 +466,7 @@ impl ArrowDecoder {
     pub fn retained_memory_bytes(&self) -> usize {
         self.prom_spans.capacity() * size_of::<LabelSpan>()
             + self.om_scratch.retained_memory_bytes()
+            + self.om2_state.retained_memory_bytes()
             + self.unescape_buf.capacity()
             + self.series_name_buf.capacity()
             + self.current_family.retained_memory_bytes()
@@ -426,6 +481,14 @@ impl ArrowDecoder {
             + self.temp_attrs.capacity() * size_of::<(u32, u32)>()
             + self.scratch.retained_memory_bytes()
             + self.proto_retained_memory_bytes()
+    }
+
+    /// Keeps the state of a finished or abandoned OpenMetrics 2.0 parser if it holds more than
+    /// the state already kept.
+    fn keep_om2_state(&mut self, state: OpenMetrics2ParserState) {
+        if state.retained_memory_bytes() > self.om2_state.retained_memory_bytes() {
+            self.om2_state = state;
+        }
     }
 
     #[cfg(feature = "dto")]
@@ -459,7 +522,8 @@ impl ArrowDecoder {
     /// are converted to like in Go, become explicit-bucket `HistogramDataPoints`. A family that
     /// mixes both gets one metric row of each type. Float histograms are dropped. A
     /// native histogram that Go's `Validate` would reject fails the scrape with
-    /// [`DecodeError::InvalidHistogram`].
+    /// [`DecodeError::InvalidHistogram`]. OpenMetrics 2.0 native histograms map the same way,
+    /// but its parser runs `Validate`, so an invalid one fails with [`DecodeError::InvalidValue`].
     ///
     /// Single-batch `decode` returns [`DecodeError::CapacityOverflow`] if a scrape contains more
     /// than 65,536 distinct metric families (OTAP's `u16` `UnivariateMetrics.id` limit). Use
@@ -1050,8 +1114,12 @@ impl ArrowDecoder {
                 let spans = std::mem::take(&mut self.prom_spans);
                 ActiveParser::Prom(PromParser::with_scratch(input, spans))
             }
-            FormatType::OpenMetrics if !format.version().starts_with("2.") => {
-                // TODO(bwplotka): Dispatch OpenMetrics 2.0 in Phase 3.
+            FormatType::OpenMetrics if format.version().starts_with("2.") => {
+                let mut state = std::mem::take(&mut self.om2_state);
+                state.reset();
+                ActiveParser::OpenMetrics2(OpenMetrics2Parser::from_state(input, state))
+            }
+            FormatType::OpenMetrics => {
                 let scratch = std::mem::take(&mut self.om_scratch);
                 ActiveParser::OpenMetrics(OpenMetricsParser::with_scratch(input, scratch))
             }
@@ -1062,7 +1130,7 @@ impl ArrowDecoder {
                 ActiveParser::Protobuf(ProtobufParser::from_state(input, state))
             }
             _ => {
-                // TODO(bwplotka): Dispatch ProtoText and ProtoCompact, and OpenMetrics 2.0.
+                // TODO(bwplotka): Dispatch ProtoText and ProtoCompact.
                 return Err(DecodeError::UnsupportedFormat(format.as_str().to_owned()));
             }
         };
@@ -1322,8 +1390,18 @@ impl ArrowDecoder {
             };
 
             match entry {
-                // `Entry::Histogram` arrives with #22.
-                Entry::Comment | Entry::Histogram => {}
+                Entry::Comment => {}
+                Entry::Histogram => {
+                    if let Some(batch) = self.ingest_native_histogram::<CHUNKED, TRACKED>(
+                        parser,
+                        tracker,
+                        opts,
+                        default_ts_ns,
+                        max_data_points,
+                    )? {
+                        return Ok(DecodeStep::Batch(batch));
+                    }
+                }
                 Entry::Help => {
                     self.ingest_help_entry::<TRACKED>(parser, tracker, opts, default_ts_ns)?
                 }
@@ -1332,6 +1410,17 @@ impl ArrowDecoder {
                 }
                 Entry::Unit => {
                     self.ingest_unit_entry::<TRACKED>(parser, tracker, opts, default_ts_ns)?
+                }
+                Entry::Series if parser.begin_composite() => {
+                    if let Some(batch) = self.ingest_composite::<CHUNKED, TRACKED>(
+                        parser,
+                        tracker,
+                        opts,
+                        default_ts_ns,
+                        max_data_points,
+                    )? {
+                        return Ok(DecodeStep::Batch(batch));
+                    }
                 }
                 Entry::Series => {
                     let (raw_name, name_offset) = {
@@ -1356,7 +1445,18 @@ impl ArrowDecoder {
                         }
                     } else {
                         let unescaped = unescape_bytes_into(raw_name, true, &mut self.unescape_buf);
-                        if let Some(r) = self.current_family.classify_series(unescaped) {
+                        // OpenMetrics 2.0 has no `_total`, `_bucket`, `_sum`, or `_count` series
+                        // of a family: like Go's `resetOnFamilyChange`, another name is another
+                        // family. Its parser returns composite values for histogram and summary
+                        // types, so a same-name series is a scalar.
+                        let role = if parser.is_openmetrics2() {
+                            (self.current_family.active
+                                && self.current_family.unescaped_name.as_slice() == unescaped)
+                                .then_some(SeriesRole::Scalar)
+                        } else {
+                            self.current_family.classify_series(unescaped)
+                        };
+                        if let Some(r) = role {
                             r
                         } else {
                             self.series_name_buf.clear();
@@ -1571,7 +1671,6 @@ impl ArrowDecoder {
             None
         };
         let (_, label_spans, full_input, sample_ts_ms, value) = parser.raw_series_parts();
-        let exemplar_parts = parser.raw_exemplar_parts();
 
         // Always validate series labels first so duplicate/reserved labels are caught even when a
         // translation policy drops the metric family.
@@ -1593,8 +1692,12 @@ impl ArrowDecoder {
         self.num_dp.attrs.extend_for_parent(dp_id, &self.temp_attrs);
 
         let is_stale = is_stale_nan(value);
-        if !is_stale && let Some((ex_val, ex_ts_ms, ex_spans)) = exemplar_parts {
-            self.append_number_exemplar(
+        let mut exemplar = 0;
+        while !is_stale
+            && let Some((ex_val, ex_ts_ms, ex_spans)) = parser.raw_exemplar_parts(exemplar)
+        {
+            self.append_exemplar(
+                ExemplarRows::Number,
                 dp_id,
                 ex_val,
                 ex_ts_ms,
@@ -1602,6 +1705,7 @@ impl ArrowDecoder {
                 full_input,
                 default_ts_ns,
             )?;
+            exemplar += 1;
         }
 
         let parent_id = self
@@ -1714,7 +1818,7 @@ impl ArrowDecoder {
                 self.current_family.metric_type,
                 MetricType::Histogram | MetricType::GaugeHistogram
             )
-            && let Some((ex_val, ex_ts_ms, ex_spans)) = parser.raw_exemplar_parts()
+            && let Some((ex_val, ex_ts_ms, ex_spans)) = parser.raw_exemplar_parts(0)
         {
             let full_input = parser.raw_series_parts().2;
             self.stage_pending_histogram_exemplar(
@@ -1728,6 +1832,204 @@ impl ArrowDecoder {
         }
 
         Ok(())
+    }
+
+    /// Ingests the classic histogram or summary value of an OpenMetrics 2.0 line as one data-point
+    /// group. Go explodes the value into `_count`, `_sum`, and `_bucket` or quantile series,
+    /// which `append_assembled_series` would group back into the same point, so this reads the
+    /// labels of the line once instead of once per series.
+    ///
+    /// When the line does not fit the batch, the batch is finished first and returned after the
+    /// line is staged into the next one, so the parser never has to replay the line.
+    ///
+    /// Kept out of line so it does not change how the text loop is inlined for other formats.
+    #[inline(never)]
+    fn ingest_composite<const CHUNKED: bool, const TRACKED: bool>(
+        &mut self,
+        parser: &mut ActiveParser<'_>,
+        tracker: &mut Option<&mut StalenessTracker>,
+        opts: &DecodeOptions,
+        default_ts_ns: Option<i64>,
+        max_data_points: usize,
+    ) -> Result<Option<OtapMetricRecords>, DecodeError> {
+        let split = CHUNKED
+            && if self.assembly.is_empty() {
+                self.total_data_points() >= max_data_points
+                    || (self.current_family.batch_id.is_none()
+                        && self.metrics.len() >= MAX_METRICS_PER_BATCH)
+            } else {
+                self.batch_data_points() >= max_data_points
+                    && !self.series_matches_staged_group(parser, SeriesRole::HistogramCount)
+            };
+        let start_ts_ns = parser
+            .start_timestamp()
+            .and_then(|ms| ms.checked_mul(1_000_000));
+        let ActiveParser::OpenMetrics2(om2) = parser else {
+            unreachable!("only OpenMetrics 2.0 lines have composite values")
+        };
+        let (_, label_spans, full_input, sample_ts_ms, _) = om2.raw_series_parts();
+        let Some((count, sum, bounds)) = om2.raw_composite() else {
+            unreachable!("begin_composite checked the composite value")
+        };
+        let histogram = matches!(
+            self.current_family.metric_type,
+            MetricType::Histogram | MetricType::GaugeHistogram
+        );
+        // Like the flat series Go explodes the value into, which carry the line's labels and
+        // their own bound label.
+        let bound_label: &[u8] = if histogram { b"le" } else { b"quantile" };
+        if bounds.len() > 0 {
+            for span in label_spans {
+                let raw_name = &full_input[span.name_start..span.name_end];
+                if unescape_bytes_into(raw_name, true, &mut self.unescape_buf) == bound_label {
+                    return Err(DecodeError::DuplicateLabel {
+                        metric: self.current_family.name_string(),
+                        label: String::from_utf8_lossy(bound_label).into_owned(),
+                    });
+                }
+            }
+        }
+        let sample_ts_ns = match sample_ts_ms {
+            Some(ms) => Some(ms_to_ns(ms)?),
+            None => None,
+        };
+
+        let batch = if split {
+            self.flush_pending_family::<TRACKED>(tracker, opts, default_ts_ns)?;
+            let batch = self.finish_batches(default_ts_ns.is_some())?;
+            self.reset_batch_for_mode::<TRACKED>(tracker);
+            Some(batch)
+        } else {
+            None
+        };
+        self.extract_series_labels_into_temp(label_spans, full_input, None)?;
+
+        // The parser stores Go's normal NaN bits, so a composite value is never a stale marker.
+        let group_idx = self.assembly.find_or_create_group(&self.temp_attrs);
+        let group = &mut self.assembly.groups[group_idx];
+        group.ts_ns = group.ts_ns.or(sample_ts_ns);
+        group.start_ts_ns = group.start_ts_ns.or(start_ts_ns);
+        group.count = Some(f64_to_u64_count(count));
+        group.sum = Some(sum);
+        for (bound, value) in bounds {
+            if let Some(bound) = parse_go_float(bound)
+                && (bound.is_finite() || (histogram && bound == f64::INFINITY))
+            {
+                self.assembly.push_point(group_idx, bound, value);
+            }
+        }
+
+        let mut exemplar = 0;
+        while histogram && let Some((ex_val, ex_ts_ms, ex_spans)) = om2.raw_exemplar_parts(exemplar)
+        {
+            self.stage_pending_histogram_exemplar(
+                group_idx,
+                ex_val,
+                Some(ex_ts_ms),
+                ex_spans,
+                full_input,
+                default_ts_ns,
+            )?;
+            exemplar += 1;
+        }
+        Ok(batch)
+    }
+
+    /// Appends an OpenMetrics 2.0 native histogram like the protobuf loop does: an integer
+    /// histogram becomes an exponential point, and a float histogram is dropped. The parser
+    /// accepts only exponential schemas, runs Go's `Validate`, and stores Go's normal NaN bits,
+    /// so the histogram is never NHCB, invalid, or a stale marker.
+    ///
+    /// Like a composite value, a point that does not fit is staged into the next batch after
+    /// the current one is finished, and the function is kept out of line.
+    #[inline(never)]
+    fn ingest_native_histogram<const CHUNKED: bool, const TRACKED: bool>(
+        &mut self,
+        parser: &mut ActiveParser<'_>,
+        tracker: &mut Option<&mut StalenessTracker>,
+        opts: &DecodeOptions,
+        default_ts_ns: Option<i64>,
+        max_data_points: usize,
+    ) -> Result<Option<OtapMetricRecords>, DecodeError> {
+        let start_ts_ns = parser
+            .start_timestamp()
+            .and_then(|ms| ms.checked_mul(1_000_000));
+        let ActiveParser::OpenMetrics2(om2) = parser else {
+            unreachable!("only OpenMetrics 2.0 lines have native histogram values")
+        };
+        let (_, label_spans, full_input, sample_ts_ms, _) = om2.raw_series_parts();
+        let view = NativeView::new(om2.histogram().2)
+            .map_err(|reason| invalid_histogram(&self.current_family, reason))?;
+        if view.is_float {
+            // Labels are still checked, like for points of dropped untyped families.
+            self.check_uninterned_labels(label_spans, full_input, true)?;
+            self.current_family.has_samples = true;
+            return Ok(None);
+        }
+
+        // A classic point staged in the same family also writes its row when the family is
+        // flushed, so both rows must fit the batch.
+        let new_rows = usize::from(self.current_family.exp_batch_id.is_none())
+            + usize::from(!self.assembly.is_empty() && self.current_family.batch_id.is_none());
+        let split = CHUNKED
+            && (self.batch_data_points() >= max_data_points
+                || self.metrics.len() + new_rows > MAX_METRICS_PER_BATCH);
+        let batch = if split {
+            self.flush_pending_family::<TRACKED>(tracker, opts, default_ts_ns)?;
+            let batch = self.finish_batches(default_ts_ns.is_some())?;
+            self.reset_batch_for_mode::<TRACKED>(tracker);
+            Some(batch)
+        } else {
+            None
+        };
+
+        let dp_index = self.exp_hist_dp.base.len();
+        let dp_id = u32::try_from(dp_index).map_err(|_| DecodeError::CapacityOverflow {
+            table: "ExpHistogramDataPoints",
+            count: dp_index + 1,
+        })?;
+        self.extract_series_labels_into_temp(label_spans, full_input, None)?;
+        push_exponential(&mut self.exp_hist_dp, &view, &self.current_family)?;
+        let parent_id = self
+            .current_family
+            .emit_exp_histogram_into_batch(&mut self.metrics, opts)?;
+        let ts_ns = match sample_ts_ms {
+            Some(ms) => Some(ms_to_ns(ms)?),
+            None => default_ts_ns,
+        };
+        self.exp_hist_dp
+            .attrs
+            .extend_for_parent(dp_id, &self.temp_attrs);
+        self.exp_hist_dp.base.push(parent_id, start_ts_ns, ts_ns);
+        let mut exemplar = 0;
+        while let Some((ex_val, ex_ts_ms, ex_spans)) = om2.raw_exemplar_parts(exemplar) {
+            self.append_exemplar(
+                ExemplarRows::ExpHistogram,
+                dp_id,
+                ex_val,
+                Some(ex_ts_ms),
+                ex_spans,
+                full_input,
+                default_ts_ns,
+            )?;
+            exemplar += 1;
+        }
+
+        if TRACKED && let Some(tr) = tracker.as_deref_mut() {
+            if sample_ts_ms.is_none() || opts.track_timestamps_staleness {
+                tr.record_series(
+                    &mut self.current_family,
+                    DpKind::ExpHistogram,
+                    &self.temp_attrs,
+                    &self.key_interner,
+                    &self.val_interner,
+                    false,
+                )?;
+            } else {
+                tr.sync_existing_family(&mut self.current_family)?;
+            }
+        }
+        Ok(batch)
     }
 
     /// Checks whether the current assembled series line belongs to a data-point group already
@@ -1856,8 +2158,11 @@ impl ArrowDecoder {
         Ok(special_val)
     }
 
-    fn append_number_exemplar(
+    /// Appends an exemplar of data point `dp_id` to the number or exponential histogram rows.
+    #[allow(clippy::too_many_arguments)]
+    fn append_exemplar(
         &mut self,
+        rows: ExemplarRows,
         dp_id: u32,
         ex_val: f64,
         ex_ts_ms: Option<i64>,
@@ -1865,16 +2170,26 @@ impl ArrowDecoder {
         full_input: &[u8],
         default_ts_ns: Option<i64>,
     ) -> Result<(), DecodeError> {
-        let ex_id = self.num_dp.exemplars.next_id("NumberDpExemplars")?;
+        let ex_id = match rows {
+            ExemplarRows::Number => self.num_dp.exemplars.next_id("NumberDpExemplars")?,
+            ExemplarRows::ExpHistogram => self
+                .exp_hist_dp
+                .exemplars
+                .next_id("ExpHistogramDpExemplars")?,
+            ExemplarRows::Staged => unreachable!("stage_pending_histogram_exemplar stages them"),
+        };
         let ts_ns = match ex_ts_ms {
             Some(ms) => ms_to_ns(ms)?,
             None => default_ts_ns.unwrap_or(0),
         };
         let (span_id, trace_id) =
-            self.extract_exemplar_labels(ex_id, ex_spans, full_input, true)?;
-        self.num_dp
-            .exemplars
-            .push_row(dp_id, ts_ns, ex_val, span_id, trace_id);
+            self.extract_exemplar_labels(ex_id, ex_spans, full_input, rows)?;
+        let exemplars = match rows {
+            ExemplarRows::Number => &mut self.num_dp.exemplars,
+            ExemplarRows::ExpHistogram => &mut self.exp_hist_dp.exemplars,
+            ExemplarRows::Staged => unreachable!("stage_pending_histogram_exemplar stages them"),
+        };
+        exemplars.push_row(dp_id, ts_ns, ex_val, span_id, trace_id);
         Ok(())
     }
 
@@ -1892,7 +2207,7 @@ impl ArrowDecoder {
             None => default_ts_ns.unwrap_or(0),
         };
         let attr_start = self.assembly.exemplar_attrs.len() as u32;
-        let ids = self.extract_exemplar_labels(0, ex_spans, full_input, false)?;
+        let ids = self.extract_exemplar_labels(0, ex_spans, full_input, ExemplarRows::Staged)?;
         let attr_len = (self.assembly.exemplar_attrs.len() as u32) - attr_start;
         self.assembly
             .push_exemplar(group_idx, ts_ns, ex_val, ids, attr_start, attr_len);
@@ -1904,17 +2219,17 @@ impl ArrowDecoder {
         ex_id: u32,
         ex_spans: &[LabelSpan],
         full_input: &[u8],
-        into_number_exemplar_attrs: bool,
+        rows: ExemplarRows,
     ) -> Result<SpanAndTraceId, DecodeError> {
         let mut span_id: Option<[u8; 8]> = None;
         let mut trace_id: Option<[u8; 16]> = None;
         let mut seen_span_id = false;
         let mut seen_trace_id = false;
 
-        let attr_start = if into_number_exemplar_attrs {
-            self.num_dp.exemplars.attrs.len()
-        } else {
-            self.assembly.exemplar_attrs.len()
+        let attr_start = match rows {
+            ExemplarRows::Number => self.num_dp.exemplars.attrs.len(),
+            ExemplarRows::ExpHistogram => self.exp_hist_dp.exemplars.attrs.len(),
+            ExemplarRows::Staged => self.assembly.exemplar_attrs.len(),
         };
         let mut prev_key_id: Option<u32> = None;
         let mut sorted_by_key_id = true;
@@ -1968,18 +2283,22 @@ impl ArrowDecoder {
                 "ExemplarAttrs.str",
             )?;
 
-            if into_number_exemplar_attrs {
-                self.num_dp.exemplars.attrs.push(ex_id, key_id, val_id);
-            } else {
-                self.assembly.exemplar_attrs.push((key_id, val_id));
+            match rows {
+                ExemplarRows::Number => self.num_dp.exemplars.attrs.push(ex_id, key_id, val_id),
+                ExemplarRows::ExpHistogram => {
+                    self.exp_hist_dp.exemplars.attrs.push(ex_id, key_id, val_id);
+                }
+                ExemplarRows::Staged => self.assembly.exemplar_attrs.push((key_id, val_id)),
             }
         }
 
         if !sorted_by_key_id {
-            let slice = if into_number_exemplar_attrs {
-                &mut self.num_dp.exemplars.attrs.pairs[attr_start..]
-            } else {
-                &mut self.assembly.exemplar_attrs[attr_start..]
+            let slice = match rows {
+                ExemplarRows::Number => &mut self.num_dp.exemplars.attrs.pairs[attr_start..],
+                ExemplarRows::ExpHistogram => {
+                    &mut self.exp_hist_dp.exemplars.attrs.pairs[attr_start..]
+                }
+                ExemplarRows::Staged => &mut self.assembly.exemplar_attrs[attr_start..],
             };
             Self::sort_and_check_duplicates(slice, &self.key_interner, &self.current_family)?;
         }
