@@ -17,6 +17,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::ControlFlow;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use prometheus_scrape_manager::discovery::kubernetes::{
@@ -227,15 +229,16 @@ async fn providers_refresh_on_their_own_intervals() {
     );
 }
 
-/// Minimal Kubernetes API server returning a pod list, dropping `goner` once `removals_at` has
-/// passed, so the manager sees a pod disappear between two polls.
-async fn spawn_pod_api(removals_at: Instant) -> SocketAddr {
+/// Minimal Kubernetes API server returning a pod list, dropping `goner` once `removed` is set,
+/// so the manager sees a pod disappear between two polls.
+async fn spawn_pod_api(removed: Arc<AtomicBool>) -> SocketAddr {
     let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .await
         .unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
+            let removed = Arc::clone(&removed);
             tokio::spawn(async move {
                 let mut head = Vec::new();
                 let mut chunk = [0u8; 512];
@@ -254,7 +257,7 @@ async fn spawn_pod_api(removals_at: Instant) -> SocketAddr {
                 let goner = r#"{"metadata": {"name": "goner", "namespace": "ns"},
                      "spec": {"containers": [{"name": "c", "image": "i", "ports": [{"name": "m", "containerPort": 9100, "protocol": "TCP"}]}]},
                      "status": {"phase": "Running", "podIP": "10.0.0.2"}}"#;
-                let body = if Instant::now() < removals_at {
+                let body = if !removed.load(Ordering::SeqCst) {
                     format!(r#"{{"items": [{keeper}, {goner}]}}"#)
                 } else {
                     format!(r#"{{"items": [{keeper}]}}"#)
@@ -282,9 +285,9 @@ fn decode_qname(query: &[u8]) -> (String, usize) {
     (format!("{}.", labels.join(".")), offset + 1 + 4)
 }
 
-/// Minimal DNS server answering `app.local` with one A record until `removals_at` has passed and
+/// Minimal DNS server answering `app.local` with one A record until `removed` is set and
 /// `NXDOMAIN` after it, and always failing `broken.local` with `SERVFAIL`.
-async fn spawn_dns(removals_at: Instant) -> SocketAddr {
+async fn spawn_dns(removed: Arc<AtomicBool>) -> SocketAddr {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     tokio::spawn(async move {
@@ -295,7 +298,7 @@ async fn spawn_dns(removals_at: Instant) -> SocketAddr {
             // 2 = SERVFAIL, 3 = NXDOMAIN, 0 = NOERROR with one answer.
             let rcode: u16 = match qname.as_str() {
                 "broken.local." => 2,
-                "app.local." if Instant::now() >= removals_at => 3,
+                "app.local." if removed.load(Ordering::SeqCst) => 3,
                 _ => 0,
             };
             let mut resp = Vec::with_capacity(64);
@@ -320,16 +323,33 @@ async fn spawn_dns(removals_at: Instant) -> SocketAddr {
     addr
 }
 
-/// Stops the manager once the target sets reach the state both mechanisms converge on after
-/// their removals, keeping every update seen on the way there.
+/// Triggers the removals once the target sets reach the state both mechanisms report before
+/// them, then stops the manager once they reach the state both converge on after them, keeping
+/// every update seen on the way.
+///
+/// Flipping `removed` from the sink, rather than at a fixed time, keeps the test independent of
+/// how long the two mechanisms take to report on a loaded runner.
 struct UntilConverged {
+    removed: Arc<AtomicBool>,
     updates: RefCell<Vec<BTreeMap<String, Vec<TargetGroup>>>>,
+}
+
+impl UntilConverged {
+    fn initial(merged: &BTreeMap<String, Vec<TargetGroup>>) -> bool {
+        sources(merged, "k8s") == ["pod/ns/goner", "pod/ns/keeper"]
+            && sources(merged, "dns") == ["app.local"]
+    }
 }
 
 impl DiscoverySink for UntilConverged {
     async fn on_targets(&self, targets: &BTreeMap<String, Vec<&TargetGroup>>) -> ControlFlow<()> {
         let merged = owned(targets);
-        let converged = sources(&merged, "k8s") == ["pod/ns/keeper"] && merged["dns"].is_empty();
+        if Self::initial(&merged) {
+            self.removed.store(true, Ordering::SeqCst);
+        }
+        let converged = self.removed.load(Ordering::SeqCst)
+            && sources(&merged, "k8s") == ["pod/ns/keeper"]
+            && merged["dns"].is_empty();
         self.updates.borrow_mut().push(merged);
         if converged {
             ControlFlow::Break(())
@@ -348,9 +368,9 @@ impl DiscoverySink for UntilConverged {
 /// `SERVFAIL` is left out of the batch entirely, so it never reaches the sink.
 #[tokio::test]
 async fn kubernetes_and_dns_discoverers_report_targets_and_removals_through_the_manager() {
-    let removals_at = Instant::now() + Duration::from_millis(400);
-    let api_addr = spawn_pod_api(removals_at).await;
-    let dns_addr = spawn_dns(removals_at).await;
+    let removed = Arc::new(AtomicBool::new(false));
+    let api_addr = spawn_pod_api(Arc::clone(&removed)).await;
+    let dns_addr = spawn_dns(Arc::clone(&removed)).await;
 
     let pods = KubernetesPodDiscovery::new(
         serde_json::from_str::<KubernetesSdConfig>(&format!(
@@ -381,6 +401,7 @@ async fn kubernetes_and_dns_discoverers_report_targets_and_removals_through_the_
     manager.add_provider("dns", ["dns"], Duration::from_millis(100), Box::new(dns));
 
     let sink = UntilConverged {
+        removed,
         updates: RefCell::new(Vec::new()),
     };
     tokio::time::timeout(Duration::from_secs(10), manager.run(&sink))
@@ -388,19 +409,19 @@ async fn kubernetes_and_dns_discoverers_report_targets_and_removals_through_the_
         .expect("the manager must converge on the post-removal target sets");
 
     let updates = sink.updates.borrow();
-    let first = &updates[0];
-    assert_eq!(
-        sources(first, "k8s"),
-        ["pod/ns/goner", "pod/ns/keeper"],
-        "both pods must be discovered before one disappears"
-    );
+    let first = updates
+        .iter()
+        .find(|u| UntilConverged::initial(u))
+        .expect("both pods and the A record must be discovered before the removals");
     assert_eq!(address(first, "k8s", "pod/ns/keeper"), "10.0.0.1:9100");
-    assert_eq!(
-        sources(first, "dns"),
-        ["app.local"],
+    assert_eq!(address(first, "k8s", "pod/ns/goner"), "10.0.0.2:9100");
+    assert_eq!(address(first, "dns", "app.local"), "10.0.0.5:9100");
+    assert!(
+        updates
+            .iter()
+            .all(|u| u["dns"].iter().all(|g| g.source != "broken.local")),
         "a name that answers SERVFAIL must be omitted, not reported empty"
     );
-    assert_eq!(address(first, "dns", "app.local"), "10.0.0.5:9100");
 
     let last = updates.last().unwrap();
     assert_eq!(sources(last, "k8s"), ["pod/ns/keeper"]);

@@ -107,8 +107,8 @@ pub trait DiscoverySink {
 ///
 /// - Providers are registered up front with [`DiscoveryManager::add_provider`] instead of being
 ///   reconciled from a config map by `ApplyConfig`. Reloading means building a new manager.
-/// - [`DiscoveryManager::run`] drives every provider on one task through [`FuturesUnordered`]
-///   rather than a goroutine per provider, so it works on `!Send` runtimes.
+/// - [`DiscoveryManager::run`] drives every provider on one task through [`SelectAll`] rather
+///   than a goroutine per provider, so it works on `!Send` runtimes.
 ///
 /// # Threading
 ///
@@ -161,6 +161,21 @@ pub struct DiscoveryManager {
     /// Discoverers send only the sources they know about, so each entry is keyed by source to
     /// know which group an update replaces.
     targets: Vec<BTreeMap<String, TargetGroup>>,
+    /// Deltas taken off each provider while [`DiscoverySink::on_targets`] borrows `targets`, in
+    /// `providers` order and keyed by source like `targets`. An empty group is kept here as a
+    /// removal tombstone until it is applied.
+    ///
+    /// Keyed by source rather than queued, so a stalled sink holds at most one group per source
+    /// however many passes land meanwhile: a later group for a source replaces an earlier one,
+    /// which is what applying both in order to `targets` would leave behind anyway. Kept on the
+    /// manager rather than in `run`, so a `run` cancelled mid-send loses no delta a discoverer
+    /// has already accounted for; the next `run` applies them before anything else.
+    staged: Vec<BTreeMap<String, TargetGroup>>,
+    /// Whether `targets` holds changes the sink has not been handed yet. Kept on the manager and
+    /// cleared only once [`DiscoverySink::on_targets`] returns, so a `run` that returns on
+    /// [`ControlFlow::Break`] or is cancelled before a send completes sends them on the next
+    /// `run`.
+    pending: bool,
     update_interval: Duration,
 }
 
@@ -177,6 +192,8 @@ impl DiscoveryManager {
         Self {
             providers: Vec::new(),
             targets: Vec::new(),
+            staged: Vec::new(),
+            pending: false,
             update_interval: DEFAULT_UPDATE_INTERVAL,
         }
     }
@@ -227,6 +244,7 @@ impl DiscoveryManager {
             discoverer,
         });
         self.targets.push(BTreeMap::new());
+        self.staged.push(BTreeMap::new());
     }
 
     /// Polls every registered provider on its own interval and hands merged target sets to `sink`.
@@ -241,13 +259,16 @@ impl DiscoveryManager {
     /// meantime is merged as soon as the call returns and goes out with the next one.
     ///
     /// Returns when `sink` returns [`ControlFlow::Break`], or immediately if no providers are
-    /// registered. Every pass taken off a provider is merged into the manager's state before the
-    /// next one is taken, so returning or cancelling mid-run drops no delta a discoverer has
-    /// already accounted for, and calling `run` again resumes from the target sets built so far.
+    /// registered. Every pass taken off a provider is kept in the manager's state, so returning
+    /// or cancelling mid-run drops no delta a discoverer has already accounted for. Calling `run`
+    /// again resumes from the target sets built so far, and sends any change the sink has not
+    /// been handed yet as promptly as a fresh one.
     pub async fn run<S: DiscoverySink>(&mut self, sink: &S) {
         let Self {
             providers,
             targets,
+            staged,
+            pending,
             update_interval,
         } = self;
         let update_interval = *update_interval;
@@ -256,14 +277,18 @@ impl DiscoveryManager {
             return;
         }
 
+        // A previous `run` cancelled while the sink was working left these behind.
+        *pending |= apply_staged(targets, staged);
+
         // Cloned up front so the merge below can read them while the driver streams hold a
         // mutable borrow of each provider's discoverer for the whole run.
         let names: Vec<String> = providers.iter().map(|p| p.name.clone()).collect();
         let subs: Vec<BTreeSet<String>> = providers.iter().map(|p| p.subs.clone()).collect();
 
         // One never-ending stream per provider, each yielding the result of one pass. A stream
-        // rather than a channel so a pass that has completed is merged into `targets` by the
-        // loop below the moment it is taken out: nothing sits in a queue that returning or
+        // rather than a channel so a pass that has completed is merged into `targets`, or into
+        // `staged` while the sink holds `targets`, the moment the loop below takes it out:
+        // nothing sits in a local queue that returning or
         // cancelling `run` would discard, even though the discoverer has already advanced its
         // own state (`KubernetesPodDiscovery::last_sources`) to match.
         let mut drivers: SelectAll<_> = providers
@@ -290,7 +315,6 @@ impl DiscoveryManager {
             .collect();
 
         let mut backoff = Backoff::new(update_interval);
-        let mut pending = false;
         let mut last_sent: Option<Instant> = None;
         let mut next_send = Instant::now() + backoff.next_delay();
 
@@ -302,7 +326,10 @@ impl DiscoveryManager {
                 // this cannot starve the send arm.
                 biased;
                 Some((idx, pass)) = drivers.next() => {
-                    pending |= apply_pass(targets, &names, sink, idx, pass);
+                    if let Some(groups) = take_groups(&names, sink, idx, pass) {
+                        update_group(&mut targets[idx], groups);
+                        *pending = true;
+                    }
                     false
                 }
                 () = tokio::time::sleep_until(next_send) => true,
@@ -311,11 +338,10 @@ impl DiscoveryManager {
                 continue;
             }
 
-            if pending {
-                pending = false;
-                // Passes that complete while the sink works, buffered until the borrow of
-                // `targets` that `all_groups` hands it ends.
-                let mut buffered = Vec::new();
+            if *pending {
+                // Whether a pass landed while the sink worked. Local because a `run` cancelled
+                // mid-send leaves `pending` set anyway.
+                let mut restaged = false;
                 let flow = {
                     let merged = all_groups(&subs, targets);
                     let send = sink.on_targets(&merged);
@@ -327,13 +353,21 @@ impl DiscoveryManager {
                             // Keeps provider tickers running and in-flight API server or resolver
                             // requests being polled for as long as the sink takes, the way Go's
                             // provider goroutines keep running while `Manager.sender` blocks.
-                            Some(update) = drivers.next() => buffered.push(update),
+                            // Staged rather than merged: `targets` stays borrowed until the call
+                            // returns.
+                            Some((idx, pass)) = drivers.next() => {
+                                if let Some(groups) = take_groups(&names, sink, idx, pass) {
+                                    stage_groups(&mut staged[idx], groups);
+                                    restaged = true;
+                                }
+                            }
                         }
                     }
                 };
-                for (idx, pass) in buffered {
-                    pending |= apply_pass(targets, &names, sink, idx, pass);
-                }
+                // Cleared only now that the sink has the target set, so a `run` cancelled
+                // during the call above sends it again on the next `run`.
+                *pending = restaged;
+                apply_staged(targets, staged);
                 if flow.is_break() {
                     return;
                 }
@@ -349,28 +383,50 @@ impl DiscoveryManager {
     }
 }
 
-/// Merges one finished pass into `targets`, reporting a failure to `sink`.
+/// Returns the groups of one finished pass, reporting a failure to `sink` instead.
 ///
-/// Returns whether the pass changed what the next [`DiscoverySink::on_targets`] call will see. A
-/// failed pass changes nothing: it keeps every target that provider reported before, matching
-/// `refresh.Discovery.Run`, which logs and sends nothing.
-fn apply_pass<S: DiscoverySink>(
-    targets: &mut [BTreeMap<String, TargetGroup>],
+/// A failed pass yields nothing to merge: it keeps every target that provider reported before,
+/// matching `refresh.Discovery.Run`, which logs and sends nothing. A successful pass counts as a
+/// change even when it carries no groups, the way any update on a provider's channel sets
+/// `triggerSend` in Prometheus `Manager.updater`.
+fn take_groups<S: DiscoverySink>(
     names: &[String],
     sink: &S,
     idx: usize,
     pass: Result<Vec<TargetGroup>, DiscoveryError>,
-) -> bool {
+) -> Option<Vec<TargetGroup>> {
     match pass {
-        Ok(groups) => {
-            update_group(&mut targets[idx], groups);
-            true
-        }
+        Ok(groups) => Some(groups),
         Err(err) => {
             sink.on_refresh_error(&names[idx], &err);
-            false
+            None
         }
     }
+}
+
+/// Records one provider's delta for [`apply_staged`], keeping empty groups as removal
+/// tombstones. A later group for a source replaces an earlier one, which leaves the same result
+/// as applying both in order with [`update_group`].
+fn stage_groups(staged: &mut BTreeMap<String, TargetGroup>, groups: Vec<TargetGroup>) {
+    for group in groups {
+        staged.insert(group.source.clone(), group);
+    }
+}
+
+/// Applies and clears every provider's staged delta, returning whether there was any.
+fn apply_staged(
+    targets: &mut [BTreeMap<String, TargetGroup>],
+    staged: &mut [BTreeMap<String, TargetGroup>],
+) -> bool {
+    let mut any = false;
+    for (sources, delta) in targets.iter_mut().zip(staged.iter_mut()) {
+        if delta.is_empty() {
+            continue;
+        }
+        any = true;
+        update_group(sources, std::mem::take(delta).into_values());
+    }
+    any
 }
 
 /// Applies one provider's delta to the sources it reported, matching Prometheus
@@ -378,7 +434,10 @@ fn apply_pass<S: DiscoverySink>(
 ///
 /// Takes the groups by value: a provider's state is stored once and read by every job it feeds,
 /// so a group is moved in rather than cloned per job on every pass.
-fn update_group(sources: &mut BTreeMap<String, TargetGroup>, groups: Vec<TargetGroup>) {
+fn update_group(
+    sources: &mut BTreeMap<String, TargetGroup>,
+    groups: impl IntoIterator<Item = TargetGroup>,
+) {
     for group in groups {
         if group.targets.is_empty() {
             // The group is empty, so drop the entry to avoid leaks. If it yielded targets before,
@@ -511,6 +570,16 @@ mod tests {
             .unwrap_or_else(|| panic!("job {job} has no source {source}"));
         assert_eq!(group.targets.len(), 1, "expected one target in {source}");
         group.targets[0][ADDRESS_LABEL].clone()
+    }
+
+    /// Every address a job currently resolves to, sorted, for jobs where sources repeat.
+    fn addresses(merged: &BTreeMap<String, Vec<TargetGroup>>, job: &str) -> Vec<String> {
+        let mut out: Vec<String> = merged[job]
+            .iter()
+            .flat_map(|g| g.targets.iter().map(|t| t[ADDRESS_LABEL].clone()))
+            .collect();
+        out.sort();
+        out
     }
 
     /// Clones the borrowed target sets handed to [`DiscoverySink::on_targets`], for sinks that
@@ -756,26 +825,6 @@ mod tests {
 
         assert_eq!(sources(&merged, "job_a"), ["g1"]);
         assert_eq!(sources(&merged, "job_b"), ["g1"]);
-    }
-
-    /// Two providers registered under the same name feed one job without their groups being
-    /// merged, duplicated, or overwritten: state is keyed by position, not by name.
-    #[test]
-    fn two_providers_sharing_a_name_keep_their_sources_apart() {
-        let mut targets = provider_state(2);
-        update_group(&mut targets[0], vec![group("a", &["1"])]);
-        update_group(
-            &mut targets[1],
-            vec![group("b", &["2"]), group("a", &["3"])],
-        );
-
-        let merged = all_groups(&one_job(2), &targets);
-
-        assert_eq!(
-            sources(&merged, "job"),
-            ["a", "a", "b"],
-            "a shared name must not make one provider's sources shadow or duplicate the other's"
-        );
     }
 
     /// Adversarial input: one job holding 40k targets, merged on every send.
@@ -1350,6 +1399,147 @@ mod tests {
         );
         assert_eq!(sources(&updates[1], "once1"), ["tg1"]);
         assert_eq!(sources(&updates[1], "mock1"), ["tg2"]);
+    }
+
+    /// Two providers registered under the same name feed one job without their groups being
+    /// merged, duplicated, or overwritten, and a removal one of them reports leaves the other's
+    /// group for the same source alone: state is keyed by position, not by name.
+    #[tokio::test(start_paused = true)]
+    async fn two_providers_sharing_a_name_keep_their_sources_apart() {
+        let mut manager = DiscoveryManager::new().with_update_interval(Duration::from_millis(100));
+        manager.add_provider(
+            "shared",
+            ["job"],
+            Duration::from_millis(500),
+            Scripted::new(vec![
+                Ok(vec![group("a", &["1"])]),
+                Ok(vec![group("a", &[])]),
+            ]),
+        );
+        manager.add_provider(
+            "shared",
+            ["job"],
+            Duration::from_secs(60),
+            Scripted::new(vec![Ok(vec![group("b", &["2"]), group("a", &["3"])])]),
+        );
+
+        let sink = Recorder::new(2);
+        manager.run(&sink).await;
+
+        let updates = sink.updates.borrow();
+        assert_eq!(
+            sources(&updates[0], "job"),
+            ["a", "a", "b"],
+            "a shared name must not make one provider's sources shadow or duplicate the other's"
+        );
+        assert_eq!(addresses(&updates[0], "job"), ["1", "2", "3"]);
+        assert_eq!(sources(&updates[1], "job"), ["a", "b"]);
+        assert_eq!(
+            addresses(&updates[1], "job"),
+            ["2", "3"],
+            "removing source a from one provider must keep the other provider's source a"
+        );
+    }
+
+    /// Negative control for keeping `pending` on the manager: a pass that lands while the sink
+    /// works on the update it then answers with `Break` must reach the sink on the next `run`,
+    /// even though the provider never reports again. With a `pending` local to `run`, the second
+    /// `run` would wait forever.
+    #[tokio::test(start_paused = true)]
+    async fn run_resumed_after_break_sends_changes_that_landed_during_the_last_call() {
+        let mut manager = DiscoveryManager::new().with_update_interval(Duration::from_millis(100));
+        manager.add_provider(
+            "tp1",
+            ["job"],
+            Duration::from_millis(200),
+            Scripted::new(vec![
+                Ok(vec![group("g1", &["1"])]),
+                Ok(vec![group("g2", &["2"])]),
+            ]),
+        );
+
+        // Sends g1 at 100ms and breaks at 600ms; g2 lands at 200ms, during the call.
+        let first = Recorder::slow(1, Duration::from_millis(500));
+        manager.run(&first).await;
+        assert_eq!(sources(&first.updates.borrow()[0], "job"), ["g1"]);
+
+        let second = Recorder::new(1);
+        let resumed = Instant::now();
+        tokio::time::timeout(Duration::from_secs(10), manager.run(&second))
+            .await
+            .expect("a change that landed during the call that broke must be sent on resume");
+        assert_eq!(sources(&second.updates.borrow()[0], "job"), ["g1", "g2"]);
+        assert!(
+            resumed.elapsed() < DEFAULT_UPDATE_INTERVAL,
+            "the resumed update must go out promptly, took {:?}",
+            resumed.elapsed()
+        );
+    }
+
+    /// Negative control for staging deltas on the manager: cancelling `run` while the sink is
+    /// still working must keep a pass that landed during the call, because the discoverer has
+    /// already accounted for it, and must still treat the interrupted target set as unsent.
+    #[tokio::test(start_paused = true)]
+    async fn run_cancelled_mid_send_keeps_passes_that_landed_during_the_call() {
+        let mut manager = DiscoveryManager::new().with_update_interval(Duration::from_millis(100));
+        manager.add_provider(
+            "tp1",
+            ["job"],
+            Duration::from_millis(200),
+            Scripted::new(vec![
+                Ok(vec![group("g1", &["1"]), group("g2", &["2"])]),
+                Ok(vec![group("g1", &[]), group("g3", &["3"])]),
+            ]),
+        );
+
+        // Sends at 100ms and stays inside the call until 10.1s; the second pass lands at 200ms
+        // and `run` is cancelled at 300ms.
+        let stalled = Recorder::slow(2, Duration::from_secs(10));
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(300), manager.run(&stalled)).await;
+        assert!(cancelled.is_err(), "run must still be inside the sink call");
+        assert_eq!(stalled.updates.borrow().len(), 1);
+
+        let sink = Recorder::new(1);
+        tokio::time::timeout(Duration::from_secs(10), manager.run(&sink))
+            .await
+            .expect("the interrupted target set must be sent on resume");
+        assert_eq!(
+            sources(&sink.updates.borrow()[0], "job"),
+            ["g2", "g3"],
+            "both the removal and the addition staged during the cancelled call must apply"
+        );
+    }
+
+    /// A sink that never returns must not make the manager queue every pass a provider reports
+    /// meanwhile: staging keeps one group per source.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_sink_stages_one_group_per_source() {
+        const PASSES: usize = 50;
+
+        let mut manager = DiscoveryManager::new().with_update_interval(Duration::from_millis(100));
+        manager.add_provider(
+            "tp1",
+            ["job"],
+            Duration::from_millis(100),
+            Scripted::counting(PASSES),
+        );
+
+        // The first pass is sent at 100ms; every later one lands during the stalled call.
+        let stalled = Recorder::slow(1, Duration::from_secs(3600));
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(100 * PASSES as u64 + 50),
+            manager.run(&stalled),
+        )
+        .await;
+        assert!(cancelled.is_err(), "run must still be inside the sink call");
+
+        assert_eq!(manager.staged[0].len(), 1);
+        assert_eq!(
+            manager.staged[0]["g1"].targets[0][ADDRESS_LABEL],
+            (PASSES - 1).to_string(),
+            "the latest pass must win"
+        );
     }
 
     #[tokio::test(start_paused = true)]
