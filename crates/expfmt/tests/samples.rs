@@ -288,7 +288,10 @@ fn accepts_resolved_scrape_formats() {
 
 #[test]
 fn every_prometheus_text_fixture_matches_go() {
-    assert_matches_go("promparse", &[Format::TEXT, Format::TEXT_1_0_0]);
+    assert_matches_go(
+        "promparse",
+        &[Format::TEXT, Format::TEXT_1_0_0, Format::new("text/plain")],
+    );
 }
 
 #[test]
