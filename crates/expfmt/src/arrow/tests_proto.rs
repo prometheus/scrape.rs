@@ -17,9 +17,10 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{
     Float64Type, TimestampNanosecondType, UInt16Type, UInt32Type, UInt64Type,
 };
-use arrow_array::{Array, RecordBatch, StringArray};
+use arrow_array::{Array, RecordBatch};
 use prost::Message;
 
+use super::tests_om2::strings;
 use super::*;
 use crate::dto;
 
@@ -113,27 +114,6 @@ fn classic_histogram(
 
 fn decode(input: &[u8], opts: &DecodeOptions) -> Result<OtapMetricRecords, DecodeError> {
     ArrowDecoder::new().decode(input, &Format::PROTO_DELIM, opts)
-}
-
-/// Values of a plain or dictionary-encoded string column.
-fn strings(batch: &RecordBatch, column: &str) -> Vec<String> {
-    let array = batch.column_by_name(column).unwrap();
-    if let Some(array) = array.as_any().downcast_ref::<StringArray>() {
-        return (0..array.len())
-            .map(|i| array.value(i).to_owned())
-            .collect();
-    }
-    let dictionary = array.as_any_dictionary();
-    let values = dictionary
-        .values()
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
-    dictionary
-        .normalized_keys()
-        .into_iter()
-        .map(|key| values.value(key).to_owned())
-        .collect()
 }
 
 fn u64s(batch: &RecordBatch, column: &str) -> Vec<u64> {

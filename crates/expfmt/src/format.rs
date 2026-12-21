@@ -872,9 +872,9 @@ pub struct ResolvedScrapeFormat {
 /// on formats that negotiate one (text `1.0.0`, OpenMetrics `1.0.0`+), see
 /// `with_declared_escaping`.
 ///
-/// `arrow::ArrowDecoder` decodes a resolved OpenMetrics 2.0 format, except native histograms,
-/// which fail with `DecodeError::UnsupportedFormat`. It decodes a resolved protobuf format with
-/// the `dto` feature, and returns `DecodeError::UnsupportedFormat` without it.
+/// `arrow::ArrowDecoder` decodes a resolved OpenMetrics 2.0 format. It decodes a resolved
+/// protobuf format with the `dto` feature, and returns `DecodeError::UnsupportedFormat` without
+/// it.
 ///
 /// `fallback_protocol` resolves blank, unparsable, unsupported, and OpenMetrics 2.0-without-flag
 /// content types to the protocol's own format and returns the problem as a
