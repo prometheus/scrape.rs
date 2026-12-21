@@ -93,7 +93,7 @@ Decoding is split into three chained layers so streaming callers pay zero per-sa
 
 ### Layer 0: Zero-copy streaming parser
 
-Modeled on Prometheus's [`model/textparse.Parser`](https://github.com/prometheus/prometheus/blob/main/model/textparse/interface.go), the low-level parser advances entry-by-entry over a byte slice. The parser trait and its implementations are internal to the crate. The public `protobuf::ProtobufSamples` adapter (`dto` feature) borrows one scalar or native histogram sample at a time, including float histograms, without Arrow. The cursor returns the first decode error once, then ends. The protobuf parser still decodes one full family at a time:
+Modeled on Prometheus's [`model/textparse.Parser`](https://github.com/prometheus/prometheus/blob/main/model/textparse/interface.go), the low-level parser advances entry-by-entry over a byte slice. The parser trait and its implementations are internal to the crate. The public `protobuf::ProtobufSamples` adapter (`dto` feature) borrows one scalar or native histogram sample at a time, including float histograms, without Arrow. The cursor returns the first decode error once, then ends. The protobuf parser decodes one metric at a time, like Go's `MetricStreamingDecoder`, and borrows label names and values from the input:
 
 ```rust
 pub enum Entry {
@@ -165,13 +165,13 @@ scrape bytes
 
 With the `dto` feature (on by default), `ArrowDecoder` decodes delimited protobuf (`FormatType::ProtoDelim`). It produces the same OTAP tables as text input and supports the same `decode`, `decode_stream`, `DecodeBudget`, `DecodeCursor`, and `StalenessTracker` APIs.
 
-- The protobuf parser decodes one `MetricFamily` message at a time, so the protobuf entry loop reads the decoded message instead of byte spans. It shares the interners, batching, `max_data_points_per_batch`, and budget rules with the text loop. Its parser state, including histogram scratch and the capacity of the decoded message, is reused across scrapes. The decoder keeps the larger of the old and the finished parser state, like the text loop's scratch, and drops the metrics of the last message when a scrape ends.
+- The protobuf parser decodes one `Metric` message at a time, so the protobuf entry loop reads the decoded metric instead of byte spans. It shares the interners, batching, `max_data_points_per_batch`, and budget rules with the text loop. Its parser state, including histogram scratch and the capacity of the decode buffers, is reused across scrapes. Between budget yields and stream chunks, the state keeps the current `MetricFamily` as byte offsets into the input, so a resume decodes only the current metric. The decoder keeps the larger of the old and the finished parser state, like the text loop's scratch.
 - The parser returns one series entry per summary, so a summary counts as one entry against `DecodeBudget::max_entries`. An empty message, which Go skips, also counts as one entry.
 - Every message starts a new metric row, even when it repeats the name of the message before it. Go accepts split families, so the protobuf loop never returns the text loop's duplicate or late metadata errors.
 - Counters, gauges, and untyped metrics map like text. A counter exemplar goes to `NumberDpExemplars`.
 - Labels are checked like text, also for points that are dropped. Exemplar labels may be named `__name__`.
 - A start timestamp that does not fit in `i64` nanoseconds is unset, like an out-of-range `_created` value. An exemplar timestamp that does not fit returns `DecodeError::TimestampOverflow`, like a sample timestamp. Go's `UnixMilli` wraps instead.
-- A summary becomes one `SummaryDataPoints` row from `dto::Summary`. Only finite quantiles are kept, sorted by quantile.
+- A summary becomes one `SummaryDataPoints` row from its `Summary` message. Only finite quantiles are kept, sorted by quantile.
 - Staleness works like text input:
   - A stale NaN value, summary sum or quantile, or histogram sum sets `FLAG_NO_RECORDED_VALUE` and clears the values: a null `double_value`, zero summary count and sum with no quantiles, and zero histogram count with a null sum and no buckets for NHCB.
   - With a `StalenessTracker`, every point is recorded by its OTAP table. Exponential points use their own `DpKind`, so an NHCB point and an exponential point with the same labels are two series.
@@ -201,7 +201,6 @@ With the `dto` feature (on by default), `ArrowDecoder` decodes delimited protobu
 Known gaps:
 - Layer 0 always prefers native buckets when a histogram has both native and classic buckets. Go's `IgnoreNativeHistograms` scrape option is not wired in yet.
 - `ProtoText` and `ProtoCompact` return `DecodeError::UnsupportedFormat` (see Phase 3).
-- The protobuf loop allocates for each decoded `MetricFamily` through `prost`. Zero-copy protobuf decoding is tracked in #59.
 
 #### OpenMetrics 2.0 input
 

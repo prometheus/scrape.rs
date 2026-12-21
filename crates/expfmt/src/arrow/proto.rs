@@ -13,8 +13,8 @@
 
 //! Entry loop for delimited protobuf (`FmtProtoDelim`) input.
 //!
-//! The protobuf parser decodes one `MetricFamily` message at a time, so this loop reads the
-//! decoded message directly instead of the byte spans the text loop uses: label strings are
+//! The protobuf parser decodes one `Metric` message at a time, so this loop reads the decoded
+//! metric directly instead of the byte spans the text loop uses: label strings are
 //! interned as they are, without unescaping, and a summary becomes one data point from its
 //! `Summary` message instead of being assembled from `_count`, `_sum`, and quantile series.
 //!

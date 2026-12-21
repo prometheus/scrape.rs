@@ -24,9 +24,7 @@
 //! errors, unknown fields are skipped, a repeated scalar field may be packed or not, and a
 //! message field that occurs more than once is merged.
 
-use std::ops::Range;
-
-use super::{ParseError, Span};
+use super::{ByteSpan, ParseError, Span};
 
 type Result<T> = std::result::Result<T, ParseError>;
 
@@ -278,24 +276,23 @@ impl MetricType {
 #[derive(Debug, Default)]
 pub(crate) struct MetricFamily {
     /// UTF-8, checked by `decode`, like `help` and `unit`.
-    pub(crate) name: Range<usize>,
-    pub(crate) help: Range<usize>,
+    pub(crate) name: ByteSpan,
+    pub(crate) help: ByteSpan,
     pub(crate) r#type: i32,
-    pub(crate) unit: Range<usize>,
+    pub(crate) unit: ByteSpan,
     /// Encoded `Metric` messages, in input order.
-    pub(crate) metrics: Vec<Range<usize>>,
+    pub(crate) metrics: Vec<ByteSpan>,
 }
 
 impl MetricFamily {
     /// Replaces `self` with the family encoded in `input[message]`.
-    pub(crate) fn decode(&mut self, input: &[u8], message: Range<usize>) -> Result<()> {
+    pub(crate) fn decode(&mut self, input: &[u8], message: ByteSpan) -> Result<()> {
         self.clear();
-        let end = message.end;
         let mut reader = Reader::new(&input[message]);
         // Offsets in `input` of the `len` bytes the reader just read.
         let span = |reader: &Reader<'_>, len: usize| {
-            let read_end = end - reader.buf.len();
-            read_end - len..read_end
+            let end = message.end - reader.buf.len();
+            ByteSpan::new(end - len, end)
         };
         while let Some((field, wire_type)) = reader.field()? {
             let string = match field {
@@ -323,10 +320,10 @@ impl MetricFamily {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.name = 0..0;
-        self.help = 0..0;
+        self.name = ByteSpan::default();
+        self.help = ByteSpan::default();
         self.r#type = 0;
-        self.unit = 0..0;
+        self.unit = ByteSpan::default();
         self.metrics.clear();
     }
 }
@@ -1165,25 +1162,28 @@ mod tests {
         };
         // Offsets are into the whole input, not the message.
         let input = [b"xyz".as_slice(), &family.encode_to_vec()].concat();
-        let at = |range: &Range<usize>| &input[range.clone()];
+        let input = input.as_slice();
         let mut decoded = MetricFamily::default();
-        decoded.decode(&input, 3..input.len()).unwrap();
+        decoded
+            .decode(input, ByteSpan::new(3, input.len()))
+            .unwrap();
         assert_eq!(
             (
-                at(&decoded.name),
-                at(&decoded.help),
+                &input[decoded.name],
+                &input[decoded.help],
                 decoded.r#type,
-                at(&decoded.unit)
+                &input[decoded.unit]
             ),
             (b"m".as_slice(), b"h".as_slice(), 1, b"seconds".as_slice())
         );
         assert_eq!(decoded.metrics.len(), 2);
-        assert_eq!(at(&decoded.metrics[0]), sample_metric().encode_to_vec());
-        assert!(decoded.metrics[1].is_empty());
-        decoded.decode(&input, 0..0).unwrap();
+        assert_eq!(&input[decoded.metrics[0]], sample_metric().encode_to_vec());
+        assert!(input[decoded.metrics[1]].is_empty());
+        decoded.decode(input, ByteSpan::default()).unwrap();
+        let empty = ByteSpan::default();
         assert_eq!(
             (decoded.name, decoded.help, decoded.r#type, decoded.unit),
-            (0..0, 0..0, 0, 0..0)
+            (empty, empty, 0, empty)
         );
         assert!(decoded.metrics.is_empty());
     }
@@ -1196,7 +1196,10 @@ mod tests {
         assert!(!metric.exemplar_labels.is_empty());
         let retained = metric.retained_memory_bytes();
         let recycled: Metric<'static> = metric.recycle();
-        assert!(recycled.label.is_empty() && recycled.exemplar_labels.is_empty());
+        assert!(retained > 0);
+        assert_matches_prost(&recycled, &dto::Metric::default());
+        assert!(recycled.counter_exemplar_labels.is_empty());
+        assert!(recycled.exemplar_labels.is_empty());
         assert_eq!(recycled.retained_memory_bytes(), retained);
     }
 }

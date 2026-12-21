@@ -19,8 +19,8 @@ use std::borrow::Cow;
 use super::float::{FloatBuf, format_openmetrics_float};
 use super::protowire as pb;
 use super::{
-    CounterResetHint, Entry, Histogram, HistogramRef, LabelsBuffer, METRIC_NAME_LABEL, MetricType,
-    ParseError, Parser, QUANTILE_LABEL, Span,
+    ByteSpan, CounterResetHint, Entry, Histogram, HistogramRef, LabelsBuffer, METRIC_NAME_LABEL,
+    MetricType, ParseError, Parser, QUANTILE_LABEL, Span,
 };
 
 /// Go's `histogram.CustomBucketsSchema`.
@@ -142,7 +142,7 @@ impl ProtobufParserState {
                 + (h.positive_buckets.capacity() + h.negative_buckets.capacity()) * size_of::<B>()
                 + h.custom_values.capacity() * size_of::<f64>()
         }
-        self.family.metrics.capacity() * size_of::<std::ops::Range<usize>>()
+        self.family.metrics.capacity() * size_of::<ByteSpan>()
             + self.metric.retained_memory_bytes()
             + self.series_name.capacity()
             + self.entry_bytes.capacity()
@@ -242,16 +242,16 @@ impl<'a> ProtobufParser<'a> {
     /// the family. It decoded before from the same input, except a metric that failed, which
     /// is left as it was after the error.
     fn decode_current(&mut self) {
-        self.family_name = self.input_str(&self.family.name);
+        self.family_name = self.input_str(self.family.name);
         let current = self.next_metric_index.checked_sub(1);
-        if let Some(message) = current.and_then(|index| self.family.metrics.get(index)) {
-            let _ = self.metric.decode(&self.input[message.clone()]);
+        if let Some(&message) = current.and_then(|index| self.family.metrics.get(index)) {
+            let _ = self.metric.decode(&self.input[message]);
         }
     }
 
     /// `input[range]`, which `pb::MetricFamily::decode` checked is UTF-8.
-    fn input_str(&self, range: &std::ops::Range<usize>) -> &'a str {
-        std::str::from_utf8(&self.input[range.clone()]).unwrap_or_default()
+    fn input_str(&self, span: ByteSpan) -> &'a str {
+        std::str::from_utf8(&self.input[span]).unwrap_or_default()
     }
 
     /// The name of the current family.
@@ -290,14 +290,14 @@ impl<'a> ProtobufParser<'a> {
         let (message, len) = self.family_message(self.pos)?;
         self.pos += len;
         self.family.decode(self.input, message)?;
-        self.family_name = self.input_str(&self.family.name);
+        self.family_name = self.input_str(self.family.name);
         self.next_metric_index = 0;
         Ok(true)
     }
 
     /// Offsets of the `MetricFamily` message whose length prefix starts at `pos`, and its
     /// length with the prefix.
-    fn family_message(&self, pos: usize) -> Result<(std::ops::Range<usize>, usize), ParseError> {
+    fn family_message(&self, pos: usize) -> Result<(ByteSpan, usize), ParseError> {
         let input = self.input;
         let rest = &input[pos..];
         let (varint_len, length) = pb::length_prefix(rest)?;
@@ -315,18 +315,21 @@ impl<'a> ProtobufParser<'a> {
                 ))
             })?;
         let start = pos + varint_len;
-        Ok((start..start + message.len(), varint_len + message.len()))
+        Ok((
+            ByteSpan::new(start, start + message.len()),
+            varint_len + message.len(),
+        ))
     }
 
     /// Go's `NextMetric`: decodes the next metric of the family, so a malformed metric only
     /// fails when the parser reaches it. The index moves past the metric before decoding, so
     /// a caller that calls `next_entry` again after an error continues with the next metric.
     fn next_metric(&mut self) -> Result<bool, ParseError> {
-        let Some(message) = self.family.metrics.get(self.next_metric_index) else {
+        let Some(&message) = self.family.metrics.get(self.next_metric_index) else {
             return Ok(false);
         };
         self.next_metric_index += 1;
-        self.metric.decode(&self.input[message.clone()])?;
+        self.metric.decode(&self.input[message])?;
         Ok(true)
     }
 
@@ -421,7 +424,7 @@ impl<'a> ProtobufParser<'a> {
         order.extend(0..self.label_count());
         order.sort_by(|&left, &right| self.label_at(left).0.cmp(self.label_at(right).0));
         for (name, value) in order.iter().map(|&index| self.label_at(index)) {
-            let value = value.as_str();
+            let value = value.into_str();
             if name == METRIC_NAME_LABEL {
                 entry_bytes.extend_from_slice(value.as_bytes());
                 continue;
@@ -574,7 +577,7 @@ impl<'a> Parser<'a> for ProtobufParser<'a> {
                     }
                 }
                 Some(Entry::Help) => {
-                    self.state = Some(if self.family.unit.is_empty() {
+                    self.state = Some(if self.input[self.family.unit].is_empty() {
                         Entry::Type
                     } else {
                         Entry::Unit
@@ -633,7 +636,7 @@ impl<'a> Parser<'a> for ProtobufParser<'a> {
     fn help(&self) -> (&[u8], Cow<'_, [u8]>) {
         (
             &self.entry_bytes,
-            Cow::Borrowed(&self.input[self.family.help.clone()]),
+            Cow::Borrowed(&self.input[self.family.help]),
         )
     }
 
@@ -650,7 +653,7 @@ impl<'a> Parser<'a> for ProtobufParser<'a> {
     }
 
     fn unit(&self) -> (&[u8], &[u8]) {
-        (&self.entry_bytes, &self.input[self.family.unit.clone()])
+        (&self.entry_bytes, &self.input[self.family.unit])
     }
 
     fn comment(&self) -> &'a [u8] {
@@ -792,13 +795,6 @@ impl<'p, 'a: 'p> LabelValue<'p, 'a> {
 }
 
 impl<'a> LabelValue<'_, 'a> {
-    fn as_str(&self) -> &str {
-        match *self {
-            Self::Input(value) => value,
-            Self::Parser(value) => value,
-        }
-    }
-
     fn into_cow(self) -> Cow<'a, str> {
         match self {
             Self::Input(value) => Cow::Borrowed(value),
