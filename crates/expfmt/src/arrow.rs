@@ -1262,10 +1262,10 @@ impl ArrowDecoder {
         )
     }
 
-    #[inline]
     /// Starts a new family unless `raw_name` names the current one. Unless `raw_only` is set, a
     /// name that unescapes to the current family's name stays in it too. OpenMetrics 2.0 sets
     /// it, because Go's parser resets the family on any other raw name.
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn transition_family_for_metadata<const TRACKED: bool>(
         &mut self,
