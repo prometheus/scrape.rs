@@ -148,6 +148,8 @@ pub struct OpenMetricsParser<'a> {
     /// Cached boundary from the last forward `_created` scan, avoiding O(n²) rescanning across a
     /// family.
     lookahead: Option<Lookahead>,
+    #[cfg(test)]
+    lookahead_scans: usize,
 }
 
 impl<'a> OpenMetricsParser<'a> {
@@ -178,6 +180,8 @@ impl<'a> OpenMetricsParser<'a> {
             start_timestamp_key: scratch.start_timestamp_key,
             start_timestamp: None,
             lookahead: None,
+            #[cfg(test)]
+            lookahead_scans: 0,
         }
     }
 
@@ -228,6 +232,8 @@ impl<'a> OpenMetricsParser<'a> {
             start_timestamp_key: state.start_timestamp_key,
             start_timestamp: state.start_timestamp,
             lookahead: state.lookahead,
+            #[cfg(test)]
+            lookahead_scans: 0,
         }
     }
 
@@ -531,6 +537,10 @@ impl<'a> OpenMetricsParser<'a> {
     /// Scans forward from the current cursor to the first `_created` line, non-series entry, or
     /// parse error, caching the outcome so later series before that boundary do not rescan.
     fn scan_start_timestamp(&mut self) -> Lookahead {
+        #[cfg(test)]
+        {
+            self.lookahead_scans += 1;
+        }
         let mut peek = OpenMetricsParser::new(self.lexer.input);
         peek.lexer = self.lexer.clone();
         peek.peeking = true;
@@ -949,8 +959,8 @@ mod tests {
         }
     }
 
-    /// Metric name and start timestamp of each series.
-    fn start_timestamps(input: &[u8]) -> Vec<(String, Option<i64>)> {
+    /// Metric name and start timestamp of each series, plus the number of lookahead scans performed.
+    fn start_timestamps_with_scans(input: &[u8]) -> (Vec<(String, Option<i64>)>, usize) {
         let mut parser = OpenMetricsParser::new(input);
         let mut out = Vec::new();
         while let Some(entry) = parser.next_entry().unwrap() {
@@ -959,7 +969,12 @@ mod tests {
                 out.push((name, parser.start_timestamp()));
             }
         }
-        out
+        (out, parser.lookahead_scans)
+    }
+
+    /// Metric name and start timestamp of each series.
+    fn start_timestamps(input: &[u8]) -> Vec<(String, Option<i64>)> {
+        start_timestamps_with_scans(input).0
     }
 
     #[test]
@@ -1046,10 +1061,11 @@ mod tests {
         let _ = writeln!(input, "c_created{{i=\"{}\"}} 42", n - 1);
         input.push_str("# EOF\n");
 
-        let got = start_timestamps(input.as_bytes());
+        let (got, scans) = start_timestamps_with_scans(input.as_bytes());
         assert_eq!(got.len(), n);
         assert!(got[..n - 1].iter().all(|(_, ts)| ts.is_none()));
         assert_eq!(got[n - 1].1, Some(42_000));
+        assert_eq!(scans, 1);
     }
 
     #[test]
