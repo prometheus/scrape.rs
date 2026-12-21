@@ -12,7 +12,7 @@
 // limitations under the License.
 
 //! Sample-by-sample access to varint length-delimited Prometheus `MetricFamily` messages.
-//! Enable this module with `features = ["dto"]`; Arrow is not required.
+//! It needs no optional feature, neither `dto` nor `arrow`.
 
 pub use crate::parse::{CounterResetHint, Histogram, HistogramRef, Span};
 use crate::parse::{Entry, ParseError, Parser, ProtobufParser};

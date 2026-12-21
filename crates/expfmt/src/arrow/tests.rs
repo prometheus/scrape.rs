@@ -597,19 +597,11 @@ fn decodes_prometheus_text_1_0_0_with_utf8_names() {
         );
     }
 
-    // Protobuf is dispatched only when the `dto` feature supplies its parser, so negotiating it
-    // gets as far as rejecting this text payload as malformed protobuf; without `dto` it is
-    // still an unsupported format.
+    // Protobuf is dispatched, so negotiating it gets as far as rejecting this text payload as
+    // malformed protobuf.
     let proto = dec.decode(payload.as_bytes(), &Format::PROTO_DELIM, &opts);
-    #[cfg(feature = "dto")]
     assert!(
         matches!(proto, Err(DecodeError::InvalidProtobuf(_))),
-        "format={}, got {proto:?}",
-        Format::PROTO_DELIM
-    );
-    #[cfg(not(feature = "dto"))]
-    assert!(
-        matches!(proto, Err(DecodeError::UnsupportedFormat(_))),
         "format={}, got {proto:?}",
         Format::PROTO_DELIM
     );

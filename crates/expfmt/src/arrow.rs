@@ -24,7 +24,6 @@ mod family;
 mod intern;
 mod native;
 mod options;
-#[cfg(feature = "dto")]
 mod proto;
 mod records;
 mod schema;
@@ -47,7 +46,6 @@ use crate::parse::{
     OpenMetrics2ParserState, OpenMetricsParser, OpenMetricsParserState, ParseError, Parser,
     PromParser, PromParserState, parse_go_float, unescape_bytes_into,
 };
-#[cfg(feature = "dto")]
 use crate::parse::{ProtobufParser, ProtobufParserState};
 
 use self::columns::{
@@ -117,7 +115,6 @@ enum ActiveParserState {
     Prom(PromParserState),
     OpenMetrics(OpenMetricsParserState),
     OpenMetrics2(OpenMetrics2ParserState),
-    #[cfg(feature = "dto")]
     Protobuf(ProtobufParserState),
     Invalid,
 }
@@ -133,7 +130,6 @@ impl ActiveParserState {
             Self::OpenMetrics2(state) => {
                 ActiveParser::OpenMetrics2(OpenMetrics2Parser::from_state(input, state))
             }
-            #[cfg(feature = "dto")]
             Self::Protobuf(state) => {
                 ActiveParser::Protobuf(ProtobufParser::from_state(input, state))
             }
@@ -156,7 +152,6 @@ impl ActiveParserState {
                 }
             }
             Self::OpenMetrics2(state) => decoder.keep_om2_state(state),
-            #[cfg(feature = "dto")]
             Self::Protobuf(state) => decoder.proto.keep_state(state),
             Self::Invalid => {}
         }
@@ -219,7 +214,6 @@ enum ActiveParser<'input> {
     OpenMetrics(OpenMetricsParser<'input>),
     OpenMetrics2(OpenMetrics2Parser<'input>),
     /// Driven by `ArrowDecoder::ingest_proto_entries`, never by the text accessors below.
-    #[cfg(feature = "dto")]
     Protobuf(ProtobufParser<'input>),
     Invalid,
 }
@@ -254,7 +248,6 @@ impl<'input> ActiveParser<'input> {
             Self::Prom(p) => p.pos(),
             Self::OpenMetrics(p) => p.pos(),
             Self::OpenMetrics2(p) => p.pos(),
-            #[cfg(feature = "dto")]
             Self::Protobuf(p) => p.pos(),
             Self::Invalid => 0,
         }
@@ -266,7 +259,6 @@ impl<'input> ActiveParser<'input> {
             Self::Prom(p) => ActiveParserState::Prom(p.into_state()),
             Self::OpenMetrics(p) => ActiveParserState::OpenMetrics(p.into_state()),
             Self::OpenMetrics2(p) => ActiveParserState::OpenMetrics2(p.into_state()),
-            #[cfg(feature = "dto")]
             Self::Protobuf(p) => ActiveParserState::Protobuf(p.into_state()),
             Self::Invalid => ActiveParserState::Invalid,
         }
@@ -381,7 +373,6 @@ impl<'input> ActiveParser<'input> {
                 let parser = std::mem::replace(p, OpenMetrics2Parser::new(b""));
                 decoder.keep_om2_state(parser.into_state());
             }
-            #[cfg(feature = "dto")]
             Self::Protobuf(p) => {
                 let parser = std::mem::replace(p, ProtobufParser::new(b""));
                 decoder.proto.keep_state(parser.into_state());
@@ -402,7 +393,6 @@ pub struct ArrowDecoder {
     prom_spans: Vec<LabelSpan>,
     om_scratch: OmScratch,
     om2_state: OpenMetrics2ParserState,
-    #[cfg(feature = "dto")]
     proto: proto::ProtoScratch,
     unescape_buf: Vec<u8>,
     series_name_buf: Vec<u8>,
@@ -450,7 +440,6 @@ impl ArrowDecoder {
             prom_spans: Vec::with_capacity(16),
             om_scratch: OmScratch::default(),
             om2_state: OpenMetrics2ParserState::default(),
-            #[cfg(feature = "dto")]
             proto: proto::ProtoScratch::default(),
             unescape_buf: Vec::new(),
             series_name_buf: Vec::with_capacity(64),
@@ -500,15 +489,8 @@ impl ArrowDecoder {
         }
     }
 
-    #[cfg(feature = "dto")]
     fn proto_retained_memory_bytes(&self) -> usize {
         self.proto.retained_memory_bytes()
-    }
-
-    #[cfg(not(feature = "dto"))]
-    #[allow(clippy::unused_self)]
-    fn proto_retained_memory_bytes(&self) -> usize {
-        0
     }
 
     /// Decodes a single exposition scrape buffer of `format` into OTAP metric
@@ -517,8 +499,7 @@ impl ArrowDecoder {
     /// # Contiguous families and batching
     ///
     /// Input parsing streams `Entry` items one by one from `PromParser`, `OpenMetricsParser`,
-    /// `OpenMetrics2Parser`, or, with the `dto` feature, `ProtobufParser` for
-    /// [`Format::PROTO_DELIM`], directly into
+    /// `OpenMetrics2Parser`, or `ProtobufParser` for [`Format::PROTO_DELIM`], directly into
     /// reusable columnar staging vectors and label string interners without materializing
     /// intermediate per-sample structs or per-string allocations.
     /// Metric families are decoded as contiguous runs, with `# HELP`, `# TYPE`, and `# UNIT`
@@ -1134,7 +1115,6 @@ impl ArrowDecoder {
                 let scratch = std::mem::take(&mut self.om_scratch);
                 ActiveParser::OpenMetrics(OpenMetricsParser::with_scratch(input, scratch))
             }
-            #[cfg(feature = "dto")]
             FormatType::ProtoDelim => {
                 let mut state = std::mem::take(&mut self.proto.state);
                 state.reset(true);
@@ -1349,7 +1329,6 @@ impl ArrowDecoder {
         done: &mut bool,
         tracker: &mut Option<&mut StalenessTracker>,
     ) -> Result<DecodeStep, DecodeError> {
-        #[cfg(feature = "dto")]
         if let ActiveParser::Protobuf(parser) = parser {
             return self.ingest_proto_entries::<CHUNKED, BUDGETED, TRACKED>(
                 parser,

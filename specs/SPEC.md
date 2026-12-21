@@ -93,7 +93,7 @@ Decoding is split into three chained layers so streaming callers pay zero per-sa
 
 ### Layer 0: Zero-copy streaming parser
 
-Modeled on Prometheus's [`model/textparse.Parser`](https://github.com/prometheus/prometheus/blob/main/model/textparse/interface.go), the low-level parser advances entry-by-entry over a byte slice. The parser trait and its implementations are internal to the crate. The public `protobuf::ProtobufSamples` adapter (`dto` feature) borrows one scalar or native histogram sample at a time, including float histograms, without Arrow. The cursor returns the first decode error once, then ends. The protobuf parser decodes one metric at a time, like Go's `MetricStreamingDecoder`, and borrows label names and values from the input:
+Modeled on Prometheus's [`model/textparse.Parser`](https://github.com/prometheus/prometheus/blob/main/model/textparse/interface.go), the low-level parser advances entry-by-entry over a byte slice. The parser trait and its implementations are internal to the crate. The public `protobuf::ProtobufSamples` adapter borrows one scalar or native histogram sample at a time, including float histograms, without Arrow. The cursor returns the first decode error once, then ends. The protobuf parser decodes one metric at a time, like Go's `MetricStreamingDecoder`, and borrows label names and values from the input:
 
 ```rust
 pub enum Entry {
@@ -163,7 +163,7 @@ scrape bytes
 
 #### Protobuf input and native histograms
 
-With the `dto` feature (on by default), `ArrowDecoder` decodes delimited protobuf (`FormatType::ProtoDelim`). It produces the same OTAP tables as text input and supports the same `decode`, `decode_stream`, `DecodeBudget`, `DecodeCursor`, and `StalenessTracker` APIs.
+`ArrowDecoder` decodes delimited protobuf (`FormatType::ProtoDelim`) with the `arrow` feature alone, without the `dto` feature or `prost`. It produces the same OTAP tables as text input and supports the same `decode`, `decode_stream`, `DecodeBudget`, `DecodeCursor`, and `StalenessTracker` APIs.
 
 - The protobuf parser decodes one `Metric` message at a time, so the protobuf entry loop reads the decoded metric instead of byte spans. It shares the interners, batching, `max_data_points_per_batch`, and budget rules with the text loop. Its parser state, including histogram scratch and the capacity of the decode buffers, is reused across scrapes. Between budget yields and stream chunks, the state keeps the current `MetricFamily` as byte offsets into the input, so a resume decodes only the current metric. The decoder keeps the larger of the old and the finished parser state, like the text loop's scratch.
 - The parser returns one series entry per summary, so a summary counts as one entry against `DecodeBudget::max_entries`. An empty message, which Go skips, also counts as one entry.
