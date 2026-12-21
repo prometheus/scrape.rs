@@ -1713,8 +1713,6 @@ fn a_smaller_scrape_keeps_the_larger_scratch() {
     assert!(retained > 0);
     decoder.finish_decode(&mut stale_cursor);
     assert_eq!(decoder.proto.retained_memory_bytes(), retained);
-    // The decoded metrics of the last message are not kept between scrapes.
-    assert!(decoder.proto.state.family_is_empty());
 }
 
 #[test]
@@ -1765,6 +1763,34 @@ fn empty_families_count_against_the_decode_budget() {
     // One step per empty message, then the gauge family's help, type, and series entries.
     assert_eq!(pending, 3 + 3);
     assert_eq!(records.num_data_points(), 1);
+}
+
+#[test]
+fn a_large_family_decodes_with_a_small_budget() {
+    // Each step resumes in the middle of the family, and decodes only its current metric.
+    let series = 40_000;
+    let metrics = (0..series)
+        .map(|i| gauge(&[("i", &i.to_string())], f64::from(i)))
+        .collect();
+    let input = encode(&[family("g", "", dto::MetricType::Gauge, metrics)]);
+    let mut decoder = ArrowDecoder::new();
+    let mut cursor = decoder
+        .start_decode(&Format::PROTO_DELIM, &DecodeOptions::default())
+        .unwrap();
+    let budget = DecodeBudget::default().with_max_entries(1);
+    let mut pending = 0;
+    let records = loop {
+        match decoder.step_decode(&mut cursor, &input, budget).unwrap() {
+            DecodeStep::Pending => pending += 1,
+            DecodeStep::Batch(batch) => break batch,
+            DecodeStep::Done => panic!("no batch"),
+        }
+    };
+    // One step per entry: help, type, then every series.
+    assert_eq!(pending, 2 + series);
+    assert_eq!(records.num_data_points(), series as usize);
+    let values = f64s(records.number_data_points().unwrap(), "double_value");
+    assert_eq!(values.last(), Some(&f64::from(series - 1)));
 }
 
 #[test]

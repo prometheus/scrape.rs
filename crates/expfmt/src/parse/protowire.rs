@@ -24,6 +24,8 @@
 //! errors, unknown fields are skipped, a repeated scalar field may be packed or not, and a
 //! message field that occurs more than once is merged.
 
+use std::ops::Range;
+
 use super::{ParseError, Span};
 
 type Result<T> = std::result::Result<T, ParseError>;
@@ -270,45 +272,62 @@ impl MetricType {
     }
 }
 
-/// `MetricFamily` without its metrics, which stay encoded until [`Metric::decode`].
+/// `MetricFamily` without its metrics, which stay encoded until [`Metric::decode`]. Like Go's
+/// `MetricStreamingDecoder`, it holds offsets into the input instead of borrows, so the parser
+/// state keeps it between inputs.
 #[derive(Debug, Default)]
-pub(crate) struct MetricFamily<'a> {
-    pub(crate) name: &'a str,
-    pub(crate) help: &'a str,
+pub(crate) struct MetricFamily {
+    /// UTF-8, checked by `decode`, like `help` and `unit`.
+    pub(crate) name: Range<usize>,
+    pub(crate) help: Range<usize>,
     pub(crate) r#type: i32,
-    pub(crate) unit: &'a str,
+    pub(crate) unit: Range<usize>,
     /// Encoded `Metric` messages, in input order.
-    pub(crate) metrics: Vec<&'a [u8]>,
+    pub(crate) metrics: Vec<Range<usize>>,
 }
 
-impl<'a> MetricFamily<'a> {
-    /// Empties `self` and keeps the capacity of `metrics` for another input.
-    pub(crate) fn recycle<'b>(self) -> MetricFamily<'b> {
-        MetricFamily {
-            metrics: recycle(self.metrics),
-            ..MetricFamily::default()
-        }
-    }
-
-    /// Replaces `self` with the family encoded in `buf`.
-    pub(crate) fn decode(&mut self, buf: &'a [u8]) -> Result<()> {
-        self.name = "";
-        self.help = "";
-        self.r#type = 0;
-        self.unit = "";
-        self.metrics.clear();
-        let mut reader = Reader::new(buf);
+impl MetricFamily {
+    /// Replaces `self` with the family encoded in `input[message]`.
+    pub(crate) fn decode(&mut self, input: &[u8], message: Range<usize>) -> Result<()> {
+        self.clear();
+        let end = message.end;
+        let mut reader = Reader::new(&input[message]);
+        // Offsets in `input` of the `len` bytes the reader just read.
+        let span = |reader: &Reader<'_>, len: usize| {
+            let read_end = end - reader.buf.len();
+            read_end - len..read_end
+        };
         while let Some((field, wire_type)) = reader.field()? {
-            match field {
-                1 => self.name = reader.read_str(wire_type)?,
-                2 => self.help = reader.read_str(wire_type)?,
-                3 => self.r#type = reader.read_i32(wire_type)?,
-                4 => self.metrics.push(reader.read_message(wire_type)?),
-                5 => self.unit = reader.read_str(wire_type)?,
-                _ => reader.skip_field(field, wire_type)?,
-            }
+            let string = match field {
+                1 => &mut self.name,
+                2 => &mut self.help,
+                5 => &mut self.unit,
+                3 => {
+                    self.r#type = reader.read_i32(wire_type)?;
+                    continue;
+                }
+                4 => {
+                    let len = reader.read_message(wire_type)?.len();
+                    self.metrics.push(span(&reader, len));
+                    continue;
+                }
+                _ => {
+                    reader.skip_field(field, wire_type)?;
+                    continue;
+                }
+            };
+            let len = reader.read_str(wire_type)?.len();
+            *string = span(&reader, len);
         }
         Ok(())
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.name = 0..0;
+        self.help = 0..0;
+        self.r#type = 0;
+        self.unit = 0..0;
+        self.metrics.clear();
     }
 }
 
@@ -1144,20 +1163,27 @@ mod tests {
             unit: "seconds".to_owned(),
             metric: vec![sample_metric(), dto::Metric::default()],
         };
-        let encoded = family.encode_to_vec();
+        // Offsets are into the whole input, not the message.
+        let input = [b"xyz".as_slice(), &family.encode_to_vec()].concat();
+        let at = |range: &Range<usize>| &input[range.clone()];
         let mut decoded = MetricFamily::default();
-        decoded.decode(&encoded).unwrap();
+        decoded.decode(&input, 3..input.len()).unwrap();
         assert_eq!(
-            (decoded.name, decoded.help, decoded.r#type, decoded.unit),
-            ("m", "h", 1, "seconds")
+            (
+                at(&decoded.name),
+                at(&decoded.help),
+                decoded.r#type,
+                at(&decoded.unit)
+            ),
+            (b"m".as_slice(), b"h".as_slice(), 1, b"seconds".as_slice())
         );
         assert_eq!(decoded.metrics.len(), 2);
-        assert_eq!(decoded.metrics[0], sample_metric().encode_to_vec());
+        assert_eq!(at(&decoded.metrics[0]), sample_metric().encode_to_vec());
         assert!(decoded.metrics[1].is_empty());
-        decoded.decode(&[]).unwrap();
+        decoded.decode(&input, 0..0).unwrap();
         assert_eq!(
             (decoded.name, decoded.help, decoded.r#type, decoded.unit),
-            ("", "", 0, "")
+            (0..0, 0..0, 0, 0..0)
         );
         assert!(decoded.metrics.is_empty());
     }
@@ -1172,18 +1198,5 @@ mod tests {
         let recycled: Metric<'static> = metric.recycle();
         assert!(recycled.label.is_empty() && recycled.exemplar_labels.is_empty());
         assert_eq!(recycled.retained_memory_bytes(), retained);
-
-        let family = dto::MetricFamily {
-            name: "m".to_owned(),
-            metric: vec![dto::Metric::default(); 3],
-            ..Default::default()
-        }
-        .encode_to_vec();
-        let mut decoded = MetricFamily::default();
-        decoded.decode(&family).unwrap();
-        let capacity = decoded.metrics.capacity();
-        let recycled: MetricFamily<'static> = decoded.recycle();
-        assert_eq!((recycled.name, recycled.metrics.len()), ("", 0));
-        assert_eq!(recycled.metrics.capacity(), capacity);
     }
 }

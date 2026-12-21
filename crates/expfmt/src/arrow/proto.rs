@@ -229,18 +229,19 @@ impl ArrowDecoder {
 
     /// Starts a new family for the message the parser just decoded, with all of its metadata.
     fn start_proto_family(&mut self, parser: &ProtobufParser<'_>) {
-        let family = parser.family();
-        let name = family.name.as_bytes();
+        let name = parser.family_name().as_bytes();
+        let (_, help) = parser.help();
+        let (_, unit) = parser.unit();
         let current = &mut self.current_family;
         current.start_new(name, name);
         current.metric_type = parser.metric_type().1;
         current.has_type = true;
-        if !family.help.is_empty() {
-            current.help.extend_from_slice(family.help.as_bytes());
+        if !help.is_empty() {
+            current.help.extend_from_slice(&help);
             current.has_help = true;
         }
-        if !family.unit.is_empty() {
-            current.unit.extend_from_slice(family.unit.as_bytes());
+        if !unit.is_empty() {
+            current.unit.extend_from_slice(unit);
             current.has_unit = true;
         }
     }

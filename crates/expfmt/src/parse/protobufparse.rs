@@ -42,9 +42,9 @@ pub struct ProtobufParser<'a> {
     input: &'a [u8],
     /// Offset of the next length prefix in `input`.
     pos: usize,
-    /// Offset of the length prefix of `family`, so `from_state` can decode it again.
-    family_pos: usize,
-    family: pb::MetricFamily<'a>,
+    family: pb::MetricFamily,
+    /// `family.name`, borrowed from `input`.
+    family_name: &'a str,
     /// `family.r#type`, set once the family is checked.
     kind: pb::MetricType,
     /// The current metric, decoded by `next_metric`.
@@ -82,13 +82,12 @@ pub struct ProtobufParser<'a> {
 /// Lifetime-free state of a [`ProtobufParser`], so a decode cursor can keep it across calls
 /// without borrowing the input.
 ///
-/// It keeps offsets instead of the decoded family and metric, which [`ProtobufParser::from_state`]
-/// decodes again, and the capacity of the parser's buffers, which a new parser reuses.
+/// It keeps the family as offsets and drops the decoded metric, which
+/// [`ProtobufParser::from_state`] decodes again, and the capacity of the parser's buffers,
+/// which a new parser reuses.
 pub(crate) struct ProtobufParserState {
     pos: usize,
-    family_pos: usize,
-    /// Empty, kept for its capacity.
-    family: pb::MetricFamily<'static>,
+    family: pb::MetricFamily,
     kind: pb::MetricType,
     /// Empty, kept for its capacity.
     metric: pb::Metric<'static>,
@@ -119,7 +118,7 @@ impl ProtobufParserState {
     /// Resets the parser to the start of a new input and keeps the scratch capacity.
     pub(crate) fn reset(&mut self, skip_entry_bytes: bool) {
         self.pos = 0;
-        self.family_pos = 0;
+        self.family.clear();
         self.kind = pb::MetricType::default();
         self.next_metric_index = 0;
         self.state = None;
@@ -136,11 +135,6 @@ impl ProtobufParserState {
         self.skip_entry_bytes = skip_entry_bytes;
     }
 
-    #[cfg(all(test, feature = "arrow"))]
-    pub(crate) fn family_is_empty(&self) -> bool {
-        self.family.metrics.is_empty()
-    }
-
     /// Heap capacity of the scratch buffers.
     pub(crate) fn retained_memory_bytes(&self) -> usize {
         fn histogram_bytes<C, B>(h: &Histogram<C, B>) -> usize {
@@ -148,7 +142,7 @@ impl ProtobufParserState {
                 + (h.positive_buckets.capacity() + h.negative_buckets.capacity()) * size_of::<B>()
                 + h.custom_values.capacity() * size_of::<f64>()
         }
-        self.family.metrics.capacity() * size_of::<&[u8]>()
+        self.family.metrics.capacity() * size_of::<std::ops::Range<usize>>()
             + self.metric.retained_memory_bytes()
             + self.series_name.capacity()
             + self.entry_bytes.capacity()
@@ -165,8 +159,8 @@ impl<'a> ProtobufParser<'a> {
         Self {
             input,
             pos: 0,
-            family_pos: 0,
             family: pb::MetricFamily::default(),
+            family_name: "",
             kind: pb::MetricType::default(),
             metric: pb::Metric::default(),
             next_metric_index: 0,
@@ -193,8 +187,8 @@ impl<'a> ProtobufParser<'a> {
         let mut parser = Self {
             input,
             pos: state.pos,
-            family_pos: state.family_pos,
-            family: state.family.recycle(),
+            family: state.family,
+            family_name: "",
             kind: state.kind,
             metric: state.metric.recycle(),
             next_metric_index: state.next_metric_index,
@@ -223,8 +217,7 @@ impl<'a> ProtobufParser<'a> {
     pub(crate) fn into_state(self) -> ProtobufParserState {
         ProtobufParserState {
             pos: self.pos,
-            family_pos: self.family_pos,
-            family: self.family.recycle(),
+            family: self.family,
             kind: self.kind,
             metric: self.metric.recycle(),
             next_metric_index: self.next_metric_index,
@@ -245,22 +238,25 @@ impl<'a> ProtobufParser<'a> {
         }
     }
 
-    /// Decodes the current family and metric again after `from_state`. Both decoded before from
-    /// the same input, except a metric that failed, which is left as it was after the error.
+    /// Decodes the current metric again after `from_state`, which keeps only the offsets of
+    /// the family. It decoded before from the same input, except a metric that failed, which
+    /// is left as it was after the error.
     fn decode_current(&mut self) {
-        let decoded = self
-            .family_message(self.family_pos)
-            .and_then(|(message, _)| self.family.decode(message));
-        debug_assert!(decoded.is_ok(), "the family decoded before: {decoded:?}");
+        self.family_name = self.input_str(&self.family.name);
         let current = self.next_metric_index.checked_sub(1);
-        if let Some(&message) = current.and_then(|index| self.family.metrics.get(index)) {
-            let _ = self.metric.decode(message);
+        if let Some(message) = current.and_then(|index| self.family.metrics.get(index)) {
+            let _ = self.metric.decode(&self.input[message.clone()]);
         }
     }
 
-    /// The decoded metric family of the current entry.
-    pub(crate) fn family(&self) -> &pb::MetricFamily<'a> {
-        &self.family
+    /// `input[range]`, which `pb::MetricFamily::decode` checked is UTF-8.
+    fn input_str(&self, range: &std::ops::Range<usize>) -> &'a str {
+        std::str::from_utf8(&self.input[range.clone()]).unwrap_or_default()
+    }
+
+    /// The name of the current family.
+    pub(crate) fn family_name(&self) -> &'a str {
+        self.family_name
     }
 
     /// The metric of the current series or histogram entry.
@@ -292,16 +288,16 @@ impl<'a> ProtobufParser<'a> {
             return Ok(false);
         }
         let (message, len) = self.family_message(self.pos)?;
-        self.family_pos = self.pos;
         self.pos += len;
-        self.family.decode(message)?;
+        self.family.decode(self.input, message)?;
+        self.family_name = self.input_str(&self.family.name);
         self.next_metric_index = 0;
         Ok(true)
     }
 
-    /// The `MetricFamily` message whose length prefix starts at `pos`, and its length with the
-    /// prefix.
-    fn family_message(&self, pos: usize) -> Result<(&'a [u8], usize), ParseError> {
+    /// Offsets of the `MetricFamily` message whose length prefix starts at `pos`, and its
+    /// length with the prefix.
+    fn family_message(&self, pos: usize) -> Result<(std::ops::Range<usize>, usize), ParseError> {
         let input = self.input;
         let rest = &input[pos..];
         let (varint_len, length) = pb::length_prefix(rest)?;
@@ -318,18 +314,19 @@ impl<'a> ProtobufParser<'a> {
                     rest.len()
                 ))
             })?;
-        Ok((message, varint_len + message.len()))
+        let start = pos + varint_len;
+        Ok((start..start + message.len(), varint_len + message.len()))
     }
 
     /// Go's `NextMetric`: decodes the next metric of the family, so a malformed metric only
     /// fails when the parser reaches it. The index moves past the metric before decoding, so
     /// a caller that calls `next_entry` again after an error continues with the next metric.
     fn next_metric(&mut self) -> Result<bool, ParseError> {
-        let Some(&message) = self.family.metrics.get(self.next_metric_index) else {
+        let Some(message) = self.family.metrics.get(self.next_metric_index) else {
             return Ok(false);
         };
         self.next_metric_index += 1;
-        self.metric.decode(message)?;
+        self.metric.decode(&self.input[message.clone()])?;
         Ok(true)
     }
 
@@ -396,7 +393,7 @@ impl<'a> ProtobufParser<'a> {
             // otherwise.
             if !suffix.is_empty() {
                 self.series_name.clear();
-                self.series_name.push_str(self.family.name);
+                self.series_name.push_str(self.family_name);
                 self.series_name.push_str(suffix);
             }
             if self.kind() == pb::MetricType::Summary
@@ -456,7 +453,7 @@ impl<'a> ProtobufParser<'a> {
         let labels = &self.metric.label;
         match index {
             0 if self.series_suffix().is_empty() => {
-                (METRIC_NAME_LABEL, LabelValue::Input(self.family.name))
+                (METRIC_NAME_LABEL, LabelValue::Input(self.family_name))
             }
             0 => (METRIC_NAME_LABEL, LabelValue::Parser(&self.series_name)),
             index if index <= labels.len() => {
@@ -491,7 +488,7 @@ impl<'a> ProtobufParser<'a> {
             )?;
             return Ok(());
         }
-        let name = self.family.name;
+        let name = self.family_name;
         self.is_float_histogram = source.sample_count_float > 0.0 || source.zero_count_float > 0.0;
         if self.is_float_histogram {
             let target = &mut self.float_histogram;
@@ -529,11 +526,12 @@ impl<'a> ProtobufParser<'a> {
         if !self.next_metric_family()? {
             return Ok(false);
         }
-        if self.family.metrics.is_empty() {
+        // Like Go, the first metric is decoded before the family is checked.
+        if !self.next_metric()? {
             // Go skips empty metric families.
             return Ok(true);
         }
-        if self.family.name.is_empty() {
+        if self.family_name.is_empty() {
             return Err(ParseError::InvalidMetricName {
                 offset: family_offset,
             });
@@ -546,7 +544,7 @@ impl<'a> ProtobufParser<'a> {
         self.kind = kind;
         self.entry_bytes.clear();
         self.entry_bytes
-            .extend_from_slice(self.family.name.as_bytes());
+            .extend_from_slice(self.family_name.as_bytes());
         self.state = Some(Entry::Help);
         Ok(true)
     }
@@ -584,17 +582,16 @@ impl<'a> Parser<'a> for ProtobufParser<'a> {
                 }
                 Some(Entry::Unit) => self.state = Some(Entry::Type),
                 Some(Entry::Type) => {
-                    if !self.next_metric()? {
-                        self.state = None;
-                        continue;
-                    }
-                    // Set after `update_series`, so a call after its error reads the next metric.
-                    self.update_series()?;
+                    // `start_family` decoded the first metric. With `fields_done` set until
+                    // `update_series` succeeds, a call after its error reads the next metric.
                     self.state = Some(if self.is_histogram_kind() {
                         Entry::Histogram
                     } else {
                         Entry::Series
                     });
+                    self.fields_done = true;
+                    self.update_series()?;
+                    self.fields_done = false;
                 }
                 Some(Entry::Series) => {
                     let is_summary = self.kind() == pb::MetricType::Summary;
@@ -636,7 +633,7 @@ impl<'a> Parser<'a> for ProtobufParser<'a> {
     fn help(&self) -> (&[u8], Cow<'_, [u8]>) {
         (
             &self.entry_bytes,
-            Cow::Borrowed(self.family.help.as_bytes()),
+            Cow::Borrowed(&self.input[self.family.help.clone()]),
         )
     }
 
@@ -653,7 +650,7 @@ impl<'a> Parser<'a> for ProtobufParser<'a> {
     }
 
     fn unit(&self) -> (&[u8], &[u8]) {
-        (&self.entry_bytes, self.family.unit.as_bytes())
+        (&self.entry_bytes, &self.input[self.family.unit.clone()])
     }
 
     fn comment(&self) -> &'a [u8] {
@@ -1533,6 +1530,37 @@ mod tests {
         assert_eq!(parser.next_entry().unwrap(), Some(Entry::Series));
         assert_eq!(parser.series().2, 2.0);
         assert_eq!(parser.next_entry().unwrap(), None);
+    }
+
+    #[test]
+    fn malformed_first_metric_fails_before_help() {
+        // Like Go, the first metric is decoded before `Entry::Help`.
+        let mut message = dto::MetricFamily {
+            name: "g".to_owned(),
+            r#type: dto::MetricType::Gauge as i32,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        // A metric with a truncated `timestamp_ms` varint.
+        prost::encoding::bytes::encode(4, &vec![0x30, 0x80], &mut message);
+        let mut input = Vec::new();
+        prost::encoding::encode_varint(message.len() as u64, &mut input);
+        input.extend(message);
+        input.extend(delimited(&[dto::MetricFamily {
+            name: "h".to_owned(),
+            r#type: dto::MetricType::Gauge as i32,
+            metric: vec![dto::Metric::default()],
+            ..Default::default()
+        }]));
+
+        let mut parser = ProtobufParser::new(&input);
+        assert!(matches!(
+            parser.next_entry(),
+            Err(ParseError::InvalidProtobuf(_))
+        ));
+        // The next call moves on to the next family, like Go's next `NextMetricFamily`.
+        assert_eq!(parser.next_entry().unwrap(), Some(Entry::Help));
+        assert_eq!(parser.help().0, b"h");
     }
 
     #[test]
