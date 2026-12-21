@@ -314,7 +314,6 @@ impl<'a> OpenMetricsParser<'a> {
             Token::Type => {
                 self.metric_type = parse_metric_type(raw_text)?;
                 self.start_timestamp = None;
-                self.lookahead = None;
                 Ok(Entry::Type)
             }
             Token::Help => {
