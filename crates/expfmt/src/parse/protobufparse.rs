@@ -1321,6 +1321,15 @@ mod tests {
             parse_all(&delimited(&[histogram_family("", vec![1, 0])])),
             Err(ParseError::InvalidMetricName { .. })
         ));
+
+        for r#type in [6, -1] {
+            let mut family = histogram_family("h", vec![1, 0]);
+            family.r#type = r#type;
+            assert!(matches!(
+                parse_all(&delimited(&[family])),
+                Err(ParseError::InvalidMetricType(value)) if value == r#type.to_string()
+            ));
+        }
     }
 
     fn first_histogram(input: &[u8]) -> Histogram<u64, i64> {
