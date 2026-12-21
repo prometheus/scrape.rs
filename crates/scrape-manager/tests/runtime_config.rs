@@ -14,8 +14,8 @@ use prometheus_scrape_manager::config::{
 };
 use prometheus_scrape_manager::http_config::HttpClientConfig;
 use prometheus_scrape_manager::scrape::{
-    BodyBufferPool, FetchedScrape, RawScrapeSink, ReqwestFetcher, ScrapeConfig, ScrapeError,
-    ScrapeManager, ScrapeTarget, TargetFetcher,
+    BodyBufferPool, FetchedScrape, RawScrapeSink, ReqwestFetcher, SchedulingMode, ScrapeConfig,
+    ScrapeError, ScrapeManager, ScrapeTarget, TargetFetcher,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -738,4 +738,139 @@ async fn body_size_limit_bounds_every_response_encoding() {
         );
         server.await.expect("server");
     }
+}
+
+// --- Credential file reads run off the executor, inside scrape_timeout, and stay bounded -------
+
+/// A named pipe that a reader can open without waiting, but whose reads block until
+/// [`SlowFile::release_after`] writes to it, like a stalled filesystem would.
+///
+/// The pipe is opened for reading and writing up front, so opening it never blocks. This keeps
+/// the helper from hanging when the code under test fails before it opens the file, and every
+/// wait in it is bounded.
+#[cfg(unix)]
+struct SlowFile {
+    path: std::path::PathBuf,
+    writer: std::fs::File,
+}
+
+#[cfg(unix)]
+impl SlowFile {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("scrape-rs-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let writer = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open fifo");
+        Self { path, writer }
+    }
+
+    /// Writes a token after `delay`, which unblocks every reader, and returns the value of
+    /// `observed` just before it did.
+    fn release_after(
+        self,
+        delay: Duration,
+        observed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> std::thread::JoinHandle<usize> {
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            let seen = observed.load(std::sync::atomic::Ordering::SeqCst);
+            let Self { path, mut writer } = self;
+            writer.write_all(b"token").expect("write token");
+            // Closing the last writer ends the readers that wait for end of file.
+            drop(writer);
+            let _ = std::fs::remove_file(&path);
+            seen
+        })
+    }
+
+    fn config(&self, scheduling: SchedulingMode, scrape_timeout: Duration) -> ScrapeConfig {
+        let http: HttpClientConfig =
+            serde_yaml::from_str(&format!("bearer_token_file: {}\n", self.path.display()))
+                .expect("parse http config");
+        ScrapeConfig::new("slow")
+            .with_scrape_interval(Duration::from_secs(30))
+            .with_scrape_timeout(scrape_timeout)
+            .with_scheduling(scheduling)
+            .with_http_client_config(http)
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn slow_credential_file_read_does_not_block_other_tasks() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let file = SlowFile::new("slow-read");
+    let cfg = file.config(SchedulingMode::default(), Duration::from_secs(10));
+    let (url, server) = serve(vec![ok_response(b"up 1\n")]).await;
+    let fetcher = ReqwestFetcher::new(&cfg).expect("fetcher");
+
+    // The runtime has a single thread, so a read on the executor would freeze this ticker.
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let ticker = {
+        let ticks = Arc::clone(&ticks);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                ticks.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    };
+    let writer = file.release_after(Duration::from_millis(300), Arc::clone(&ticks));
+
+    let result = fetcher.fetch(&target(&url), &pool()).await;
+    ticker.abort();
+    let ticks_while_blocked = writer.join().expect("writer thread");
+
+    let fetched = result.expect("fetch succeeds once the file is readable");
+    assert_eq!(fetched.uncompressed_bytes(), 5);
+    assert!(
+        ticks_while_blocked >= 5,
+        "other tasks made only {ticks_while_blocked} ticks while the file read was blocked"
+    );
+    let requests = server.await.expect("server");
+    assert_eq!(
+        header_value(&requests[0], "authorization").as_deref(),
+        Some("Bearer token")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn slow_credential_file_read_counts_against_scrape_timeout() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
+
+    let file = SlowFile::new("timeout-read");
+    let scrape_timeout = Duration::from_millis(200);
+    let cfg = file.config(SchedulingMode::default(), scrape_timeout);
+    let fetcher = ReqwestFetcher::new(&cfg).expect("fetcher");
+    let writer = file.release_after(Duration::from_millis(1500), Arc::new(AtomicUsize::new(0)));
+
+    let started = Instant::now();
+    let result = fetcher
+        .fetch(&target("http://127.0.0.1:9/metrics"), &pool())
+        .await;
+    let elapsed = started.elapsed();
+    writer.join().expect("writer thread");
+
+    let err = result.expect_err("the file read outlasts the scrape timeout");
+    assert!(
+        matches!(err, ScrapeError::TimedOut { timeout } if timeout == scrape_timeout),
+        "{err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1000),
+        "timed out after {elapsed:?}, which is not bounded by scrape_timeout"
+    );
 }

@@ -16,6 +16,8 @@ use std::io::{self, BufRead, Read};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tokio::sync::Semaphore;
+
 use flate2::bufread::GzDecoder;
 #[cfg(feature = "arrow")]
 use prometheus_expfmt::arrow::DecodeError;
@@ -222,7 +224,10 @@ pub struct ReqwestFetcher {
 #[derive(Clone, Debug)]
 struct RequestOptions {
     config: Arc<HttpClientConfig>,
-    reads_files: bool,
+    /// Present when the config reads a file on every request. A started read cannot be
+    /// cancelled, so its permit is released only when the blocking job ends, which bounds the
+    /// jobs that a stalled filesystem can leave behind.
+    file_reads: Option<Arc<Semaphore>>,
 }
 
 impl ReqwestFetcher {
@@ -282,7 +287,10 @@ impl ReqwestFetcher {
             max_body_bytes: config.effective_max_body_bytes(),
             request_options: config.http_client_config.has_request_options().then(|| {
                 RequestOptions {
-                    reads_files: config.http_client_config.reads_files_per_request(),
+                    file_reads: config
+                        .http_client_config
+                        .reads_files_per_request()
+                        .then(|| Arc::new(Semaphore::new(config.scheduling.max_in_flight().get()))),
                     config: Arc::new(config.http_client_config.clone()),
                 }
             }),
@@ -291,6 +299,12 @@ impl ReqwestFetcher {
 
     /// Adds authentication and custom headers to `req`, reading credential and header files on
     /// the blocking pool so a slow filesystem cannot stall the single task that polls all scrapes.
+    ///
+    /// A blocking read that has started cannot be cancelled, so it keeps running after its scrape
+    /// times out. At most [`SchedulingMode::max_in_flight`](crate::scrape::SchedulingMode::max_in_flight)
+    /// such reads run at a time. When they are all stuck, a scrape waits for a free slot until its
+    /// `scrape_timeout` and then fails with [`ScrapeError::TimedOut`] without starting another read.
+    /// Dropping a Tokio runtime waits for the blocking reads that are still running.
     async fn apply_http_config(
         &self,
         req: reqwest::RequestBuilder,
@@ -298,15 +312,36 @@ impl ReqwestFetcher {
         let Some(options) = &self.request_options else {
             return Ok(req);
         };
-        if !options.reads_files {
+        let Some(file_reads) = &options.file_reads else {
             return Ok(options.config.apply_to_request_validated(req)?);
-        }
+        };
         let config = Arc::clone(&options.config);
-        tokio::task::spawn_blocking(move || config.apply_to_request_validated(req))
-            .await
-            .map_err(|err| ScrapeError::Io(io::Error::other(err)))?
+        run_blocking_bounded(file_reads, move || config.apply_to_request_validated(req))
+            .await?
             .map_err(ScrapeError::from)
     }
+}
+
+/// Runs `job` on the blocking pool while holding one of `permits`.
+///
+/// The permit is released when `job` ends, not when the returned future is dropped, because a
+/// started blocking job cannot be cancelled. The wait for a permit is cancel-safe, so a caller
+/// that gives up while all permits are taken does not start `job`.
+async fn run_blocking_bounded<T, F>(permits: &Arc<Semaphore>, job: F) -> Result<T, ScrapeError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let permit = Arc::clone(permits)
+        .acquire_owned()
+        .await
+        .map_err(|err| ScrapeError::Io(io::Error::other(err)))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    })
+    .await
+    .map_err(|err| ScrapeError::Io(io::Error::other(err)))
 }
 
 impl TargetFetcher for ReqwestFetcher {
@@ -657,6 +692,85 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+    use crate::scrape::SchedulingMode;
+
+    #[tokio::test]
+    async fn stalled_blocking_jobs_stay_bounded_across_repeated_timeouts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Condvar, Mutex};
+
+        const PERMITS: usize = 2;
+        const ATTEMPTS: usize = 8;
+
+        let permits = Arc::new(Semaphore::new(PERMITS));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let started = Arc::new(AtomicUsize::new(0));
+
+        for _ in 0..ATTEMPTS {
+            let (gate, started) = (Arc::clone(&gate), Arc::clone(&started));
+            let attempt = tokio::time::timeout(
+                Duration::from_millis(50),
+                run_blocking_bounded(&permits, move || {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    let (open, opened) = &*gate;
+                    let mut open = open.lock().expect("lock");
+                    while !*open {
+                        open = opened.wait(open).expect("wait");
+                    }
+                }),
+            )
+            .await;
+            assert!(attempt.is_err(), "a stalled job makes its attempt time out");
+        }
+        // Give a job that was wrongly started time to run.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started_while_stalled = started.load(Ordering::SeqCst);
+
+        // Release the stalled jobs before asserting, so a failure does not leave threads behind.
+        *gate.0.lock().expect("lock") = true;
+        gate.1.notify_all();
+        for _ in 0..100 {
+            if permits.available_permits() == PERMITS {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert_eq!(
+            started_while_stalled, PERMITS,
+            "timed-out attempts must not start more jobs than there are permits"
+        );
+        assert_eq!(
+            permits.available_permits(),
+            PERMITS,
+            "permits return when the stalled jobs end"
+        );
+    }
+
+    #[test]
+    fn file_reads_are_bounded_by_max_in_flight_only_when_files_are_read() {
+        let fetcher_for = |yaml: &str| {
+            let http: HttpClientConfig = serde_yaml::from_str(yaml).expect("parse");
+            let cfg = ScrapeConfig::new("job")
+                .with_scheduling(SchedulingMode::concurrent(NonZeroUsize::new(3).unwrap()))
+                .with_http_client_config(http);
+            ReqwestFetcher::new(&cfg).expect("fetcher")
+        };
+
+        let files = fetcher_for("bearer_token_file: /token\n");
+        let permits = files.request_options.expect("options").file_reads;
+        assert_eq!(permits.expect("file reads").available_permits(), 3);
+
+        let inline = fetcher_for("authorization: {credentials: c}\n");
+        assert!(
+            inline
+                .request_options
+                .expect("options")
+                .file_reads
+                .is_none()
+        );
+        assert!(fetcher_for("").request_options.is_none());
+    }
 
     #[test]
     fn http_config_errors_keep_their_kind() {
