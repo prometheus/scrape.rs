@@ -1111,10 +1111,14 @@ impl ScrapeConfig {
 
     /// Converts this parsed [`ScrapeConfig`] into a runtime [`crate::scrape::ScrapeConfig`] for [`crate::scrape::Scraper`].
     ///
-    /// A `body_size_limit` of `0` means unlimited. The classic histogram options are parsed but
-    /// not supported at runtime: `always_scrape_classic_histograms` is forced to `false` and
-    /// `convert_classic_histograms_to_nhcb` to `true`; [`Self::runtime_config_warnings`] reports
-    /// when the config says otherwise.
+    /// A `body_size_limit` of `0` means unlimited.
+    ///
+    /// Only settings that the runtime applies are carried over: the intervals, compression,
+    /// `body_size_limit`, `track_timestamps_staleness`, the HTTP client config, the escaping scheme,
+    /// and whether `scrape_protocols` include OpenMetrics. Everything else, such as the sample and
+    /// label limits, `honor_labels`, `honor_timestamps`, and relabeling, is not carried over until
+    /// it is enforced. [`Self::runtime_config_warnings`] reports the classic histogram options that
+    /// the runtime does not support.
     pub fn to_runtime_scrape_config(&self) -> crate::scrape::ScrapeConfig {
         let mut cfg = crate::scrape::ScrapeConfig::new(self.job_name.clone());
         if !self.scrape_interval.is_zero() {
@@ -1125,22 +1129,7 @@ impl ScrapeConfig {
         }
         cfg.enable_compression = self.enable_compression;
         cfg.max_body_bytes = usize::try_from(self.body_size_limit.0).unwrap_or(usize::MAX);
-        cfg.sample_limit = self.sample_limit;
-        cfg.label_limit = self.label_limit;
-        cfg.label_name_length_limit = self.label_name_length_limit;
-        cfg.label_value_length_limit = self.label_value_length_limit;
-        cfg.honor_labels = self.honor_labels;
-        cfg.honor_timestamps = self.honor_timestamps;
         cfg.track_timestamps_staleness = self.track_timestamps_staleness;
-        cfg.scrape_native_histograms = self.scrape_native_histograms.unwrap_or(false);
-        cfg.always_scrape_classic_histograms = false;
-        cfg.convert_classic_histograms_to_nhcb = true;
-        cfg.relabel_configs = self.relabel_configs.clone();
-        cfg.metric_relabel_configs = self.metric_relabel_configs.clone();
-        if let Some(ref protos) = self.scrape_protocols {
-            cfg.scrape_protocols = protos.clone();
-        }
-        cfg.fallback_scrape_protocol = ScrapeProtocol::parse(&self.fallback_scrape_protocol).ok();
         cfg.http_client_config = self.http_client_config.clone();
         if let Some(ref protos) = self.scrape_protocols {
             cfg.enable_open_metrics = protos.iter().any(|p| {
