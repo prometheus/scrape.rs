@@ -94,6 +94,8 @@ pub(crate) struct OpenMetricsParserState {
     start_timestamp_key: Vec<u8>,
     start_timestamp: Option<i64>,
     lookahead: Option<Lookahead>,
+    #[cfg(test)]
+    lookahead_scans: usize,
 }
 
 impl OpenMetricsParserState {
@@ -207,6 +209,8 @@ impl<'a> OpenMetricsParser<'a> {
             start_timestamp_key: self.start_timestamp_key,
             start_timestamp: self.start_timestamp,
             lookahead: self.lookahead,
+            #[cfg(test)]
+            lookahead_scans: self.lookahead_scans,
         }
     }
 
@@ -233,7 +237,7 @@ impl<'a> OpenMetricsParser<'a> {
             start_timestamp: state.start_timestamp,
             lookahead: state.lookahead,
             #[cfg(test)]
-            lookahead_scans: 0,
+            lookahead_scans: state.lookahead_scans,
         }
     }
 
@@ -1115,24 +1119,28 @@ mod tests {
             ("foo_total".to_owned(), None),
             ("foo_total".to_owned(), Some(800_000)),
         ];
-        assert_eq!(start_timestamps(input.as_bytes()), want);
+        let (got, scans) = start_timestamps_with_scans(input.as_bytes());
+        assert_eq!(got, want);
+        assert_eq!(scans, 7);
 
-        // Detaching and reattaching parser state between entries must preserve the same results.
+        // Detaching and reattaching parser state between entries must preserve the same results
+        // and lookahead cache.
         let bytes = input.as_bytes();
         let mut state = OpenMetricsParser::new(bytes).into_state();
         let mut roundtripped = Vec::new();
-        loop {
+        let roundtrip_scans = loop {
             let mut parser = OpenMetricsParser::from_state(bytes, state);
             let Some(entry) = parser.next_entry().unwrap() else {
-                break;
+                break parser.lookahead_scans;
             };
             if entry == Entry::Series {
                 let name = String::from_utf8_lossy(parser.metric_name()).into_owned();
                 roundtripped.push((name, parser.start_timestamp()));
             }
             state = parser.into_state();
-        }
+        };
         assert_eq!(roundtripped, want);
+        assert_eq!(roundtrip_scans, scans);
     }
 
     #[test]
