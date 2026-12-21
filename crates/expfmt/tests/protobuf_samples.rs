@@ -13,8 +13,6 @@
 
 //! Exercise the protobuf sample API from outside the crate.
 
-#![cfg(feature = "dto")]
-
 use prometheus_expfmt::protobuf::{CounterResetHint, HistogramRef, ProtobufSamples, SampleValue};
 
 const BODY: &[u8] = include_bytes!("../../../testdata/textparse/TestProtobufParse.pb");
