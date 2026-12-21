@@ -296,7 +296,7 @@ fn runtime_config_warnings_display_names_the_job_and_option() {
 
 // --- HTTP fixtures -------------------------------------------------------------------------
 
-async fn read_request(sock: &mut TcpStream) -> String {
+async fn read_request_bytes(sock: &mut TcpStream) -> Vec<u8> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -307,23 +307,36 @@ async fn read_request(sock: &mut TcpStream) -> String {
         );
         buf.extend_from_slice(&chunk[..n]);
     }
-    String::from_utf8(buf).expect("request is utf-8")
+    buf
 }
 
-/// Answers one connection per entry in `responses` and returns the requests it read.
-async fn serve(responses: Vec<Vec<u8>>) -> (String, JoinHandle<Vec<String>>) {
+/// Answers one connection per entry in `responses` and returns the raw requests it read.
+async fn serve_raw(responses: Vec<Vec<u8>>) -> (String, JoinHandle<Vec<Vec<u8>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let url = format!("http://{}/metrics", listener.local_addr().expect("addr"));
     let handle = tokio::spawn(async move {
         let mut requests = Vec::new();
         for response in responses {
             let (mut sock, _) = listener.accept().await.expect("accept");
-            requests.push(read_request(&mut sock).await);
+            requests.push(read_request_bytes(&mut sock).await);
             // Clients that reject a response abort the transfer, so write errors are expected.
             let _ = sock.write_all(&response).await;
             let _ = sock.shutdown().await;
         }
         requests
+    });
+    (url, handle)
+}
+
+/// Like [`serve_raw`], with every request decoded as UTF-8.
+async fn serve(responses: Vec<Vec<u8>>) -> (String, JoinHandle<Vec<String>>) {
+    let (url, raw) = serve_raw(responses).await;
+    let handle = tokio::spawn(async move {
+        raw.await
+            .expect("server")
+            .into_iter()
+            .map(|r| String::from_utf8(r).expect("request is utf-8"))
+            .collect()
     });
     (url, handle)
 }
@@ -348,6 +361,17 @@ fn ok_response(body: &[u8]) -> Vec<u8> {
         ],
         body,
     )
+}
+
+/// The raw value of header `name` in a raw request, without surrounding spaces.
+fn raw_header_value(request: &[u8], name: &str) -> Option<Vec<u8>> {
+    request.split(|b| *b == b'\n').skip(1).find_map(|line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let colon = line.iter().position(|b| *b == b':')?;
+        let (key, value) = (&line[..colon], &line[colon + 1..]);
+        key.eq_ignore_ascii_case(name.as_bytes())
+            .then(|| value.trim_ascii().to_vec())
+    })
 }
 
 fn header_value(request: &str, name: &str) -> Option<String> {
@@ -472,7 +496,7 @@ async fn default_http_client_config_adds_no_authorization() {
     assert_eq!(header_value(&requests[0], "authorization"), None);
 }
 
-fn temp_file(name: &str, contents: &str) -> std::path::PathBuf {
+fn temp_file(name: &str, contents: impl AsRef<[u8]>) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!("scrape-rs-{}-{name}", std::process::id()));
     std::fs::write(&path, contents).expect("write temp file");
     path
@@ -536,6 +560,66 @@ async fn missing_credentials_file_is_an_io_error_at_fetch_time() {
         matches!(&err, ScrapeError::Io(e) if e.kind() == std::io::ErrorKind::NotFound),
         "{err:?}"
     );
+}
+
+// --- Non-ASCII credentials and header values ------------------------------------------------
+
+/// Go accepts bytes of `0x80` and above in header values and reads credential files as raw
+/// bytes, so none of these configs may fail here.
+#[tokio::test]
+async fn non_ascii_credentials_and_header_values_reach_the_wire_unchanged() {
+    use base64::Engine as _;
+
+    // A byte that is not valid UTF-8, with the white space that `TrimSpace` removes around it.
+    let token_file = temp_file("non-ascii-token", b"  tok\xffen \n");
+    let header_file = temp_file("non-ascii-header", b"\n h\xe9ader \t\n");
+    let user_file = temp_file("non-ascii-user", b"us\xe9r\n");
+
+    let token_job = format!(
+        "scrape_configs:\n  - job_name: non-ascii\n    enable_compression: false\n    bearer_token_file: {}\n    http_headers:\n      X-Inline:\n        values: [\"caf\u{e9}\"]\n      X-Secret:\n        secrets: [\"s\u{e9}cret\"]\n      X-File:\n        files: [{}]\n",
+        token_file.display(),
+        header_file.display()
+    );
+    let creds_job = "scrape_configs:\n  - job_name: non-ascii\n    enable_compression: false\n    authorization:\n      credentials: \"t\u{f6}k\u{e9}n\"\n";
+    let basic_job = format!(
+        "scrape_configs:\n  - job_name: non-ascii\n    enable_compression: false\n    basic_auth:\n      username_file: {}\n      password: \"p\u{e4}ssword\"\n",
+        user_file.display()
+    );
+
+    let (url, server) = serve_raw(vec![
+        ok_response(b"up 1\n"),
+        ok_response(b"up 1\n"),
+        ok_response(b"up 1\n"),
+    ])
+    .await;
+    for yaml in [token_job.as_str(), creds_job, basic_job.as_str()] {
+        let cfg = runtime_job(yaml, "non-ascii");
+        ReqwestFetcher::new(&cfg)
+            .expect("non-ASCII settings construct")
+            .fetch(&target(&url), &pool())
+            .await
+            .expect("fetch with non-ASCII settings");
+    }
+    let requests = server.await.expect("server");
+    for file in [&token_file, &header_file, &user_file] {
+        let _ = std::fs::remove_file(file);
+    }
+
+    let get = |i: usize, name: &str| raw_header_value(&requests[i], name);
+    assert_eq!(get(0, "authorization"), Some(b"Bearer tok\xffen".to_vec()));
+    assert_eq!(get(0, "x-inline"), Some("caf\u{e9}".as_bytes().to_vec()));
+    assert_eq!(get(0, "x-secret"), Some("s\u{e9}cret".as_bytes().to_vec()));
+    assert_eq!(get(0, "x-file"), Some(b"h\xe9ader".to_vec()));
+    assert_eq!(
+        get(1, "authorization"),
+        Some("Bearer t\u{f6}k\u{e9}n".as_bytes().to_vec())
+    );
+    let userpass = [b"us\xe9r:".as_slice(), "p\u{e4}ssword".as_bytes()].concat();
+    let expected = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(userpass)
+    );
+    assert_eq!(get(2, "authorization"), Some(expected.into_bytes()));
 }
 
 // --- Redirects and client construction --------------------------------------------------------
