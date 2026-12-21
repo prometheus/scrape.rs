@@ -620,6 +620,7 @@ fn invalid_inline_header_bytes_fail_at_construction() {
     for invalid in [
         "http_headers: {X-A: {values: [\"a\\n\"]}}\n",
         "authorization: {credentials: \"token\\n\"}\n",
+        "authorization: {type: \"Bad\\nType\", credentials_file: /tmp/token}\n",
     ] {
         let cfg = with_http(invalid);
         assert!(

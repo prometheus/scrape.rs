@@ -641,6 +641,14 @@ impl Authorization {
         self.credentials_file = join_dir(dir, &self.credentials_file);
     }
 
+    fn scheme(&self) -> &str {
+        if self.auth_type.trim().is_empty() {
+            "Bearer"
+        } else {
+            self.auth_type.trim()
+        }
+    }
+
     fn resolve_header_value(&self) -> Result<String, HttpConfigError> {
         let creds = if !self.credentials_file.is_empty() {
             fs::read_to_string(&self.credentials_file)?
@@ -649,12 +657,7 @@ impl Authorization {
         } else {
             self.credentials.as_str().to_owned()
         };
-        let scheme = if self.auth_type.trim().is_empty() {
-            "Bearer"
-        } else {
-            self.auth_type.trim()
-        };
-        Ok(format!("{scheme} {creds}"))
+        Ok(format!("{} {creds}", self.scheme()))
     }
 }
 
@@ -1299,10 +1302,13 @@ impl HttpClientConfig {
             .map_err(HttpConfigError::InvalidConfig)?;
         self.check_unsupported_runtime_auth()?;
 
-        if let Some(auth) = &self.authorization
-            && auth.credentials_file.is_empty()
-        {
-            sensitive_header_value(&auth.resolve_header_value()?)?;
+        if let Some(auth) = &self.authorization {
+            if auth.credentials_file.is_empty() {
+                sensitive_header_value(&auth.resolve_header_value()?)?;
+            } else {
+                // Only the scheme is known before the credentials file is read.
+                sensitive_header_value(&format!("{} ", auth.scheme()))?;
+            }
         } else if !self.bearer_token.is_empty() {
             sensitive_header_value(&format!("Bearer {}", self.bearer_token.as_str()))?;
         }
@@ -2112,6 +2118,8 @@ mod runtime_tests {
             "authorization: {credentials_ref: r}\n",
             "bearer_token: t\nbearer_token_file: /t\n",
             "authorization: {credentials: \"c\\n\"}\n",
+            "authorization: {type: \"Bad\\nType\", credentials_file: /tmp/token}\n",
+            "authorization: {type: \"Bad\\nType\", credentials: c}\n",
             "bearer_token: \"t\\n\"\n",
             "http_headers: {\"bad name\": {values: [v]}}\n",
             "http_headers: {X-A: {values: [\"a\\nb\"]}}\n",

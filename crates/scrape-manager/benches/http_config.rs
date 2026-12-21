@@ -21,6 +21,9 @@
 //! cases it skips the validation that `apply_to_request` repeats, because
 //! `ScrapeConfig::validate` already ran it.
 //!
+//! `MB/s` is derived from the request URL length, so it is a nominal rate for comparing runs and
+//! not network throughput.
+//!
 //! Recommended CLI invocation:
 //! ```sh
 //! cargo bench -p prometheus-scrape-manager --bench http_config -- -bench '^BenchmarkApplyToRequest' -benchtime 500ms -count 6 -cpu 2 -benchmem | tee ${bench}.txt
@@ -57,6 +60,7 @@ fn main() {
             let config = config.clone();
             let client = client.clone();
             suite = suite.bench(format!("ApplyToRequest/auth={auth}/op={op}"), move |b| {
+                b.set_bytes(URL.len() as u64);
                 b.report_allocs();
                 while b.keep_running() {
                     let req = client.get(black_box(URL));

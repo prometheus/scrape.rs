@@ -1092,8 +1092,13 @@ impl ScrapeConfig {
         Ok(())
     }
 
-    /// Returns a warning for each setting that [`Self::to_runtime_scrape_config`] ignores or
-    /// overrides.
+    /// Returns a warning for selected settings that are explicitly set to a value that
+    /// [`Self::to_runtime_scrape_config`] does not support. These are the classic histogram
+    /// options and a fixed list of other options, see [`RuntimeConfigWarning`].
+    ///
+    /// An empty list does not mean that the conversion preserves every configured behavior. Other
+    /// settings, such as the sample and label limits or relabeling, are not carried over and not
+    /// reported.
     #[must_use]
     pub fn runtime_config_warnings(&self) -> Vec<RuntimeConfigWarning> {
         let job_name = &self.job_name;
