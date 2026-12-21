@@ -11,20 +11,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Prometheus text 0.0.4 and OpenMetrics 1.0/2.0 parser benchmarks; each op reads every sample
-//! like Go's scrape loop.
+//! Layer 0 parser benchmarks.
+//! - `Parse`: Prometheus text 0.0.4 and OpenMetrics 1.0/2.0, each op reads every sample like
+//!   Go's scrape loop.
+//! - `ParsePromProto`: the protobuf parser, mirroring Go's `BenchmarkParsePromProto` in
+//!   `model/textparse/benchmark_test.go`: every entry is read with its accessor, then labels,
+//!   start timestamp, and all exemplars.
+//!
 //! Recommended CLI invocation:
 //! ```sh
 //! cargo bench -p prometheus-expfmt --features __bench --bench parse -- -bench '^BenchmarkParse' -benchtime 1s -count 6 -cpu 2 -benchmem | tee ${bench}.txt
 //! ```
 
+use std::fmt::Write as _;
 use std::fs;
 use std::hint::black_box;
 use std::path::Path;
 
 use benchfmt::{CountingAlloc, Suite};
 use prometheus_expfmt::__bench::{
-    Entry, LabelsBuffer, OpenMetrics2Parser, OpenMetricsParser, Parser, PromParser,
+    Entry, LabelsBuffer, OpenMetrics2Parser, OpenMetricsParser, Parser, PromParser, ProtobufParser,
 };
 
 #[global_allocator]
@@ -50,8 +56,61 @@ fn read_all<'a>(mut parser: impl Parser<'a>, labels: &mut LabelsBuffer<'a>) {
     }
 }
 
+/// Generates a single OpenMetrics counter family with `series` series and no `_created` lines.
+fn openmetrics_counter_family(series: usize) -> Vec<u8> {
+    let mut out = String::with_capacity(series * 72 + 64);
+    out.push_str("# HELP c x\n# TYPE c counter\n");
+    for i in 0..series {
+        let _ = writeln!(
+            out,
+            "c_total{{namespace=\"ns{}\",pod=\"pod-{i}\",container=\"app\"}} {i}",
+            i % 300
+        );
+    }
+    out.push_str("# EOF\n");
+    out.into_bytes()
+}
+
+fn read_all_protobuf<'a>(
+    input: &'a [u8],
+    labels: &mut LabelsBuffer<'a>,
+    exemplar: &mut LabelsBuffer<'a>,
+) {
+    let mut parser = ProtobufParser::new(input);
+    while let Some(entry) = parser.next_entry().unwrap() {
+        match entry {
+            Entry::Help => {
+                black_box(parser.help());
+                continue;
+            }
+            Entry::Type => {
+                black_box(parser.metric_type());
+                continue;
+            }
+            Entry::Unit => {
+                black_box(parser.unit());
+                continue;
+            }
+            Entry::Series => {
+                black_box(parser.series());
+            }
+            Entry::Histogram => {
+                black_box(parser.histogram());
+            }
+            _ => continue,
+        }
+        parser.labels(labels);
+        black_box(&*labels);
+        black_box(parser.start_timestamp());
+        while let Some(value) = parser.exemplar(exemplar) {
+            black_box((value, &*exemplar));
+        }
+    }
+}
+
 fn main() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/textparse");
+    let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+    let root = testdata.join("textparse");
     let mut suite = Suite::from_env("prometheus-expfmt").with_alloc(&ALLOC);
 
     for case in ["alltypes", "ct", "histograms"] {
@@ -85,6 +144,46 @@ fn main() {
             b.report_allocs();
             while b.keep_running() {
                 read_all(PromParser::new(black_box(input)), &mut labels);
+            }
+        });
+    }
+
+    for series in [1_000usize, 10_000] {
+        let input: &'static [u8] = openmetrics_counter_family(series).leak();
+        suite = suite.bench(
+            format!("Parse/case=counter.{series}s/format=om"),
+            move |b| {
+                let mut labels = LabelsBuffer::new();
+                b.set_bytes(input.len() as u64);
+                b.report_allocs();
+                while b.keep_running() {
+                    read_all(OpenMetricsParser::new(black_box(input)), &mut labels);
+                }
+            },
+        );
+    }
+
+    // `textparse/TestProtobufParse.pb` is the payload of Go's `createTestProtoBuf`, which
+    // `BenchmarkParsePromProto` parses.
+    for (case, path) in [
+        (
+            "textparse.TestProtobufParse",
+            "textparse/TestProtobufParse.pb",
+        ),
+        ("expfmt.protobuf", "expfmt/protobuf"),
+    ] {
+        let payload: &'static [u8] = fs::read(testdata.join(path)).unwrap().leak();
+        suite = suite.bench(format!("ParsePromProto/case={case}"), move |b| {
+            // Like Go's reused `labels.Labels` and `exemplar.Exemplar`, the label buffers keep
+            // their capacity across iterations.
+            let mut labels = LabelsBuffer::new();
+            let mut exemplar = LabelsBuffer::new();
+            read_all_protobuf(payload, &mut labels, &mut exemplar);
+
+            b.set_bytes(payload.len() as u64);
+            b.report_allocs();
+            while b.keep_running() {
+                read_all_protobuf(black_box(payload), &mut labels, &mut exemplar);
             }
         });
     }

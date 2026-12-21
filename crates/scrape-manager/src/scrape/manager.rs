@@ -92,10 +92,10 @@ pub struct ScrapeReport {
     pub wire_bytes: usize,
     /// Uncompressed exposition payload bytes.
     pub uncompressed_bytes: usize,
-    /// Total metric data points delivered to [`ArrowScrapeSink::on_batch`] during this scrape
+    /// Total metric data points delivered to `ArrowScrapeSink::on_batch` during this scrape
     /// (`0` on raw scrapes or when failing before the first batch).
     pub data_points_decoded: u64,
-    /// Number of Arrow chunks delivered to [`ArrowScrapeSink::on_batch`] during this scrape
+    /// Number of Arrow chunks delivered to `ArrowScrapeSink::on_batch` during this scrape
     /// (`0` on empty/raw scrapes or when failing before the first batch).
     pub batches_emitted: usize,
     /// Error description when `up == false`.
@@ -341,8 +341,8 @@ impl<F: TargetFetcher> ScrapeManager<F> {
         .await;
     }
 
-    /// Fetches `target` once, streams cooperatives chunks through a pooled [`ArrowDecoder`], and
-    /// emits a final [`ScrapeReport`] to `sink`.
+    /// Fetches `target` once, streams cooperative chunks through a pooled
+    /// [`prometheus_expfmt::arrow::ArrowDecoder`], and emits a final [`ScrapeReport`] to `sink`.
     #[cfg(feature = "arrow")]
     pub async fn scrape_once_arrow<S: ArrowScrapeSink>(
         &self,

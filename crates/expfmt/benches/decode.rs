@@ -12,14 +12,15 @@
 // limitations under the License.
 
 //! Throughput and allocation benchmarks for `prometheus_expfmt::arrow::ArrowDecoder` over the
-//! upstream Prometheus `model/textparse` fixture corpus, plus delimited protobuf payloads with
-//! classic and native histograms.
+//! upstream Prometheus `model/textparse` fixture corpus, plus OpenMetrics 2.0 and delimited
+//! protobuf payloads with classic and native histograms.
 //!
 //! Recommended CLI invocation:
 //! ```sh
 //! cargo bench -p prometheus-expfmt --bench decode -- -bench '^BenchmarkDecode' -benchtime 1s -count 6 -cpu 2 -benchmem | tee ${bench}.txt
 //! ```
 
+use std::fmt::Write as _;
 use std::fs;
 use std::future::Future;
 use std::hint::black_box;
@@ -103,6 +104,63 @@ fn filter_counter_gauge_families(raw: &str) -> Vec<u8> {
         out.push('\n');
     }
     out.into_bytes()
+}
+
+/// OpenMetrics 2.0 payloads with the classic and native histograms of [`protobuf_cases`] as
+/// composite values.
+fn openmetrics2_cases() -> Vec<(&'static str, Vec<u8>)> {
+    let families = |value: &dyn Fn(i32) -> String| {
+        let mut out = String::new();
+        for family in 0..200 {
+            let name = format!("http_request_duration_seconds_{family}");
+            out.push_str(&format!(
+                "# HELP {name} Request latency.\n# TYPE {name} histogram\n"
+            ));
+            for series in 0..10 {
+                out.push_str(&format!(
+                    "{name}{{handler=\"/api/v{series}\",method=\"GET\"}} {}\n",
+                    value(series)
+                ));
+            }
+        }
+        out.push_str("# EOF\n");
+        out.into_bytes()
+    };
+    // The absolute counts of the protobuf case's bucket deltas.
+    let counts: Vec<i64> = (0..20)
+        .scan(0, |count, i| {
+            *count += if i % 3 == 0 { 2 } else { -1 };
+            Some(*count)
+        })
+        .collect();
+    let total: i64 = counts.iter().sum();
+    let counts = counts
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    vec![
+        (
+            "om2.histograms.200mfs.classic",
+            families(&|_| {
+                "{count:40,sum:1234.5,bucket:[0.005:0,0.01:0,0.025:7,0.05:7,0.1:14,0.25:14,\
+                 0.5:21,1:21,2.5:28,5:28,10:35,+Inf:40]}"
+                    .to_owned()
+            }),
+        ),
+        (
+            "om2.histograms.200mfs.native",
+            families(&|series| {
+                let spans = format!("[{}:12,6:8]", series - 5);
+                format!(
+                    "{{count:{},sum:1234.5,schema:3,zero_threshold:1e-128,zero_count:3,\
+                     negative_spans:{spans},negative_buckets:[{counts}],\
+                     positive_spans:{spans},positive_buckets:[{counts}]}}",
+                    2 * total + 3
+                )
+            }),
+        ),
+    ]
 }
 
 /// Delimited protobuf payloads: the `prometheus/common` `expfmt` fixture, and 200 histogram
@@ -210,6 +268,28 @@ fn protobuf_cases(root: &Path) -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
+/// Generates a single counter family with `series` series and no `_created` lines, in either
+/// OpenMetrics 1.0 or Prometheus text format.
+fn counter_family_payload(series: usize, openmetrics: bool) -> Vec<u8> {
+    let mut out = String::with_capacity(series * 72 + 64);
+    if openmetrics {
+        out.push_str("# HELP c x\n# TYPE c counter\n");
+    } else {
+        out.push_str("# HELP c_total x\n# TYPE c_total counter\n");
+    }
+    for i in 0..series {
+        let _ = writeln!(
+            out,
+            "c_total{{namespace=\"ns{}\",pod=\"pod-{i}\",container=\"app\"}} {i}",
+            i % 300
+        );
+    }
+    if openmetrics {
+        out.push_str("# EOF\n");
+    }
+    out.into_bytes()
+}
+
 fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/textparse");
     let nometa = fs::read(root.join("alltypes.237mfs.nometa.prom.txt")).unwrap();
@@ -221,8 +301,28 @@ fn main() {
     let stream_256_opts = opts.with_max_data_points_per_batch(256);
     let budget = DecodeBudget::default();
     // Declared before `suite`, which borrows the payloads.
+    #[cfg_attr(not(feature = "dto"), allow(unused_mut))]
+    let mut encoded: Vec<_> = openmetrics2_cases()
+        .into_iter()
+        .map(|(case, payload)| (case, &Format::OPEN_METRICS_2_0_0, payload))
+        .collect();
     #[cfg(feature = "dto")]
-    let protobuf = protobuf_cases(&root);
+    encoded.extend(
+        protobuf_cases(&root)
+            .into_iter()
+            .map(|(case, payload)| (case, &Format::PROTO_DELIM, payload)),
+    );
+
+    let counter_families: Vec<(usize, Vec<u8>, Vec<u8>)> = [1_000usize, 10_000]
+        .into_iter()
+        .map(|series| {
+            (
+                series,
+                counter_family_payload(series, false),
+                counter_family_payload(series, true),
+            )
+        })
+        .collect();
 
     let mut suite = Suite::from_env("prometheus-expfmt").with_alloc(&ALLOC);
 
@@ -356,11 +456,9 @@ fn main() {
             );
     }
 
-    #[cfg(feature = "dto")]
-    for (case, payload) in &protobuf {
+    for &(case, format, ref payload) in &encoded {
         let payload = payload.as_slice();
         let bytes = payload.len() as u64;
-        let format = &Format::PROTO_DELIM;
         suite = suite
             .bench(format!("Decode/case={case}/mode=decode"), move |b| {
                 let mut decoder = ArrowDecoder::new();
@@ -414,6 +512,29 @@ fn main() {
                     }
                 },
             );
+    }
+
+    for (series, text_payload, om_payload) in &counter_families {
+        for (format_name, format, payload) in [
+            ("text", &Format::TEXT, text_payload.as_slice()),
+            ("om", &Format::OPEN_METRICS_1_0_0, om_payload.as_slice()),
+        ] {
+            let bytes = payload.len() as u64;
+            suite = suite.bench(
+                format!("Decode/case=counter.{series}s/format={format_name}/mode=decode"),
+                move |b| {
+                    let mut decoder = ArrowDecoder::new();
+                    black_box(decoder.decode(payload, format, &opts).unwrap());
+
+                    b.set_bytes(bytes);
+                    b.report_allocs();
+                    while b.keep_running() {
+                        let records = decoder.decode(black_box(payload), format, &opts).unwrap();
+                        black_box(records);
+                    }
+                },
+            );
+        }
     }
 
     suite.run();

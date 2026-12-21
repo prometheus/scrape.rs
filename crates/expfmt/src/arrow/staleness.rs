@@ -140,7 +140,7 @@ pub(super) enum DpKind {
     Number = 0,
     Summary = 1,
     Histogram = 2,
-    /// Exponential native histogram, only decoded from protobuf input.
+    /// Exponential native histogram, from protobuf or OpenMetrics 2.0 input.
     ExpHistogram = 3,
 }
 

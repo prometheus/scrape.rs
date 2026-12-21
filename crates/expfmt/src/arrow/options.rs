@@ -277,7 +277,9 @@ pub enum DecodeError {
         offset: usize,
     },
 
-    /// Sample float value could not be parsed.
+    /// A sample value could not be parsed, or an OpenMetrics 2.0 composite value is invalid. An
+    /// OpenMetrics 2.0 native histogram that Go's `Histogram.Validate` rejects fails here, with
+    /// Go's reason, because the parser runs the checks.
     #[error("invalid sample value {0:?}")]
     InvalidValue(String),
 
@@ -342,8 +344,9 @@ pub enum DecodeError {
         label: String,
     },
 
-    /// A native histogram failed the checks Prometheus applies before storing it, Go's
-    /// `Histogram.Validate`, or used a schema the decoder cannot map to OTAP.
+    /// A protobuf native histogram failed the checks Prometheus applies before storing it, Go's
+    /// `Histogram.Validate`, or used a schema the decoder cannot map to OTAP. OpenMetrics 2.0
+    /// native histograms fail with [`DecodeError::InvalidValue`] instead.
     #[error("invalid native histogram for metric {metric:?}: {reason}")]
     InvalidHistogram {
         /// Metric family name.

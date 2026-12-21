@@ -12,7 +12,7 @@
 // limitations under the License.
 
 //! Sample-by-sample access to varint length-delimited Prometheus `MetricFamily` messages.
-//! Enable this module with `features = ["dto"]`; Arrow is not required.
+//! It needs no optional feature, neither `dto` nor `arrow`.
 
 pub use crate::parse::{CounterResetHint, Histogram, HistogramRef, Span};
 use crate::parse::{Entry, ParseError, Parser, ProtobufParser};
@@ -25,9 +25,9 @@ pub struct DecodeError(ParseError);
 /// A cursor over samples in a buffered protobuf scrape.
 ///
 /// The input is the complete scrape body, not an I/O stream. The decoder loads one
-/// metric family at a time and reuses scratch across samples. Labels and histograms
-/// borrow that storage, not the wire bytes. Consume them before advancing, or copy
-/// any data you need to retain.
+/// metric at a time and reuses scratch across samples. Labels borrow the wire bytes
+/// and that scratch, and histograms borrow the scratch. Consume them before advancing,
+/// or copy any data you need to retain.
 ///
 /// This cursor skips family metadata and does not expose exemplars or start
 /// timestamps. As in the underlying parser, classic histograms are returned as

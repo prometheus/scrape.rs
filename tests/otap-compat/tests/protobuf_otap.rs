@@ -144,6 +144,10 @@ fn expected_exemplar(value: f64, millis: u64) -> Exemplar {
 /// overflow and stale points, a classic histogram (converted to NHCB), and a family mixing both
 /// histogram kinds.
 fn payload() -> Vec<u8> {
+    encode(&families())
+}
+
+fn families() -> [dto::MetricFamily; 4] {
     let mut counter = family("calls_total", "Total calls.", dto::MetricType::Counter);
     counter.metric.push(dto::Metric {
         label: labels(&[("env", "prod")]),
@@ -268,8 +272,27 @@ fn payload() -> Vec<u8> {
         ..dto::Metric::default()
     });
 
-    encode(&[counter, summary, native, mixed])
+    [counter, summary, native, mixed]
 }
+
+/// [`payload`] in OpenMetrics 2.0, without the stale native point and the classic exemplar
+/// without a timestamp, which OpenMetrics 2.0 text cannot carry.
+const OPENMETRICS_2: &str = r#"# HELP calls_total Total calls.
+# TYPE calls_total counter
+calls_total{env="prod"} 15 1710000000 st@1709000000 # {trace_id="0102030405060708090a0b0c0d0e0f10",span_id="1112131415161718",user="u1"} 1 1709999999
+# HELP rpc_seconds RPC quantiles.
+# TYPE rpc_seconds summary
+# UNIT rpc_seconds seconds
+rpc_seconds{service="auth"} {count:100,sum:4.5,quantile:[0.5:0.02,0.99:0.15]} 1710000000 st@1709000000
+# HELP req_seconds Request latency.
+# TYPE req_seconds histogram
+req_seconds{route="/a"} {count:16,sum:12.5,schema:0,zero_threshold:1e-128,zero_count:1,positive_spans:[-1:2,2:1,1023:1],positive_buckets:[2,3,1,5],negative_spans:[3:1],negative_buckets:[4]} 1710000000 st@1709000000 # {trace_id="0102030405060708090a0b0c0d0e0f10",span_id="1112131415161718",user="u1"} 0.5 1709999999.5
+# HELP mixed_seconds Mixed.
+# TYPE mixed_seconds histogram
+mixed_seconds{kind="classic"} {count:3,sum:1.5,bucket:[0.1:1,1:1,10:2,+Inf:3]} 1710000000 # {trace_id="0102030405060708090a0b0c0d0e0f10",span_id="1112131415161718",user="u1"} 0.05 1709999999.8
+mixed_seconds{kind="native"} {count:2,sum:0.5,schema:8,zero_threshold:1e-128,zero_count:0,positive_spans:[0:1],positive_buckets:[2]} 1710000000
+# EOF
+"#;
 
 fn histogram_metadata() -> Vec<KeyValue> {
     vec![kv_str(PROMETHEUS_TYPE_METADATA_KEY, "histogram")]
@@ -453,6 +476,41 @@ fn protobuf_native_histograms_round_trip_through_otap_and_otlp() {
 
     let (plain, round_tripped) = to_otlp(&decoded);
     let expected = expected();
+    assert_equivalent(std::slice::from_ref(&expected), &[plain]);
+    assert_equivalent(&[expected], &[round_tripped]);
+}
+
+#[test]
+fn openmetrics_2_native_histograms_round_trip_like_protobuf() {
+    let decoded = ArrowDecoder::new()
+        .decode(
+            OPENMETRICS_2.as_bytes(),
+            &Format::OPEN_METRICS_2_0_0,
+            &DecodeOptions::new(),
+        )
+        .expect("OpenMetrics 2.0 payload decodes");
+    for payload_type in [
+        MetricPayloadType::ExpHistogramDataPoints,
+        MetricPayloadType::ExpHistogramDpAttrs,
+        MetricPayloadType::ExpHistogramDpExemplars,
+        MetricPayloadType::ExpHistogramDpExemplarAttrs,
+    ] {
+        assert!(decoded.get(payload_type).is_some(), "{payload_type:?}");
+    }
+
+    let mut families = families();
+    families[2]
+        .metric
+        .retain(|metric| metric.label[0].value != "/stale");
+    let protobuf = ArrowDecoder::new()
+        .decode(
+            &encode(&families),
+            &Format::PROTO_DELIM,
+            &DecodeOptions::new(),
+        )
+        .expect("protobuf payload decodes");
+    let (plain, round_tripped) = to_otlp(&decoded);
+    let (expected, _) = to_otlp(&protobuf);
     assert_equivalent(std::slice::from_ref(&expected), &[plain]);
     assert_equivalent(&[expected], &[round_tripped]);
 }

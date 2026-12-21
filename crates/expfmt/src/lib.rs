@@ -21,7 +21,6 @@ pub mod format;
 // Layer 0 parser implementations remain crate-internal.
 #[allow(dead_code, unused_imports)]
 pub(crate) mod parse;
-#[cfg(feature = "dto")]
 pub mod protobuf;
 
 /// Parser access for `benches/parse.rs`, which cannot reach the crate-internal `parse` module.
@@ -31,5 +30,6 @@ pub mod protobuf;
 pub mod __bench {
     pub use crate::parse::{
         Entry, LabelsBuffer, OpenMetrics2Parser, OpenMetricsParser, Parser, PromParser,
+        ProtobufParser,
     };
 }

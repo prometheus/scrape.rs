@@ -27,6 +27,9 @@ use super::family::CurrentFamily;
 use super::options::DecodeError;
 use super::staleness::is_stale_nan;
 
+// Custom buckets and float histogram checks are for protobuf input only: OpenMetrics 2.0 has
+// no custom buckets, and its parser validates float histograms.
+
 /// Go's `histogram.CustomBucketsSchema`, the schema of a native histogram with custom buckets
 /// (NHCB).
 pub(super) const CUSTOM_BUCKETS_SCHEMA: i32 = -53;

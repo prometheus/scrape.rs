@@ -15,16 +15,13 @@
 //! [`protobufparse.go`](https://github.com/prometheus/prometheus/blob/v0.315.1/model/textparse/protobufparse.go).
 
 use std::borrow::Cow;
-use std::sync::LazyLock;
-
-use prost::Message;
 
 use super::float::{FloatBuf, format_openmetrics_float};
+use super::protowire as pb;
 use super::{
-    CounterResetHint, Entry, Histogram, HistogramRef, LabelsBuffer, METRIC_NAME_LABEL, MetricType,
-    ParseError, Parser, QUANTILE_LABEL, Span,
+    ByteSpan, CounterResetHint, Entry, Histogram, HistogramRef, LabelsBuffer, METRIC_NAME_LABEL,
+    MetricType, ParseError, Parser, QUANTILE_LABEL, Span,
 };
-use crate::dto;
 
 /// Go's `histogram.CustomBucketsSchema`.
 const CUSTOM_BUCKETS_SCHEMA: i32 = -53;
@@ -32,21 +29,27 @@ const CUSTOM_BUCKETS_SCHEMA: i32 = -53;
 /// Go's `binary.MaxVarintLen32`, the longest length prefix Go accepts.
 const MAX_VARINT_LEN_32: usize = 5;
 
-static EMPTY_METRIC: LazyLock<dto::Metric> = LazyLock::new(dto::Metric::default);
-static EMPTY_DTO_HISTOGRAM: LazyLock<dto::Histogram> = LazyLock::new(dto::Histogram::default);
-
 /// Parser for varint length-delimited `MetricFamily` messages (`FmtProtoDelim`).
 ///
 /// Mirrors Go's `textparse.NewProtobufParser` with NHCB conversion on and type and unit labels
 /// turned off. Histograms are only returned as native histograms: a histogram metric without
 /// native buckets is converted to a native histogram with custom buckets (NHCB, schema -53),
 /// and classic buckets are never returned as series.
+///
+/// Like Go's `MetricStreamingDecoder`, it decodes one metric at a time, and label names and
+/// values borrow from the input.
 pub struct ProtobufParser<'a> {
     input: &'a [u8],
     /// Offset of the next length prefix in `input`.
     pos: usize,
-    family: dto::MetricFamily,
-    metric_index: usize,
+    family: pb::MetricFamily,
+    /// `family.name`, borrowed from `input`.
+    family_name: &'a str,
+    /// `family.r#type`, set once the family is checked.
+    kind: pb::MetricType,
+    /// The current metric, decoded by `next_metric`.
+    metric: pb::Metric<'a>,
+    /// Index into `family.metrics` of the metric after the current one.
     next_metric_index: usize,
     /// `None` is Go's `EntryInvalid`: the next call decodes the next metric family.
     state: Option<Entry>,
@@ -79,11 +82,15 @@ pub struct ProtobufParser<'a> {
 /// Lifetime-free state of a [`ProtobufParser`], so a decode cursor can keep it across calls
 /// without borrowing the input.
 ///
-/// It also owns the decoded `MetricFamily` and histogram scratch, which a new parser reuses.
+/// It keeps the family as offsets and drops the decoded metric, which
+/// [`ProtobufParser::from_state`] decodes again, and the capacity of the parser's buffers,
+/// which a new parser reuses.
 pub(crate) struct ProtobufParserState {
     pos: usize,
-    family: dto::MetricFamily,
-    metric_index: usize,
+    family: pb::MetricFamily,
+    kind: pb::MetricType,
+    /// Empty, kept for its capacity.
+    metric: pb::Metric<'static>,
     next_metric_index: usize,
     state: Option<Entry>,
     field_pos: isize,
@@ -112,7 +119,7 @@ impl ProtobufParserState {
     pub(crate) fn reset(&mut self, skip_entry_bytes: bool) {
         self.pos = 0;
         self.family.clear();
-        self.metric_index = 0;
+        self.kind = pb::MetricType::default();
         self.next_metric_index = 0;
         self.state = None;
         self.field_pos = -2;
@@ -128,29 +135,15 @@ impl ProtobufParserState {
         self.skip_entry_bytes = skip_entry_bytes;
     }
 
-    /// Drops the decoded metrics and keeps the capacity of the metric list, so the nested
-    /// buffers of the last message are not held between scrapes.
-    pub(crate) fn release_decoded(&mut self) {
-        self.family.clear();
-    }
-
-    #[cfg(all(test, feature = "arrow"))]
-    pub(crate) fn family_is_empty(&self) -> bool {
-        self.family.metric.is_empty()
-    }
-
-    /// Heap capacity of the scratch buffers, without the nested buffers of decoded metrics,
-    /// which [`Self::release_decoded`] frees.
+    /// Heap capacity of the scratch buffers.
     pub(crate) fn retained_memory_bytes(&self) -> usize {
         fn histogram_bytes<C, B>(h: &Histogram<C, B>) -> usize {
             (h.positive_spans.capacity() + h.negative_spans.capacity()) * size_of::<Span>()
                 + (h.positive_buckets.capacity() + h.negative_buckets.capacity()) * size_of::<B>()
                 + h.custom_values.capacity() * size_of::<f64>()
         }
-        self.family.metric.capacity() * size_of::<dto::Metric>()
-            + self.family.name.capacity()
-            + self.family.help.capacity()
-            + self.family.unit.capacity()
+        self.family.metrics.capacity() * size_of::<ByteSpan>()
+            + self.metric.retained_memory_bytes()
             + self.series_name.capacity()
             + self.entry_bytes.capacity()
             + self.label_order.capacity() * size_of::<usize>()
@@ -166,8 +159,10 @@ impl<'a> ProtobufParser<'a> {
         Self {
             input,
             pos: 0,
-            family: dto::MetricFamily::default(),
-            metric_index: 0,
+            family: pb::MetricFamily::default(),
+            family_name: "",
+            kind: pb::MetricType::default(),
+            metric: pb::Metric::default(),
             next_metric_index: 0,
             state: None,
             field_pos: -2,
@@ -186,13 +181,16 @@ impl<'a> ProtobufParser<'a> {
         }
     }
 
-    /// Resumes a parser over `input` from `state`.
+    /// Resumes a parser over `input` from `state`. `input` must be the input of the parser
+    /// that returned `state`.
     pub(crate) fn from_state(input: &'a [u8], state: ProtobufParserState) -> Self {
-        Self {
+        let mut parser = Self {
             input,
             pos: state.pos,
             family: state.family,
-            metric_index: state.metric_index,
+            family_name: "",
+            kind: state.kind,
+            metric: state.metric.recycle(),
             next_metric_index: state.next_metric_index,
             state: state.state,
             field_pos: state.field_pos,
@@ -208,7 +206,11 @@ impl<'a> ProtobufParser<'a> {
             is_float_histogram: state.is_float_histogram,
             nhcb_buckets: state.nhcb_buckets,
             skip_entry_bytes: state.skip_entry_bytes,
+        };
+        if parser.state.is_some() {
+            parser.decode_current();
         }
+        parser
     }
 
     /// Returns the lifetime-free state, see [`ProtobufParser::from_state`].
@@ -216,7 +218,8 @@ impl<'a> ProtobufParser<'a> {
         ProtobufParserState {
             pos: self.pos,
             family: self.family,
-            metric_index: self.metric_index,
+            kind: self.kind,
+            metric: self.metric.recycle(),
             next_metric_index: self.next_metric_index,
             state: self.state,
             field_pos: self.field_pos,
@@ -235,14 +238,30 @@ impl<'a> ProtobufParser<'a> {
         }
     }
 
-    /// The decoded metric family of the current entry.
-    pub(crate) fn family(&self) -> &dto::MetricFamily {
-        &self.family
+    /// Decodes the current metric again after `from_state`, which keeps only the offsets of
+    /// the family. It decoded before from the same input, except a metric that failed, which
+    /// is left as it was after the error.
+    fn decode_current(&mut self) {
+        self.family_name = self.input_str(self.family.name);
+        let current = self.next_metric_index.checked_sub(1);
+        if let Some(&message) = current.and_then(|index| self.family.metrics.get(index)) {
+            let _ = self.metric.decode(&self.input[message]);
+        }
+    }
+
+    /// `input[range]`, which `pb::MetricFamily::decode` checked is UTF-8.
+    fn input_str(&self, span: ByteSpan) -> &'a str {
+        std::str::from_utf8(&self.input[span]).unwrap_or_default()
+    }
+
+    /// The name of the current family.
+    pub(crate) fn family_name(&self) -> &'a str {
+        self.family_name
     }
 
     /// The metric of the current series or histogram entry.
-    pub(crate) fn current_metric(&self) -> &dto::Metric {
-        self.metric()
+    pub(crate) fn current_metric(&self) -> &pb::Metric<'a> {
+        &self.metric
     }
 
     /// The entry the last `next_entry` call returned.
@@ -250,84 +269,89 @@ impl<'a> ProtobufParser<'a> {
         self.state
     }
 
-    /// The next exemplar of the current histogram, without copying its labels. Same exemplars
-    /// as [`Parser::exemplar`].
-    pub(crate) fn next_histogram_exemplar(&mut self) -> Option<&dto::Exemplar> {
+    /// The next exemplar of the current histogram and its labels, without copying them. Same
+    /// exemplars as [`Parser::exemplar`].
+    pub(crate) fn next_histogram_exemplar(
+        &mut self,
+    ) -> Option<(pb::Exemplar, &[(&'a str, &'a str)])> {
         if self.state != Some(Entry::Histogram) {
             return None;
         }
-        self.histogram_exemplar()
+        let exemplar = self.histogram_exemplar()?;
+        Some((exemplar, exemplar.labels(&self.metric.exemplar_labels)))
     }
 
+    /// Go's `NextMetricFamily`: decodes the family fields and finds its metrics, which
+    /// `next_metric` decodes one at a time.
     fn next_metric_family(&mut self) -> Result<bool, ParseError> {
-        let rest = &self.input[self.pos..];
-        if rest.is_empty() {
+        if self.pos == self.input.len() {
             return Ok(false);
         }
-        let mut message = rest;
-        let length = prost::decode_length_delimiter(&mut message)
-            .map_err(|_| ParseError::InvalidProtobuf("invalid varint".to_owned()))?;
-        let varint_len = rest.len() - message.len();
-        if varint_len > MAX_VARINT_LEN_32 {
-            return Err(ParseError::InvalidProtobuf("invalid varint".to_owned()));
-        }
-        let message = message.get(..length).ok_or_else(|| {
-            ParseError::InvalidProtobuf(format!(
-                "insufficient length of buffer, expected at least {} bytes, got {} bytes",
-                length.saturating_add(varint_len),
-                rest.len()
-            ))
-        })?;
-        self.pos += varint_len + message.len();
-        // TODO: decodes the whole family up front, so a malformed metric fails the family
-        // before its earlier metrics are returned. A lazy decoder like Go's would fix that.
-        self.family.clear();
-        self.family
-            .merge(message)
-            .map_err(|err| ParseError::InvalidProtobuf(err.to_string()))?;
+        let (message, len) = self.family_message(self.pos)?;
+        self.pos += len;
+        self.family.decode(self.input, message)?;
+        self.family_name = self.input_str(self.family.name);
         self.next_metric_index = 0;
         Ok(true)
     }
 
-    fn next_metric(&mut self) -> bool {
-        if self.next_metric_index >= self.family.metric.len() {
-            return false;
+    /// Offsets of the `MetricFamily` message whose length prefix starts at `pos`, and its
+    /// length with the prefix.
+    fn family_message(&self, pos: usize) -> Result<(ByteSpan, usize), ParseError> {
+        let input = self.input;
+        let rest = &input[pos..];
+        let (varint_len, length) = pb::length_prefix(rest)?;
+        if varint_len > MAX_VARINT_LEN_32 {
+            return Err(ParseError::InvalidProtobuf("invalid varint".to_owned()));
         }
-        self.metric_index = self.next_metric_index;
+        let message = usize::try_from(length)
+            .ok()
+            .and_then(|length| rest.get(varint_len..)?.get(..length))
+            .ok_or_else(|| {
+                ParseError::InvalidProtobuf(format!(
+                    "insufficient length of buffer, expected at least {} bytes, got {} bytes",
+                    length.saturating_add(varint_len as u64),
+                    rest.len()
+                ))
+            })?;
+        let start = pos + varint_len;
+        Ok((
+            ByteSpan::new(start, start + message.len()),
+            varint_len + message.len(),
+        ))
+    }
+
+    /// Go's `NextMetric`: decodes the next metric of the family, so a malformed metric only
+    /// fails when the parser reaches it. The index moves past the metric before decoding, so
+    /// a caller that calls `next_entry` again after an error continues with the next metric.
+    fn next_metric(&mut self) -> Result<bool, ParseError> {
+        let Some(&message) = self.family.metrics.get(self.next_metric_index) else {
+            return Ok(false);
+        };
         self.next_metric_index += 1;
-        true
+        self.metric.decode(&self.input[message])?;
+        Ok(true)
     }
 
-    fn metric(&self) -> &dto::Metric {
-        self.family
-            .metric
-            .get(self.metric_index)
-            .unwrap_or(&EMPTY_METRIC)
-    }
-
-    fn dto_histogram(&self) -> &dto::Histogram {
-        histogram_of(&self.family, self.metric_index).unwrap_or(&EMPTY_DTO_HISTOGRAM)
-    }
-
-    fn kind(&self) -> dto::MetricType {
-        self.family.r#type()
+    fn kind(&self) -> pb::MetricType {
+        self.kind
     }
 
     fn is_histogram_kind(&self) -> bool {
         matches!(
             self.kind(),
-            dto::MetricType::Histogram | dto::MetricType::GaugeHistogram
+            pb::MetricType::Histogram | pb::MetricType::GaugeHistogram
         )
     }
 
     fn timestamp(&self) -> Option<i64> {
         // Go treats 0 as unset, because gogo-protobuf has no optional fields.
-        Some(self.metric().timestamp_ms).filter(|&millis| millis != 0)
+        Some(self.metric.timestamp_ms).filter(|&millis| millis != 0)
     }
 
     /// Go's `getMagicName`.
     fn series_suffix(&self) -> &'static str {
-        if self.kind() != dto::MetricType::Summary {
+        if self.kind() != pb::MetricType::Summary {
             return "";
         }
         match self.field_pos {
@@ -348,15 +372,11 @@ impl<'a> ProtobufParser<'a> {
     }
 
     fn magic_label_value(&mut self) -> Option<(&'static str, f64)> {
-        if self.kind() != dto::MetricType::Summary || self.field_pos < 0 {
+        if self.kind() != pb::MetricType::Summary || self.field_pos < 0 {
             return None;
         }
         let pos = self.field_pos as usize;
-        let quantiles = self
-            .metric()
-            .summary
-            .as_ref()
-            .map_or(&[][..], |summary| &summary.quantile);
+        let quantiles = &self.metric.summary.quantile;
         let (len, quantile) = (quantiles.len(), quantiles.get(pos).map(|q| q.quantile));
         self.fields_done = quantile.is_none() || pos == len - 1;
         quantile.map(|quantile| (QUANTILE_LABEL, quantile))
@@ -365,32 +385,23 @@ impl<'a> ProtobufParser<'a> {
     /// Go's `onSeriesOrHistogramUpdate`, plus the parts of Go's `Series` and `Histogram` that
     /// change parser state, so the accessors can take `&self`.
     fn update_series(&mut self) -> Result<(), ParseError> {
-        if self
-            .metric()
-            .label
-            .iter()
-            .any(|label| label.name.is_empty())
-        {
+        if self.metric.label.iter().any(|(name, _)| name.is_empty()) {
             return Err(ParseError::InvalidProtobuf(
                 "invalid label name: empty".to_owned(),
             ));
         }
-        if self.skip_entry_bytes {
-            if self.kind() == dto::MetricType::Summary {
-                self.fields_done = true;
-            }
-        } else {
+        if !self.skip_entry_bytes {
             let suffix = self.series_suffix();
-            self.series_name.clear();
-            self.series_name.push_str(&self.family.name);
-            self.series_name.push_str(suffix);
-            if self.kind() == dto::MetricType::Summary
+            // Only summary `_count` and `_sum` read it, `label_at` borrows the family name
+            // otherwise.
+            if !suffix.is_empty() {
+                self.series_name.clear();
+                self.series_name.push_str(self.family_name);
+                self.series_name.push_str(suffix);
+            }
+            if self.kind() == pb::MetricType::Summary
                 && self.field_pos == -1
-                && self
-                    .metric()
-                    .summary
-                    .as_ref()
-                    .is_none_or(|summary| summary.quantile.is_empty())
+                && self.metric.summary.quantile.is_empty()
             {
                 self.fields_done = true;
             }
@@ -398,7 +409,7 @@ impl<'a> ProtobufParser<'a> {
             self.update_entry_bytes();
         }
 
-        if self.state == Some(Entry::Histogram) {
+        if self.is_histogram_kind() {
             self.load_histogram()?;
         }
         Ok(())
@@ -413,6 +424,7 @@ impl<'a> ProtobufParser<'a> {
         order.extend(0..self.label_count());
         order.sort_by(|&left, &right| self.label_at(left).0.cmp(self.label_at(right).0));
         for (name, value) in order.iter().map(|&index| self.label_at(index)) {
+            let value = value.into_str();
             if name == METRIC_NAME_LABEL {
                 entry_bytes.extend_from_slice(value.as_bytes());
                 continue;
@@ -426,42 +438,49 @@ impl<'a> ProtobufParser<'a> {
         self.label_order = order;
     }
 
-    /// Labels of the current sample, borrowing the decoded family and parser scratch.
+    /// Labels of the current sample, borrowing the input and parser scratch.
     pub(crate) fn sample_labels(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.label_order.iter().map(|&index| self.label_at(index))
+        self.label_order.iter().map(|&index| {
+            let (name, value) = self.label_at(index);
+            (name, value.into_str())
+        })
     }
 
     fn label_count(&self) -> usize {
-        1 + self.metric().label.len() + usize::from(self.magic_label.is_some())
+        1 + self.metric.label.len() + usize::from(self.magic_label.is_some())
     }
 
     /// Label `index` of the current series in Go's insertion order: the metric name, the
     /// protobuf labels, then the `quantile` label.
-    fn label_at(&self, index: usize) -> (&str, &str) {
-        let labels = &self.metric().label;
+    fn label_at(&self, index: usize) -> (&'a str, LabelValue<'_, 'a>) {
+        let labels = &self.metric.label;
         match index {
-            0 => (METRIC_NAME_LABEL, self.series_name.as_str()),
+            0 if self.series_suffix().is_empty() => {
+                (METRIC_NAME_LABEL, LabelValue::Input(self.family_name))
+            }
+            0 => (METRIC_NAME_LABEL, LabelValue::Parser(&self.series_name)),
             index if index <= labels.len() => {
-                let label = &labels[index - 1];
-                (label.name.as_str(), label.value.as_str())
+                let (name, value) = labels[index - 1];
+                (name, LabelValue::Input(value))
             }
             _ => self
                 .magic_label
                 .as_ref()
-                .map_or(("", ""), |(name, value)| (*name, value.as_str())),
+                .map_or(("", LabelValue::Input("")), |(name, value)| {
+                    (*name, LabelValue::Parser(value.as_str()))
+                }),
         }
     }
 
     /// Go's `Histogram`, or Go's `convertToNHCB` for a histogram without native buckets, run
     /// when the parser reaches a histogram.
     fn load_histogram(&mut self) -> Result<(), ParseError> {
-        let counter_reset_hint = if self.kind() == dto::MetricType::GaugeHistogram {
+        let counter_reset_hint = if self.kind() == pb::MetricType::GaugeHistogram {
             CounterResetHint::Gauge
         } else {
             CounterResetHint::Unknown
         };
-        // Not `dto_histogram()`, so the targets below can be borrowed mutably.
-        let source = histogram_of(&self.family, self.metric_index).unwrap_or(&EMPTY_DTO_HISTOGRAM);
+        let source = &self.metric.histogram;
         if !is_native_histogram(source) {
             self.is_float_histogram = convert_to_nhcb(
                 source,
@@ -472,7 +491,7 @@ impl<'a> ProtobufParser<'a> {
             )?;
             return Ok(());
         }
-        let name = self.family.name.as_str();
+        let name = self.family_name;
         self.is_float_histogram = source.sample_count_float > 0.0 || source.zero_count_float > 0.0;
         if self.is_float_histogram {
             let target = &mut self.float_histogram;
@@ -505,27 +524,30 @@ impl<'a> ProtobufParser<'a> {
     fn start_family(&mut self) -> Result<bool, ParseError> {
         self.exemplar_pos = 0;
         self.field_pos = -2;
+        self.fields_done = false;
         let family_offset = self.pos;
         if !self.next_metric_family()? {
             return Ok(false);
         }
-        if self.family.metric.is_empty() {
+        // Like Go, the first metric is decoded before the family is checked.
+        if !self.next_metric()? {
             // Go skips empty metric families.
             return Ok(true);
         }
-        if self.family.name.is_empty() {
+        if self.family_name.is_empty() {
             return Err(ParseError::InvalidMetricName {
                 offset: family_offset,
             });
         }
-        if dto::MetricType::try_from(self.family.r#type).is_err() {
+        let Some(kind) = pb::MetricType::from_wire(self.family.r#type) else {
             return Err(ParseError::InvalidMetricType(
                 self.family.r#type.to_string(),
             ));
-        }
+        };
+        self.kind = kind;
         self.entry_bytes.clear();
         self.entry_bytes
-            .extend_from_slice(self.family.name.as_bytes());
+            .extend_from_slice(self.family_name.as_bytes());
         self.state = Some(Entry::Help);
         Ok(true)
     }
@@ -555,7 +577,7 @@ impl<'a> Parser<'a> for ProtobufParser<'a> {
                     }
                 }
                 Some(Entry::Help) => {
-                    self.state = Some(if self.family.unit.is_empty() {
+                    self.state = Some(if self.input[self.family.unit].is_empty() {
                         Entry::Type
                     } else {
                         Entry::Unit
@@ -563,39 +585,43 @@ impl<'a> Parser<'a> for ProtobufParser<'a> {
                 }
                 Some(Entry::Unit) => self.state = Some(Entry::Type),
                 Some(Entry::Type) => {
-                    if !self.next_metric() {
-                        self.state = None;
-                        continue;
-                    }
+                    // `start_family` decoded the first metric. With `fields_done` set until
+                    // `update_series` succeeds, a call after its error reads the next metric.
                     self.state = Some(if self.is_histogram_kind() {
                         Entry::Histogram
                     } else {
                         Entry::Series
                     });
+                    self.fields_done = true;
                     self.update_series()?;
+                    self.fields_done = false;
                 }
                 Some(Entry::Series) => {
-                    if self.kind() == dto::MetricType::Summary {
-                        if !self.fields_done {
-                            self.field_pos += 1;
-                            self.update_series()?;
-                            return Ok(self.state);
-                        }
-                        self.field_pos = -2;
-                        self.fields_done = false;
-                        self.exemplar_pos = 0;
+                    let is_summary = self.kind() == pb::MetricType::Summary;
+                    // With `skip_entry_bytes`, a summary is read from its first series.
+                    if is_summary && !self.fields_done && !self.skip_entry_bytes {
+                        self.field_pos += 1;
+                        self.update_series()?;
+                        return Ok(self.state);
                     }
-                    if !self.next_metric() {
+                    if !self.next_metric()? {
                         self.state = None;
                         continue;
                     }
+                    // Reset once the next metric decodes, and `fields_done` once it is valid, so
+                    // a call after an error moves on instead of returning more of a bad summary.
+                    if is_summary {
+                        self.field_pos = -2;
+                        self.exemplar_pos = 0;
+                    }
                     self.update_series()?;
+                    self.fields_done = false;
                 }
                 Some(Entry::Histogram) => {
                     // Go keeps both positions here and loses the next histogram's exemplars.
                     self.field_pos = -2;
                     self.exemplar_pos = 0;
-                    if !self.next_metric() {
+                    if !self.next_metric()? {
                         self.state = None;
                         continue;
                     }
@@ -610,24 +636,24 @@ impl<'a> Parser<'a> for ProtobufParser<'a> {
     fn help(&self) -> (&[u8], Cow<'_, [u8]>) {
         (
             &self.entry_bytes,
-            Cow::Borrowed(self.family.help.as_bytes()),
+            Cow::Borrowed(&self.input[self.family.help]),
         )
     }
 
     fn metric_type(&self) -> (&[u8], MetricType) {
         let metric_type = match self.kind() {
-            dto::MetricType::Counter => MetricType::Counter,
-            dto::MetricType::Gauge => MetricType::Gauge,
-            dto::MetricType::Histogram => MetricType::Histogram,
-            dto::MetricType::GaugeHistogram => MetricType::GaugeHistogram,
-            dto::MetricType::Summary => MetricType::Summary,
-            dto::MetricType::Untyped => MetricType::Unknown,
+            pb::MetricType::Counter => MetricType::Counter,
+            pb::MetricType::Gauge => MetricType::Gauge,
+            pb::MetricType::Histogram => MetricType::Histogram,
+            pb::MetricType::GaugeHistogram => MetricType::GaugeHistogram,
+            pb::MetricType::Summary => MetricType::Summary,
+            pb::MetricType::Untyped => MetricType::Unknown,
         };
         (&self.entry_bytes, metric_type)
     }
 
     fn unit(&self) -> (&[u8], &[u8]) {
-        (&self.entry_bytes, self.family.unit.as_bytes())
+        (&self.entry_bytes, &self.input[self.family.unit])
     }
 
     fn comment(&self) -> &'a [u8] {
@@ -635,27 +661,24 @@ impl<'a> Parser<'a> for ProtobufParser<'a> {
     }
 
     fn series(&self) -> (&[u8], Option<i64>, f64) {
-        let metric = self.metric();
+        let metric = &self.metric;
         let value = match self.kind() {
-            dto::MetricType::Counter => {
-                metric.counter.as_ref().map_or(0.0, |counter| counter.value)
-            }
-            dto::MetricType::Gauge => metric.gauge.as_ref().map_or(0.0, |gauge| gauge.value),
-            dto::MetricType::Untyped => {
-                metric.untyped.as_ref().map_or(0.0, |untyped| untyped.value)
-            }
-            dto::MetricType::Summary => {
-                let summary = metric.summary.as_ref();
+            pb::MetricType::Counter => metric.counter.value,
+            pb::MetricType::Gauge => metric.gauge,
+            pb::MetricType::Untyped => metric.untyped,
+            pb::MetricType::Summary => {
+                let summary = &metric.summary;
                 match self.field_pos {
-                    -2 => summary.map_or(0.0, |summary| summary.sample_count as f64),
-                    -1 => summary.map_or(0.0, |summary| summary.sample_sum),
+                    -2 => summary.sample_count as f64,
+                    -1 => summary.sample_sum,
                     pos => summary
-                        .and_then(|summary| summary.quantile.get(pos as usize))
+                        .quantile
+                        .get(pos as usize)
                         .map_or(0.0, |quantile| quantile.value),
                 }
             }
             // Histograms are only returned as `Entry::Histogram`.
-            dto::MetricType::Histogram | dto::MetricType::GaugeHistogram => 0.0,
+            pb::MetricType::Histogram | pb::MetricType::GaugeHistogram => 0.0,
         };
         (&self.entry_bytes, self.timestamp(), value)
     }
@@ -669,13 +692,13 @@ impl<'a> Parser<'a> for ProtobufParser<'a> {
         (&self.entry_bytes, self.timestamp(), histogram)
     }
 
-    // TODO: copies label strings per call because they live in the decoded family, not
-    // in the input. A borrowing decoder like Go's would make this zero-copy.
+    /// Borrows every label from the input, except the metric name of a summary `_count` or
+    /// `_sum` series and the `quantile` label, which are not in the input.
     fn labels(&self, buf: &mut LabelsBuffer<'a>) {
         buf.clear();
         for &index in &self.label_order {
             let (name, value) = self.label_at(index);
-            buf.push(Cow::Owned(name.to_owned()), Cow::Owned(value.to_owned()));
+            buf.push(Cow::Borrowed(name), value.into_cow());
         }
     }
 
@@ -686,20 +709,20 @@ impl<'a> Parser<'a> for ProtobufParser<'a> {
         if self.exemplar_returned && self.state == Some(Entry::Series) {
             return None;
         }
-        let exemplar = match self.kind() {
-            dto::MetricType::Counter => self.metric().counter.as_ref()?.exemplar.as_ref(),
-            dto::MetricType::Histogram | dto::MetricType::GaugeHistogram => {
-                self.histogram_exemplar()
+        let (exemplar, labels) = match self.kind() {
+            pb::MetricType::Counter => (
+                self.metric.counter.exemplar?,
+                &self.metric.counter_exemplar_labels,
+            ),
+            pb::MetricType::Histogram | pb::MetricType::GaugeHistogram => {
+                (self.histogram_exemplar()?, &self.metric.exemplar_labels)
             }
-            _ => None,
-        }?;
+            _ => return None,
+        };
         let value = exemplar.value;
-        let timestamp = exemplar.timestamp.as_ref().map(timestamp_millis);
-        for label in &exemplar.label {
-            buf.push(
-                Cow::Owned(label.name.clone()),
-                Cow::Owned(label.value.clone()),
-            );
+        let timestamp = exemplar.timestamp.map(pb::Timestamp::millis);
+        for &(name, value) in exemplar.labels(labels) {
+            buf.push(Cow::Borrowed(name), Cow::Borrowed(value));
         }
         buf.sort();
         self.exemplar_returned = true;
@@ -707,19 +730,19 @@ impl<'a> Parser<'a> for ProtobufParser<'a> {
     }
 
     fn start_timestamp(&mut self) -> Option<i64> {
-        self.start_timestamp_proto().map(timestamp_millis)
+        self.start_timestamp_proto().map(pb::Timestamp::millis)
     }
 }
 
 impl ProtobufParser<'_> {
     /// The start timestamp of the current counter, summary or histogram as sent.
-    pub(crate) fn start_timestamp_proto(&self) -> Option<&prost_types::Timestamp> {
-        let metric = self.metric();
+    pub(crate) fn start_timestamp_proto(&self) -> Option<pb::Timestamp> {
+        let metric = &self.metric;
         match self.kind() {
-            dto::MetricType::Counter => metric.counter.as_ref()?.start_timestamp.as_ref(),
-            dto::MetricType::Summary => metric.summary.as_ref()?.start_timestamp.as_ref(),
-            dto::MetricType::Histogram | dto::MetricType::GaugeHistogram => {
-                self.dto_histogram().start_timestamp.as_ref()
+            pb::MetricType::Counter => metric.counter.start_timestamp,
+            pb::MetricType::Summary => metric.summary.start_timestamp,
+            pb::MetricType::Histogram | pb::MetricType::GaugeHistogram => {
+                metric.histogram.start_timestamp
             }
             _ => None,
         }
@@ -727,11 +750,11 @@ impl ProtobufParser<'_> {
 
     /// The native histogram branch of Go's `Exemplar`, which advances `exemplar_pos` or
     /// `field_pos`.
-    fn histogram_exemplar(&mut self) -> Option<&dto::Exemplar> {
-        let histogram = histogram_of(&self.family, self.metric_index)?;
+    fn histogram_exemplar(&mut self) -> Option<pb::Exemplar> {
+        let histogram = &self.metric.histogram;
         if !histogram.exemplars.is_empty() {
             // Native histograms drop exemplars without a timestamp.
-            while let Some(exemplar) = histogram.exemplars.get(self.exemplar_pos) {
+            while let Some(&exemplar) = histogram.exemplars.get(self.exemplar_pos) {
                 self.exemplar_pos += 1;
                 if exemplar.timestamp.is_some() {
                     return Some(exemplar);
@@ -742,7 +765,7 @@ impl ProtobufParser<'_> {
         self.field_pos = self.field_pos.max(0);
         let mut found = None;
         while let Some(bucket) = histogram.bucket.get(self.field_pos as usize) {
-            found = bucket.exemplar.as_ref();
+            found = bucket.exemplar;
             self.field_pos += 1;
             if found.is_some_and(|exemplar| exemplar.timestamp.is_some()) {
                 break;
@@ -752,29 +775,45 @@ impl ProtobufParser<'_> {
     }
 }
 
-fn histogram_of(family: &dto::MetricFamily, metric_index: usize) -> Option<&dto::Histogram> {
-    family.metric.get(metric_index)?.histogram.as_ref()
+/// Value of a series label: a slice of the input, or a string the parser built, which
+/// [`Parser::labels`] has to copy because `LabelsBuffer<'a>` outlives the parser state.
+#[derive(Clone, Copy)]
+enum LabelValue<'p, 'a> {
+    /// Borrowed from the input for `'a`.
+    Input(&'a str),
+    /// The `_count` or `_sum` metric name or the formatted `quantile` value.
+    Parser(&'p str),
+}
+
+impl<'p, 'a: 'p> LabelValue<'p, 'a> {
+    fn into_str(self) -> &'p str {
+        match self {
+            Self::Input(value) => value,
+            Self::Parser(value) => value,
+        }
+    }
+}
+
+impl<'a> LabelValue<'_, 'a> {
+    fn into_cow(self) -> Cow<'a, str> {
+        match self {
+            Self::Input(value) => Cow::Borrowed(value),
+            Self::Parser(value) => Cow::Owned(value.to_owned()),
+        }
+    }
 }
 
 /// Go's `isNativeHistogram`.
-fn is_native_histogram(histogram: &dto::Histogram) -> bool {
+fn is_native_histogram(histogram: &pb::Histogram) -> bool {
     !histogram.positive_span.is_empty()
         || !histogram.negative_span.is_empty()
         || histogram.zero_threshold > 0.0
         || histogram.zero_count > 0
 }
 
-/// Same as Go: seconds and nanoseconds to ms, without validation.
-fn timestamp_millis(timestamp: &prost_types::Timestamp) -> i64 {
-    timestamp
-        .seconds
-        .wrapping_mul(1000)
-        .wrapping_add(i64::from(timestamp.nanos / 1_000_000))
-}
-
-/// [`timestamp_millis`] without the wrap-around of Go's `UnixMilli`: `None` if the timestamp
-/// does not fit in an `i64` of milliseconds.
-pub(crate) fn checked_timestamp_millis(timestamp: &prost_types::Timestamp) -> Option<i64> {
+/// [`pb::Timestamp::millis`] without the wrap-around of Go's `UnixMilli`: `None` if the
+/// timestamp does not fit in an `i64` of milliseconds.
+pub(crate) fn checked_timestamp_millis(timestamp: pb::Timestamp) -> Option<i64> {
     timestamp
         .seconds
         .checked_mul(1000)?
@@ -785,7 +824,7 @@ pub(crate) fn checked_timestamp_millis(timestamp: &prost_types::Timestamp) -> Op
 fn check_span_buckets(
     name: &str,
     side: &str,
-    spans: &[dto::BucketSpan],
+    spans: &[Span],
     buckets: usize,
 ) -> Result<(), ParseError> {
     let total: u64 = spans.iter().map(|span| u64::from(span.length)).sum();
@@ -801,7 +840,7 @@ fn check_span_buckets(
 fn fill_histogram<C, B: Bucket>(
     target: &mut Histogram<C, B>,
     name: &str,
-    source: &dto::Histogram,
+    source: &pb::Histogram,
     positive_buckets: &[B],
     negative_buckets: &[B],
     counter_reset_hint: CounterResetHint,
@@ -825,8 +864,8 @@ fn fill_histogram<C, B: Bucket>(
     target.schema = source.schema;
     target.zero_threshold = source.zero_threshold;
     target.sum = source.sample_sum;
-    copy_spans(&mut target.positive_spans, &source.positive_span);
-    copy_spans(&mut target.negative_spans, &source.negative_span);
+    source.positive_span.clone_into(&mut target.positive_spans);
+    source.negative_span.clone_into(&mut target.negative_spans);
     compact_buckets(&mut target.positive_buckets, &mut target.positive_spans, 0);
     compact_buckets(&mut target.negative_buckets, &mut target.negative_spans, 0);
     Ok(())
@@ -835,7 +874,7 @@ fn fill_histogram<C, B: Bucket>(
 /// Go's `convertToNHCB` with `convertnhcb.TempHistogram`: turns the classic buckets into one
 /// native histogram with custom buckets. Returns `true` for a float histogram.
 fn convert_to_nhcb(
-    source: &dto::Histogram,
+    source: &pb::Histogram,
     buckets: &mut Vec<(f64, f64)>,
     int_target: &mut Histogram<u64, i64>,
     float_target: &mut Histogram<f64, f64>,
@@ -882,7 +921,7 @@ fn float_or_int(float: f64, int: u64) -> f64 {
 /// Fills `buckets` with the sorted `(upper_bound, cumulative_count)` pairs of `source`, ending
 /// with a `+Inf` bucket, and checks them like Go's `TempHistogram`.
 fn collect_nhcb_buckets(
-    source: &dto::Histogram,
+    source: &pb::Histogram,
     count: f64,
     buckets: &mut Vec<(f64, f64)>,
 ) -> Result<(), ParseError> {
@@ -1021,14 +1060,6 @@ fn ensure(condition: bool, message: impl FnOnce() -> String) -> Result<(), Parse
     condition
         .then_some(())
         .ok_or_else(|| ParseError::InvalidProtobuf(message()))
-}
-
-fn copy_spans(target: &mut Vec<Span>, source: &[dto::BucketSpan]) {
-    target.clear();
-    target.extend(source.iter().map(|span| Span {
-        offset: span.offset,
-        length: span.length,
-    }));
 }
 
 /// Bucket count of a native histogram: delta-encoded `i64` or absolute `f64`.
@@ -1223,9 +1254,12 @@ fn empty_buckets_here<B: Bucket>(
     count
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dto"))]
 mod tests {
+    use prost::Message;
+
     use super::*;
+    use crate::dto;
 
     fn delimited(families: &[dto::MetricFamily]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -1287,6 +1321,15 @@ mod tests {
             parse_all(&delimited(&[histogram_family("", vec![1, 0])])),
             Err(ParseError::InvalidMetricName { .. })
         ));
+
+        for r#type in [6, -1] {
+            let mut family = histogram_family("h", vec![1, 0]);
+            family.r#type = r#type;
+            assert!(matches!(
+                parse_all(&delimited(&[family])),
+                Err(ParseError::InvalidMetricType(value)) if value == r#type.to_string()
+            ));
+        }
     }
 
     fn first_histogram(input: &[u8]) -> Histogram<u64, i64> {
@@ -1373,9 +1416,9 @@ mod tests {
     fn converts_count_of_two_to_the_63_to_float_nhcb() {
         // Go's int64(2^63) on amd64 is not 2^63, so Go returns a FloatHistogram.
         let count = 1u64 << 63;
-        let source = dto::Histogram {
+        let source = pb::Histogram {
             sample_count: count,
-            bucket: vec![dto::Bucket {
+            bucket: vec![pb::Bucket {
                 cumulative_count: count,
                 upper_bound: 1.0,
                 ..Default::default()
@@ -1394,5 +1437,255 @@ mod tests {
         assert!(is_float);
         assert_eq!(float_target.count, count as f64);
         assert_eq!(float_target.positive_buckets, [count as f64]);
+    }
+
+    fn label(name: &str, value: &str) -> dto::LabelPair {
+        dto::LabelPair {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        }
+    }
+
+    #[test]
+    fn borrows_labels_from_the_input() {
+        let family = dto::MetricFamily {
+            name: "s".to_owned(),
+            r#type: dto::MetricType::Summary as i32,
+            metric: vec![dto::Metric {
+                label: vec![label("b", "2"), label("a", "1")],
+                summary: Some(dto::Summary {
+                    quantile: vec![dto::Quantile {
+                        quantile: 0.5,
+                        value: 1.0,
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let input = delimited(&[family]);
+        let mut parser = ProtobufParser::new(&input);
+        let mut buf = LabelsBuffer::new();
+        let mut series = Vec::new();
+        while let Some(entry) = parser.next_entry().unwrap() {
+            if entry != Entry::Series {
+                continue;
+            }
+            parser.labels(&mut buf);
+            let owned: Vec<&str> = buf
+                .as_slice()
+                .iter()
+                .flat_map(|(name, value)| [name, value])
+                .filter(|label| matches!(label, Cow::Owned(_)))
+                .map(|label| label.as_ref())
+                .collect();
+            series.push((
+                buf.get(METRIC_NAME_LABEL).unwrap().to_owned(),
+                owned.join(","),
+            ));
+        }
+        // Only the summary series names with a suffix and the quantile value are not in the
+        // input.
+        assert_eq!(
+            series,
+            [
+                ("s_count".to_owned(), "s_count".to_owned()),
+                ("s_sum".to_owned(), "s_sum".to_owned()),
+                ("s".to_owned(), "0.5".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn returns_metrics_before_a_malformed_one() {
+        let gauge = |value| dto::Metric {
+            gauge: Some(dto::Gauge { value }),
+            ..Default::default()
+        };
+        let family = dto::MetricFamily {
+            name: "g".to_owned(),
+            r#type: dto::MetricType::Gauge as i32,
+            metric: vec![gauge(1.0)],
+            ..Default::default()
+        };
+        let mut message = family.encode_to_vec();
+        // A second metric whose label name is not UTF-8, then a valid third one.
+        let mut bad_label = Vec::new();
+        prost::encoding::bytes::encode(1, &vec![0xff], &mut bad_label);
+        let mut bad_metric = Vec::new();
+        prost::encoding::bytes::encode(1, &bad_label, &mut bad_metric);
+        prost::encoding::bytes::encode(4, &bad_metric, &mut message);
+        prost::encoding::bytes::encode(4, &gauge(2.0).encode_to_vec(), &mut message);
+        let mut input = Vec::new();
+        prost::encoding::encode_varint(message.len() as u64, &mut input);
+        input.extend(message);
+
+        // Like Go's MetricStreamingDecoder, the first metric is returned before the error.
+        let mut parser = ProtobufParser::new(&input);
+        assert_eq!(parser.next_entry().unwrap(), Some(Entry::Help));
+        assert_eq!(parser.next_entry().unwrap(), Some(Entry::Type));
+        assert_eq!(parser.next_entry().unwrap(), Some(Entry::Series));
+        assert_eq!(parser.series().2, 1.0);
+        assert!(matches!(
+            parser.next_entry(),
+            Err(ParseError::InvalidProtobuf(_))
+        ));
+        // A caller that keeps going after the error gets the next metric, not the same error.
+        assert_eq!(parser.next_entry().unwrap(), Some(Entry::Series));
+        assert_eq!(parser.series().2, 2.0);
+        assert_eq!(parser.next_entry().unwrap(), None);
+    }
+
+    #[test]
+    fn malformed_first_metric_fails_before_help() {
+        // Like Go, the first metric is decoded before `Entry::Help`.
+        let mut message = dto::MetricFamily {
+            name: "g".to_owned(),
+            r#type: dto::MetricType::Gauge as i32,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        // A metric with a truncated `timestamp_ms` varint.
+        prost::encoding::bytes::encode(4, &vec![0x30, 0x80], &mut message);
+        let mut input = Vec::new();
+        prost::encoding::encode_varint(message.len() as u64, &mut input);
+        input.extend(message);
+        input.extend(delimited(&[dto::MetricFamily {
+            name: "h".to_owned(),
+            r#type: dto::MetricType::Gauge as i32,
+            metric: vec![dto::Metric::default()],
+            ..Default::default()
+        }]));
+
+        let mut parser = ProtobufParser::new(&input);
+        assert!(matches!(
+            parser.next_entry(),
+            Err(ParseError::InvalidProtobuf(_))
+        ));
+        // The next call moves on to the next family, like Go's next `NextMetricFamily`.
+        assert_eq!(parser.next_entry().unwrap(), Some(Entry::Help));
+        assert_eq!(parser.help().0, b"h");
+    }
+
+    #[test]
+    fn summary_moves_past_malformed_metrics() {
+        let summary = |count: u64, label: Vec<dto::LabelPair>| dto::Metric {
+            label,
+            summary: Some(dto::Summary {
+                sample_count: count,
+                sample_sum: 10.0 * count as f64,
+                quantile: vec![dto::Quantile {
+                    quantile: 0.5,
+                    value: 100.0 * count as f64,
+                }],
+                start_timestamp: None,
+            }),
+            ..Default::default()
+        };
+        let empty_label_name = vec![dto::LabelPair {
+            name: String::new(),
+            value: "v".to_owned(),
+        }];
+        let family = dto::MetricFamily {
+            name: "s".to_owned(),
+            r#type: dto::MetricType::Summary as i32,
+            metric: vec![
+                summary(9, empty_label_name.clone()),
+                summary(1, Vec::new()),
+                summary(9, empty_label_name),
+            ],
+            ..Default::default()
+        };
+        let mut message = family.encode_to_vec();
+        // A metric with a truncated `timestamp_ms` varint, then a valid one.
+        prost::encoding::bytes::encode(4, &vec![0x30, 0x80], &mut message);
+        prost::encoding::bytes::encode(4, &summary(2, Vec::new()).encode_to_vec(), &mut message);
+        let mut input = Vec::new();
+        prost::encoding::encode_varint(message.len() as u64, &mut input);
+        input.extend(message);
+
+        let mut parser = ProtobufParser::new(&input);
+        assert_eq!(parser.next_entry().unwrap(), Some(Entry::Help));
+        assert_eq!(parser.next_entry().unwrap(), Some(Entry::Type));
+        // `None` is an error. Each error skips the bad metric instead of failing again or
+        // returning more series of it.
+        let mut got = Vec::new();
+        for _ in 0..20 {
+            match parser.next_entry() {
+                Ok(Some(_)) => got.push(Some(parser.series().2)),
+                Ok(None) => break,
+                Err(_) => got.push(None),
+            }
+        }
+        assert_eq!(
+            got,
+            [
+                None,
+                Some(1.0),
+                Some(10.0),
+                Some(100.0),
+                None,
+                None,
+                Some(2.0),
+                Some(20.0),
+                Some(200.0),
+            ]
+        );
+    }
+
+    /// Everything the parser returns for `input`. With `resume`, the parser is rebuilt from its
+    /// state before and after reading each entry and between exemplars.
+    fn read_all<'a>(input: &'a [u8], resume: bool) -> Vec<String> {
+        let roundtrip = |parser: ProtobufParser<'a>| {
+            if resume {
+                ProtobufParser::from_state(input, parser.into_state())
+            } else {
+                parser
+            }
+        };
+        let mut parser = ProtobufParser::new(input);
+        let (mut labels, mut exemplar) = (LabelsBuffer::new(), LabelsBuffer::new());
+        let mut got = Vec::new();
+        while let Some(entry) = parser.next_entry().unwrap() {
+            parser = roundtrip(parser);
+            let value = match entry {
+                Entry::Help => format!("{:?}", parser.help()),
+                Entry::Type => format!("{:?}", parser.metric_type()),
+                Entry::Unit => format!("{:?}", parser.unit()),
+                Entry::Comment => format!("{:?}", parser.comment()),
+                Entry::Series => format!("{:?}", parser.series()),
+                Entry::Histogram => format!("{:?}", parser.histogram()),
+            };
+            got.push(format!("{entry:?} {value}"));
+            if !matches!(entry, Entry::Series | Entry::Histogram) {
+                continue;
+            }
+            // Only series and histograms have labels, a start timestamp and exemplars.
+            parser.labels(&mut labels);
+            got.push(format!("{labels:?} {:?}", parser.start_timestamp()));
+            while let Some(value) = parser.exemplar(&mut exemplar) {
+                got.push(format!("exemplar {value:?} {exemplar:?}"));
+                parser = roundtrip(parser);
+            }
+            parser = roundtrip(parser);
+        }
+        got
+    }
+
+    #[test]
+    fn resumes_from_its_state() {
+        let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        let mut exemplars = 0;
+        for path in ["textparse/TestProtobufParse.pb", "expfmt/protobuf"] {
+            let input = std::fs::read(testdata.join(path)).unwrap();
+            let want = read_all(&input, false);
+            exemplars += want
+                .iter()
+                .filter(|line| line.starts_with("exemplar"))
+                .count();
+            assert_eq!(read_all(&input, true), want, "{path}");
+        }
+        assert!(exemplars > 0);
     }
 }

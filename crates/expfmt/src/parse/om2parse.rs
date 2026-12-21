@@ -21,7 +21,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use super::float::{FloatBuf, common_openmetrics_float, format_openmetrics_float, parse_go_float};
-use super::omlex::{Lexer, Token};
+use super::omlex::{Lexer, LexerState, Token};
 use super::omparse::{
     label_value_span, metadata_text, normalize_float_label, normalize_nan, parse_metric_type,
     parse_sample_value, timestamp_ms, unescape, unescape_label, unexpected, utf8_span,
@@ -112,6 +112,26 @@ impl<'a> Pending<'a> {
         self.line_labels.clear();
         self.text.clear();
         self.series_bytes.clear();
+    }
+
+    /// Clears the queue and keeps its buffers, which no longer borrow the input.
+    fn into_static(mut self) -> Pending<'static> {
+        self.text.clear();
+        self.series_bytes.clear();
+        Pending {
+            entries: recycle(self.entries),
+            returned: 0,
+            line_labels: recycle(self.line_labels),
+            text: self.text,
+            series_bytes: self.series_bytes,
+        }
+    }
+
+    fn retained_memory_bytes(&self) -> usize {
+        self.entries.capacity() * size_of::<PendingSeries<'_>>()
+            + self.line_labels.capacity() * size_of::<Label<'_>>()
+            + self.text.capacity()
+            + self.series_bytes.capacity()
     }
 
     /// Moves to the next entry and builds its series bytes with Go's `appendSeriesBytes` identity.
@@ -322,28 +342,176 @@ pub struct OpenMetrics2Parser<'a> {
     pending: Pending<'a>,
 }
 
+/// Lifetime-free state of [`OpenMetrics2Parser`], so the Arrow decoder can keep it between
+/// decode steps and reuse its buffers across scrapes.
+#[derive(Default)]
+pub(crate) struct OpenMetrics2ParserState {
+    /// `None` at the start of the input.
+    lexer: Option<LexerState>,
+    done: bool,
+    line_start: usize,
+    series: ByteSpan,
+    text: ByteSpan,
+    name: Option<ByteSpan>,
+    family: Option<ByteSpan>,
+    metric_type: MetricType,
+    value: f64,
+    timestamp: Option<i64>,
+    start_timestamp: Option<i64>,
+    labels: Vec<LabelSpan>,
+    exemplars: Exemplars,
+    float_histogram_kind: bool,
+    int_histogram: Histogram<u64, i64>,
+    float_histogram: Histogram<f64, f64>,
+    pending: Pending<'static>,
+}
+
+impl OpenMetrics2ParserState {
+    /// Moves back to the start of the input and keeps the buffers.
+    pub(crate) fn reset(&mut self) {
+        // `next_entry` clears the line buffers.
+        *self = Self {
+            labels: std::mem::take(&mut self.labels),
+            exemplars: std::mem::take(&mut self.exemplars),
+            int_histogram: std::mem::take(&mut self.int_histogram),
+            float_histogram: std::mem::take(&mut self.float_histogram),
+            pending: std::mem::take(&mut self.pending),
+            ..Self::default()
+        };
+    }
+
+    pub(crate) fn retained_memory_bytes(&self) -> usize {
+        fn histogram<C, B>(histogram: &Histogram<C, B>) -> usize {
+            (histogram.positive_spans.capacity() + histogram.negative_spans.capacity())
+                * size_of::<Span>()
+                + (histogram.positive_buckets.capacity() + histogram.negative_buckets.capacity())
+                    * size_of::<B>()
+                + histogram.custom_values.capacity() * size_of::<f64>()
+        }
+        (self.labels.capacity() + self.exemplars.labels.capacity()) * size_of::<LabelSpan>()
+            + self.exemplars.entries.capacity() * size_of::<Exemplar>()
+            + histogram(&self.int_histogram)
+            + histogram(&self.float_histogram)
+            + self.pending.retained_memory_bytes()
+    }
+}
+
 impl<'a> OpenMetrics2Parser<'a> {
     /// Creates a parser over `input`.
     pub fn new(input: &'a [u8]) -> Self {
+        Self::from_state(input, OpenMetrics2ParserState::default())
+    }
+
+    /// Continues parsing `input` from `state`.
+    pub(crate) fn from_state(input: &'a [u8], state: OpenMetrics2ParserState) -> Self {
         Self {
-            lexer: Lexer::new_openmetrics2(input),
-            done: false,
-            line_start: 0,
-            series: ByteSpan::default(),
-            text: ByteSpan::default(),
-            name: None,
-            family: None,
-            metric_type: MetricType::Unknown,
-            value: 0.0,
-            timestamp: None,
-            start_timestamp: None,
-            labels: Vec::new(),
-            exemplars: Exemplars::default(),
-            float_histogram_kind: false,
-            int_histogram: Histogram::default(),
-            float_histogram: Histogram::default(),
-            pending: Pending::default(),
+            lexer: match state.lexer {
+                Some(lexer) => Lexer::from_state(input, lexer),
+                None => Lexer::new_openmetrics2(input),
+            },
+            done: state.done,
+            line_start: state.line_start,
+            series: state.series,
+            text: state.text,
+            name: state.name,
+            family: state.family,
+            metric_type: state.metric_type,
+            value: state.value,
+            timestamp: state.timestamp,
+            start_timestamp: state.start_timestamp,
+            labels: state.labels,
+            exemplars: state.exemplars,
+            float_histogram_kind: state.float_histogram_kind,
+            int_histogram: state.int_histogram,
+            float_histogram: state.float_histogram,
+            pending: state.pending,
         }
+    }
+
+    /// Detaches the parser from the input. The flat series of a classic composite value are
+    /// not kept, so the caller must have read them, see [`Self::skip_composite`].
+    pub(crate) fn into_state(self) -> OpenMetrics2ParserState {
+        debug_assert_eq!(self.pending.returned, self.pending.entries.len());
+        OpenMetrics2ParserState {
+            lexer: Some(self.lexer.into_state()),
+            done: self.done,
+            line_start: self.line_start,
+            series: self.series,
+            text: self.text,
+            name: self.name,
+            family: self.family,
+            metric_type: self.metric_type,
+            value: self.value,
+            timestamp: self.timestamp,
+            start_timestamp: self.start_timestamp,
+            labels: self.labels,
+            exemplars: self.exemplars,
+            float_histogram_kind: self.float_histogram_kind,
+            int_histogram: self.int_histogram,
+            float_histogram: self.float_histogram,
+            pending: self.pending.into_static(),
+        }
+    }
+
+    /// Returns the byte offset of the current entry's metric name in the input.
+    pub(crate) fn name_offset(&self) -> usize {
+        self.name.map_or(0, |span| span.start)
+    }
+
+    /// Returns the metric name and the escaped help text of the current [`Entry::Help`].
+    pub(crate) fn raw_help(&self) -> (&'a [u8], &'a [u8]) {
+        (self.metric_name(), self.bytes(self.text))
+    }
+
+    /// Returns the byte offset of the current metadata entry's text in the input.
+    pub(crate) fn text_offset(&self) -> usize {
+        self.text.start
+    }
+
+    /// Returns the escaped metric name and label spans of the current line, the input they
+    /// index, the timestamp in ms, and the value, which a classic composite value does not set.
+    pub(crate) fn raw_series_parts(&self) -> (&'a [u8], &[LabelSpan], &'a [u8], Option<i64>, f64) {
+        (
+            self.metric_name(),
+            &self.labels,
+            self.lexer.input,
+            self.timestamp,
+            self.value,
+        )
+    }
+
+    /// Returns the value, timestamp in ms, and escaped label spans of exemplar `index` of the
+    /// current line.
+    pub(crate) fn raw_exemplar_parts(&self, index: usize) -> Option<(f64, i64, &[LabelSpan])> {
+        let exemplar = self.exemplars.entries.get(index)?;
+        let labels = &self.exemplars.labels[exemplar.labels.clone()];
+        Some((exemplar.value, exemplar.timestamp, labels))
+    }
+
+    /// Returns the count, the sum, and the `(bound, value)` items of the classic histogram or
+    /// summary value of the current line, or `None` for other lines. The bounds are the `le` or
+    /// `quantile` label values of the flat series.
+    pub(crate) fn raw_composite(
+        &self,
+    ) -> Option<(f64, f64, impl ExactSizeIterator<Item = (&str, f64)> + '_)> {
+        let [count, sum, bounds @ ..] = self.pending.entries.as_slice() else {
+            return None;
+        };
+        let text = self.pending.text.as_str();
+        let bounds = bounds.iter().map(move |series| {
+            let bound = series
+                .injected
+                .as_ref()
+                .map(|(_, bound)| bound.resolve(text));
+            (bound.unwrap_or_default(), series.value)
+        });
+        Some((count.value, sum.value, bounds))
+    }
+
+    /// Skips the remaining flat series of a classic composite value, which
+    /// [`Self::raw_composite`] still returns until the next entry.
+    pub(crate) fn skip_composite(&mut self) {
+        self.pending.returned = self.pending.entries.len();
     }
 
     fn unexpected(&self, expected: &'static str) -> ParseError {
@@ -1072,6 +1240,13 @@ fn check_spans(spans: &[Span], buckets: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Empties `items` and keeps the allocation for an item type of the same layout. `collect`
+/// reuses the buffer of a `vec::IntoIter` in place.
+fn recycle<T, U>(mut items: Vec<T>) -> Vec<U> {
+    items.clear();
+    items.into_iter().map(|_| unreachable!()).collect()
+}
+
 fn absolute_to_deltas(buckets: &mut [i64]) {
     for index in (1..buckets.len()).rev() {
         buckets[index] = buckets[index].wrapping_sub(buckets[index - 1]);
@@ -1502,6 +1677,50 @@ mod tests {
         for (fields, expected) in cases {
             assert_eq!(native_histogram(fields), expected, "{fields}");
         }
+    }
+
+    #[test]
+    fn state_keeps_the_buffers() {
+        let input = b"# TYPE h histogram\n\
+            h{a=\"b\"} {count:1,sum:1,bucket:[+Inf:1]} # {x=\"y\"} 1 2\n\
+            h{a=\"c\"} {count:2.5,sum:1,schema:0,zero_threshold:0,zero_count:0.5,positive_spans:[0:1],positive_buckets:[2.0]}\n\
+            h{a=\"d\"} {count:1,sum:1,schema:0,zero_threshold:0,zero_count:0,positive_spans:[0:1],positive_buckets:[1]}\n\
+            # EOF\n";
+        let pending_capacities = |pending: &Pending<'_>| {
+            [
+                pending.entries.capacity(),
+                pending.line_labels.capacity(),
+                pending.text.capacity(),
+                pending.series_bytes.capacity(),
+            ]
+        };
+        let mut parser = OpenMetrics2Parser::new(input);
+        assert_eq!(parser.next_entry(), Ok(Some(Entry::Type)));
+        assert_eq!(parser.next_entry(), Ok(Some(Entry::Series)));
+        parser.skip_composite();
+        let pending = pending_capacities(&parser.pending);
+        assert!(pending.iter().all(|&capacity| capacity > 0), "{pending:?}");
+        let state = parser.into_state();
+        assert_eq!(pending_capacities(&state.pending), pending);
+
+        let mut parser = OpenMetrics2Parser::from_state(input, state);
+        assert_eq!(parser.next_entry(), Ok(Some(Entry::Histogram)));
+        assert_eq!(parser.next_entry(), Ok(Some(Entry::Histogram)));
+        assert_eq!(parser.next_entry(), Ok(None));
+        let mut state = parser.into_state();
+        for capacity in [
+            state.labels.capacity(),
+            state.exemplars.entries.capacity(),
+            state.int_histogram.positive_buckets.capacity(),
+            state.float_histogram.positive_buckets.capacity(),
+        ] {
+            assert!(capacity > 0);
+        }
+        let retained = state.retained_memory_bytes();
+        state.reset();
+        assert_eq!(state.retained_memory_bytes(), retained);
+        let mut parser = OpenMetrics2Parser::from_state(input, state);
+        assert_eq!(parser.next_entry(), Ok(Some(Entry::Type)));
     }
 
     #[test]

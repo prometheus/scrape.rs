@@ -13,10 +13,10 @@
 
 //! Entry loop for delimited protobuf (`FmtProtoDelim`) input.
 //!
-//! The protobuf parser decodes one `MetricFamily` message at a time, so this loop reads the
-//! decoded message directly instead of the byte spans the text loop uses: label strings are
+//! The protobuf parser decodes one `Metric` message at a time, so this loop reads the decoded
+//! metric directly instead of the byte spans the text loop uses: label strings are
 //! interned as they are, without unescaping, and a summary becomes one data point from its
-//! `dto::Summary` instead of being assembled from `_count`, `_sum`, and quantile series.
+//! `Summary` message instead of being assembled from `_count`, `_sum`, and quantile series.
 //!
 //! Every message starts a new OTAP metric row, even when it repeats the name of the message
 //! before it. Go accepts such split families, so unlike the text loop this one never returns
@@ -24,7 +24,7 @@
 
 use std::time::Instant;
 
-use crate::dto;
+use crate::parse::protowire as pb;
 use crate::parse::{Entry, HistogramRef, MetricType, Parser, ProtobufParser, ProtobufParserState};
 use crate::parse::{METRIC_NAME_LABEL, checked_timestamp_millis};
 
@@ -44,7 +44,7 @@ use super::{
 /// Protobuf scratch the decoder keeps across scrapes.
 #[derive(Default)]
 pub(super) struct ProtoScratch {
-    /// Parser state between scrapes, reused for its decoded `MetricFamily` and histogram buffers.
+    /// Parser state between scrapes, reused for its decode and histogram buffers.
     pub(super) state: ProtobufParserState,
     /// `(quantile, value)` pairs of the current summary, sorted before they are appended.
     quantiles: Vec<(f64, f64)>,
@@ -54,10 +54,9 @@ pub(super) struct ProtoScratch {
 
 impl ProtoScratch {
     /// Keeps the scratch of a finished or abandoned parser if it holds more than the scratch
-    /// already kept, like the text parsers' scratch. The last decoded message is dropped first,
-    /// so `retained_memory_bytes` counts everything the decoder keeps.
-    pub(super) fn keep_state(&mut self, mut state: ProtobufParserState) {
-        state.release_decoded();
+    /// already kept, like the text parsers' scratch. The state holds no decoded message, so
+    /// `retained_memory_bytes` counts everything the decoder keeps.
+    pub(super) fn keep_state(&mut self, state: ProtobufParserState) {
         if state.retained_memory_bytes() > self.state.retained_memory_bytes() {
             self.state = state;
         }
@@ -93,7 +92,7 @@ fn start_timestamp_ns(parser: &ProtobufParser<'_>) -> Option<i64> {
 
 #[inline]
 fn sample_timestamp_ns(
-    metric: &dto::Metric,
+    metric: &pb::Metric<'_>,
     default_ts_ns: Option<i64>,
 ) -> Result<Option<i64>, DecodeError> {
     // Go reads a zero timestamp as unset.
@@ -230,18 +229,19 @@ impl ArrowDecoder {
 
     /// Starts a new family for the message the parser just decoded, with all of its metadata.
     fn start_proto_family(&mut self, parser: &ProtobufParser<'_>) {
-        let family = parser.family();
-        let name = family.name.as_bytes();
+        let name = parser.family_name().as_bytes();
+        let (_, help) = parser.help();
+        let (_, unit) = parser.unit();
         let current = &mut self.current_family;
         current.start_new(name, name);
         current.metric_type = parser.metric_type().1;
         current.has_type = true;
-        if !family.help.is_empty() {
-            current.help.extend_from_slice(family.help.as_bytes());
+        if !help.is_empty() {
+            current.help.extend_from_slice(&help);
             current.has_help = true;
         }
-        if !family.unit.is_empty() {
-            current.unit.extend_from_slice(family.unit.as_bytes());
+        if !unit.is_empty() {
+            current.unit.extend_from_slice(unit);
             current.has_unit = true;
         }
     }
@@ -284,8 +284,7 @@ impl ArrowDecoder {
         let is_stale = is_stale_nan(value);
         if let Some(exemplar) = metric
             .counter
-            .as_ref()
-            .and_then(|counter| counter.exemplar.as_ref())
+            .exemplar
             .filter(|_| metric_type == MetricType::Counter && !is_stale)
         {
             push_proto_exemplar(
@@ -297,6 +296,7 @@ impl ArrowDecoder {
                 &self.current_family,
                 dp_id,
                 exemplar,
+                exemplar.labels(&metric.counter_exemplar_labels),
                 default_ts_ns,
             )?;
         }
@@ -341,16 +341,15 @@ impl ArrowDecoder {
             .current_family
             .emit_into_batch(&mut self.metrics, opts)?;
         let ts_ns = sample_timestamp_ns(metric, default_ts_ns)?;
-        let summary = metric.summary.as_ref();
+        let summary = &metric.summary;
         let sum_dp = &mut self.sum_dp;
         if sum_dp.quantile_offsets.is_empty() {
             sum_dp.quantile_offsets.push(0);
         }
         // Like the text loop, a stale marker in the sum or any quantile makes the point stale,
         // with zero count and sum and no quantiles.
-        let is_stale = summary.is_some_and(|s| {
-            is_stale_nan(s.sample_sum) || s.quantile.iter().any(|q| is_stale_nan(q.value))
-        });
+        let is_stale = is_stale_nan(summary.sample_sum)
+            || summary.quantile.iter().any(|q| is_stale_nan(q.value));
         if is_stale {
             sum_dp.base.push_with_flags(
                 parent_id,
@@ -361,14 +360,14 @@ impl ArrowDecoder {
         } else {
             sum_dp.base.push(parent_id, start_ts_ns, ts_ns);
         }
-        // Go reads a missing summary as zero count and sum.
+        // A missing summary decodes to zero count and sum, like Go reads it.
         sum_dp.counts.push(
             dp_index,
-            Some(summary.filter(|_| !is_stale).map_or(0, |s| s.sample_count)),
+            Some(if is_stale { 0 } else { summary.sample_count }),
         );
         sum_dp.sums.push(
             dp_index,
-            Some(summary.filter(|_| !is_stale).map_or(0.0, |s| s.sample_sum)),
+            Some(if is_stale { 0.0 } else { summary.sample_sum }),
         );
 
         // Same as the text loop: finite quantiles only, sorted by quantile.
@@ -376,10 +375,9 @@ impl ArrowDecoder {
         quantiles.clear();
         quantiles.extend(
             summary
-                .filter(|_| !is_stale)
-                .map_or(&[][..], |s| &s.quantile)
+                .quantile
                 .iter()
-                .filter(|q| q.quantile.is_finite())
+                .filter(|q| !is_stale && q.quantile.is_finite())
                 .map(|q| (q.quantile, q.value)),
         );
         if !quantiles.is_sorted_by(|a, b| a.0 <= b.0) {
@@ -492,7 +490,8 @@ impl ArrowDecoder {
         } else {
             base.push(parent_id, start_ts_ns, ts_ns);
         }
-        while let Some(exemplar) = parser.next_histogram_exemplar().filter(|_| !is_stale) {
+        while let Some((exemplar, labels)) = parser.next_histogram_exemplar().filter(|_| !is_stale)
+        {
             push_proto_exemplar(
                 exemplars,
                 exemplar_table,
@@ -502,6 +501,7 @@ impl ArrowDecoder {
                 &self.current_family,
                 dp_id,
                 exemplar,
+                labels,
                 default_ts_ns,
             )?;
         }
@@ -516,30 +516,26 @@ impl ArrowDecoder {
     /// Interns the labels of a protobuf metric into `temp_attrs`, sorted by key ID, with the
     /// same rules as the text loop: empty values are dropped, and `__name__` and duplicate
     /// names are rejected.
-    fn proto_labels_into_temp(&mut self, labels: &[dto::LabelPair]) -> Result<(), DecodeError> {
+    fn proto_labels_into_temp(&mut self, labels: &[(&str, &str)]) -> Result<(), DecodeError> {
         self.temp_attrs.clear();
         let mut prev_key_id = None;
         let mut sorted_by_key_id = true;
         let mut has_empty_value = false;
-        for label in labels {
-            if label.value.is_empty() {
+        for &(name, value) in labels {
+            if value.is_empty() {
                 has_empty_value = true;
                 continue;
             }
             let key_id = Self::intern_key(
                 &mut self.key_interner,
                 &self.current_family,
-                label.name.as_bytes(),
+                name.as_bytes(),
                 true,
                 &mut prev_key_id,
                 &mut sorted_by_key_id,
                 "DpAttrs.key",
             )?;
-            let val_id = Self::intern_val(
-                &mut self.val_interner,
-                label.value.as_bytes(),
-                "DpAttrs.str",
-            )?;
+            let val_id = Self::intern_val(&mut self.val_interner, value.as_bytes(), "DpAttrs.str")?;
             self.temp_attrs.push((key_id, val_id));
         }
         if !sorted_by_key_id {
@@ -564,7 +560,7 @@ impl ArrowDecoder {
 
 /// Saturates instead of wrapping like Go's `UnixMilli`, so the error keeps the overflow's sign.
 #[cold]
-fn exemplar_timestamp_overflow(timestamp: &prost_types::Timestamp) -> DecodeError {
+fn exemplar_timestamp_overflow(timestamp: pb::Timestamp) -> DecodeError {
     DecodeError::TimestampOverflow {
         timestamp_ms: timestamp
             .seconds
@@ -578,17 +574,17 @@ fn exemplar_timestamp_overflow(timestamp: &prost_types::Timestamp) -> DecodeErro
 /// name in `order`, so a long label list takes O(L log L), not O(L^2).
 #[cold]
 fn check_label_names(
-    labels: &[dto::LabelPair],
+    labels: &[(&str, &str)],
     reject_metric_name: bool,
     order: &mut Vec<usize>,
     family: &CurrentFamily,
 ) -> Result<(), DecodeError> {
     order.clear();
     order.extend(0..labels.len());
-    order.sort_unstable_by_key(|&index| labels[index].name.as_str());
+    order.sort_unstable_by_key(|&index| labels[index].0);
     let mut previous = None;
     for &index in order.iter() {
-        let name = labels[index].name.as_str();
+        let name = labels[index].0;
         if (reject_metric_name && name == METRIC_NAME_LABEL) || previous == Some(name) {
             return Err(duplicate_label(family, name));
         }
@@ -616,11 +612,12 @@ fn push_proto_exemplar(
     label_order: &mut Vec<usize>,
     family: &CurrentFamily,
     dp_id: u32,
-    exemplar: &dto::Exemplar,
+    exemplar: pb::Exemplar,
+    labels: &[(&str, &str)],
     default_ts_ns: Option<i64>,
 ) -> Result<(), DecodeError> {
     let ex_id = exemplars.next_id(table)?;
-    let ts_ns = match exemplar.timestamp.as_ref() {
+    let ts_ns = match exemplar.timestamp {
         // Go's `UnixMilli` wraps on overflow; the decoder rejects it like a sample timestamp.
         Some(timestamp) => match checked_timestamp_millis(timestamp) {
             Some(ms) => ms_to_ns(ms)?,
@@ -636,25 +633,24 @@ fn push_proto_exemplar(
     let attr_start = exemplars.attrs.len();
     let mut prev_key_id = None;
     let mut sorted_by_key_id = true;
-    for label in &exemplar.label {
-        if label.value.is_empty() {
+    for &(name, value) in labels {
+        if value.is_empty() {
             has_empty_value = true;
             continue;
         }
-        let value = label.value.as_bytes();
-        let parsed = match label.name.as_str() {
+        let parsed = match name {
             "span_id" => {
                 if std::mem::replace(&mut seen_span_id, true) {
-                    return Err(duplicate_label(family, &label.name));
+                    return Err(duplicate_label(family, name));
                 }
-                span_id = parse_hex_array::<8>(value);
+                span_id = parse_hex_array::<8>(value.as_bytes());
                 span_id.is_some()
             }
             "trace_id" => {
                 if std::mem::replace(&mut seen_trace_id, true) {
-                    return Err(duplicate_label(family, &label.name));
+                    return Err(duplicate_label(family, name));
                 }
-                trace_id = parse_hex_array::<16>(value);
+                trace_id = parse_hex_array::<16>(value.as_bytes());
                 trace_id.is_some()
             }
             _ => false,
@@ -665,14 +661,13 @@ fn push_proto_exemplar(
         let key_id = ArrowDecoder::intern_key(
             key_interner,
             family,
-            label.name.as_bytes(),
+            name.as_bytes(),
             false,
             &mut prev_key_id,
             &mut sorted_by_key_id,
             "ExemplarAttrs.key",
         )?;
-        let val_id =
-            ArrowDecoder::intern_val(val_interner, label.value.as_bytes(), "ExemplarAttrs.str")?;
+        let val_id = ArrowDecoder::intern_val(val_interner, value.as_bytes(), "ExemplarAttrs.str")?;
         exemplars.attrs.push(ex_id, key_id, val_id);
     }
     if !sorted_by_key_id {
@@ -684,7 +679,7 @@ fn push_proto_exemplar(
     }
     if has_empty_value {
         // Exemplar labels may be named `__name__`, as the interned ones above.
-        check_label_names(&exemplar.label, false, label_order, family)?;
+        check_label_names(labels, false, label_order, family)?;
     }
     exemplars.push_row(dp_id, ts_ns, exemplar.value, span_id, trace_id);
     Ok(())

@@ -1149,7 +1149,7 @@ impl ScrapeConfig {
         warnings
     }
 
-    /// Converts this parsed [`ScrapeConfig`] into a runtime [`crate::scrape::ScrapeConfig`] for [`crate::scrape::Scraper`].
+    /// Converts this parsed [`ScrapeConfig`] into a runtime [`crate::scrape::ScrapeConfig`] for [`crate::scrape::ScrapeManager`].
     ///
     /// A `body_size_limit` of `0`, which is also what an unset `body_size_limit` becomes, means
     /// unlimited, like in Prometheus, so neither the body nor the gunzipped body is bounded.

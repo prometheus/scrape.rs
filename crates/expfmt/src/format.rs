@@ -872,9 +872,8 @@ pub struct ResolvedScrapeFormat {
 /// on formats that negotiate one (text `1.0.0`, OpenMetrics `1.0.0`+), see
 /// `with_declared_escaping`.
 ///
-/// Resolving an OpenMetrics 2.0 or protobuf format authorizes *negotiation*, not decoding: those
-/// layers land in Phase 3, so `arrow::ArrowDecoder` still rejects the resolved format with
-/// `DecodeError::UnsupportedFormat`.
+/// `arrow::ArrowDecoder` decodes a resolved OpenMetrics 2.0 format and a resolved protobuf
+/// format.
 ///
 /// `fallback_protocol` resolves blank, unparsable, unsupported, and OpenMetrics 2.0-without-flag
 /// content types to the protocol's own format and returns the problem as a
@@ -1099,7 +1098,7 @@ pub fn negotiate_accept(
     Format::new(format!("{}{default_suffix}", Format::TEXT))
 }
 
-fn is_open_metrics_20_version(v: &str) -> bool {
+pub(crate) fn is_open_metrics_20_version(v: &str) -> bool {
     v == OPEN_METRICS_VERSION_2_0_0 || v == OPEN_METRICS_VERSION_2_0_0_RC
 }
 
