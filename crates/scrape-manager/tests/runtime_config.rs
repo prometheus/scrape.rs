@@ -784,9 +784,11 @@ impl SlowFile {
             let seen = observed.load(std::sync::atomic::Ordering::SeqCst);
             let Self { path, mut writer } = self;
             writer.write_all(b"token").expect("write token");
-            // Closing the last writer ends the readers that wait for end of file.
-            drop(writer);
+            // Unlink while the descriptor is still open, so a reader that arrives late fails with
+            // `NotFound` instead of blocking on a pipe that no writer can reach any more. Closing
+            // the last writer afterwards ends the readers that wait for end of file.
             let _ = std::fs::remove_file(&path);
+            drop(writer);
             seen
         })
     }
@@ -801,6 +803,22 @@ impl SlowFile {
             .with_scheduling(scheduling)
             .with_http_client_config(http)
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn released_slow_file_cannot_block_a_late_reader() {
+    let file = SlowFile::new("late-reader");
+    let path = file.path.clone();
+    file.release_after(
+        Duration::ZERO,
+        std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    )
+    .join()
+    .expect("writer thread");
+
+    let err = std::fs::File::open(&path).expect_err("the path is gone, so opening cannot block");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
 }
 
 #[cfg(unix)]
