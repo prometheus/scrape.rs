@@ -210,6 +210,7 @@ fn rejects_invalid_metadata_and_duplicate_labels() {
         b"m{a=\"\",a=\"\"} 1\n",
         b"m{a=\"1\",a=\"\"} 1\n",
         b"m{a=\"\",a=\"1\"} 1\n",
+        b"m{a=\"\",b=\"1\",a=\"2\"} 1\n",
         b"m{\"a\\nb\"=\"\",\"a\nb\"=\"1\"} 1\n",
         b"m{__name__=\"override\"} 1\n",
         b"m{__name__=\"\"} 1\n",
@@ -262,6 +263,41 @@ fn rejects_invalid_metadata_and_duplicate_labels() {
             .column_by_name("start_time_unix_nano")
             .is_none()
     );
+}
+
+#[test]
+fn dropped_series_and_exemplars_check_label_names() {
+    let mut dec = ArrowDecoder::new();
+    let drop_opts = DecodeOptions::new().with_untyped_policy(UntypedPolicy::Drop);
+    for payload in [
+        b"m{b=\"1\",a=\"2\",b=\"3\"} 1\n" as &[u8],
+        b"m{a=\"1\",__name__=\"m\"} 1\n",
+    ] {
+        let err = dec.decode(payload, &Format::TEXT, &drop_opts).unwrap_err();
+        assert!(matches!(err, DecodeError::DuplicateLabel { .. }), "{err:?}");
+    }
+    let dropped = dec.decode(b"m{b=\"1\",a=\"2\"} 1\n", &Format::TEXT, &drop_opts);
+    assert!(dropped.unwrap().is_empty());
+
+    let opts = DecodeOptions::default();
+    let exemplar = |labels: &str| format!("# TYPE c counter\nc_total 1 # {{{labels}}} 1\n# EOF\n");
+    let err = dec
+        .decode(
+            exemplar("a=\"\",b=\"1\",a=\"2\"").as_bytes(),
+            &Format::OPEN_METRICS_1_0_0,
+            &opts,
+        )
+        .unwrap_err();
+    assert!(matches!(err, DecodeError::DuplicateLabel { .. }), "{err:?}");
+    // Exemplars may have a `__name__` label, with or without a value.
+    for labels in ["__name__=\"x\",a=\"\"", "__name__=\"\",a=\"1\""] {
+        let records = dec.decode(
+            exemplar(labels).as_bytes(),
+            &Format::OPEN_METRICS_1_0_0,
+            &opts,
+        );
+        assert_eq!(records.unwrap().num_data_points(), 1, "{labels}");
+    }
 }
 
 #[test]
@@ -508,6 +544,67 @@ fn decode_stream_splits_mid_family_preserves_metadata_and_handles_edges() {
         Some(Err(DecodeError::UnsupportedFormat(_)))
     ));
     assert!(bad_fmt.next().is_none());
+}
+
+#[test]
+fn decodes_prometheus_text_1_0_0_with_utf8_names() {
+    // Prometheus UTF-8 text (`text/plain; version=1.0.0`) is decoded by the same parser as
+    // `0.0.4`; only the name quoting rules differ, so both formats must dispatch here.
+    let payload = concat!(
+        "# TYPE \"http.requests.total\" counter\n",
+        "{\"http.requests.total\",\"method\"=\"GET\"} 2\n",
+        "{\"http.requests.total\",\"method\"=\"POST\"} 3\n",
+    );
+
+    let mut dec = ArrowDecoder::new();
+    let opts = DecodeOptions::default();
+    for format in [
+        Format::TEXT_1_0_0,
+        Format::from("text/plain; version=1.0.0; escaping=allow-utf-8"),
+    ] {
+        let records = dec.decode(payload.as_bytes(), &format, &opts).unwrap();
+        assert_eq!(records.num_metrics(), 1, "format={format}");
+        assert_eq!(records.num_data_points(), 2, "format={format}");
+
+        let metrics = records.univariate_metrics().unwrap();
+        let names = metrics
+            .column_by_name("name")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(names.value(0), "http.requests.total", "format={format}");
+    }
+
+    // Resolving a format only authorizes negotiation; formats without a decoder still report
+    // `UnsupportedFormat`, which OpenMetrics 2.0 does until its parser lands.
+    let mut dec = ArrowDecoder::new();
+    for format in [Format::OPEN_METRICS_2_0_0, Format::OPEN_METRICS_2_0_0_RC] {
+        assert!(
+            matches!(
+                dec.decode(payload.as_bytes(), &format, &opts),
+                Err(DecodeError::UnsupportedFormat(_))
+            ),
+            "format={format}"
+        );
+    }
+
+    // Protobuf is dispatched only when the `dto` feature supplies its parser, so negotiating it
+    // gets as far as rejecting this text payload as malformed protobuf; without `dto` it is
+    // still an unsupported format.
+    let proto = dec.decode(payload.as_bytes(), &Format::PROTO_DELIM, &opts);
+    #[cfg(feature = "dto")]
+    assert!(
+        matches!(proto, Err(DecodeError::InvalidProtobuf(_))),
+        "format={}, got {proto:?}",
+        Format::PROTO_DELIM
+    );
+    #[cfg(not(feature = "dto"))]
+    assert!(
+        matches!(proto, Err(DecodeError::UnsupportedFormat(_))),
+        "format={}, got {proto:?}",
+        Format::PROTO_DELIM
+    );
 }
 
 #[test]

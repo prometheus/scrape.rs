@@ -17,7 +17,8 @@
 //! [`SchedulingMode`]:
 //! - [`SchedulingMode::Sequential`]: scrapes one target at a time with a single reusable HTTP body
 //!   buffer and a single decoder, using either a job-wide tick ([`SequentialSchedule::CycleTick`])
-//!   or deterministic per-target FNV-1a phase offsets ([`SequentialSchedule::Jittered`]).
+//!   or deterministic wall-clock-anchored per-target FNV-1a phase offsets
+//!   ([`SequentialSchedule::Jittered`]).
 //! - [`SchedulingMode::Concurrent`]: schedules every target on its own deterministic jittered
 //!   interval (`hash(target) % scrape_interval`) while decoupling in-flight HTTP header concurrency
 //!   (`max_in_flight`) from pooled response body buffers (`max_buffered_bodies`) and pooled

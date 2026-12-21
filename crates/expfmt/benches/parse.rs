@@ -11,7 +11,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! OpenMetrics 1.0 and 2.0 parser benchmarks; each op reads every sample like Go's scrape loop.
+//! Prometheus text 0.0.4 and OpenMetrics 1.0/2.0 parser benchmarks; each op reads every sample
+//! like Go's scrape loop.
 //! Recommended CLI invocation:
 //! ```sh
 //! cargo bench -p prometheus-expfmt --features __bench --bench parse -- -bench '^BenchmarkParse' -benchtime 1s -count 6 -cpu 2 -benchmem | tee ${bench}.txt
@@ -23,7 +24,7 @@ use std::path::Path;
 
 use benchfmt::{CountingAlloc, Suite};
 use prometheus_expfmt::__bench::{
-    Entry, LabelsBuffer, OpenMetrics2Parser, OpenMetricsParser, Parser,
+    Entry, LabelsBuffer, OpenMetrics2Parser, OpenMetricsParser, Parser, PromParser,
 };
 
 #[global_allocator]
@@ -72,6 +73,20 @@ fn main() {
                 }
             });
         }
+    }
+
+    for case in ["alltypes.237mfs", "alltypes.237mfs.nometa"] {
+        let input: &'static [u8] = fs::read(root.join(format!("{case}.prom.txt")))
+            .unwrap()
+            .leak();
+        suite = suite.bench(format!("Parse/case={case}/format=prom"), move |b| {
+            let mut labels = LabelsBuffer::new();
+            b.set_bytes(input.len() as u64);
+            b.report_allocs();
+            while b.keep_running() {
+                read_all(PromParser::new(black_box(input)), &mut labels);
+            }
+        });
     }
 
     suite.run();
