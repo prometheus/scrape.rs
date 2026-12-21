@@ -147,6 +147,8 @@ jobs:
         run: cargo check --workspace --all-targets --no-default-features
       - name: Pin Arrow 60.2.0 in Cargo.lock
         run: mise run arrow-pin 60.2.0
+      - name: Check that Cargo.lock is on Arrow 60.2.0
+        run: mise run arrow-check 60.2.0
       - name: Check MSRV with Arrow 60.2.0 (all features)
         run: cargo check --workspace --all-targets --all-features --locked
 

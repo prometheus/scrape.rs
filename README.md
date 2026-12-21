@@ -60,7 +60,18 @@ Run the workspace unit and fixture test suite:
 mise run test
 ```
 
-The crates accept Arrow 59 and 60 (`>=59, <61`). Cargo prefers the newest match on a fresh resolve or `cargo update`, so a dependent project that uses Arrow 59 elsewhere must pin its Arrow crates to `59.x` in its own lockfile, for example with `cargo update -p arrow-array --precise 59.3.2` and the same for `arrow-buffer`, `arrow-data`, and `arrow-schema`. `Cargo.lock` here stays on Arrow 59. To test against Arrow 60 the way CI does, rewrite the lockfile, run the checks, and then restore it with `git checkout Cargo.lock`:
+The crates accept Arrow 59 and 60 (`>=59, <61`). Cargo prefers the newest match on a fresh resolve or `cargo update`, so a dependent project that uses Arrow 59 elsewhere ends up with both versions in its lockfile unless it pins its Arrow crates to `59.x`. To pin them:
+
+1. Move `arrow-array` down. Name the 60.x version you want to replace, because the lockfile holds both 59 and 60 and an unqualified `-p` is ambiguous:
+
+   ```sh
+   cargo update -p arrow-array@60.2.0 --precise 59.3.2
+   ```
+
+2. Run `cargo tree` and look for `arrow-buffer`, `arrow-data`, or `arrow-schema` still on 60.x. The first update often moves them too.
+3. For each one that remains, repeat the command with its crate name and the version `cargo tree` shows.
+
+`Cargo.lock` here stays on Arrow 59. To test against Arrow 60 the way CI does, rewrite the lockfile, run the checks, and then restore it with `git checkout Cargo.lock`:
 
 ```sh
 mise run arrow-pin 60.2.0
