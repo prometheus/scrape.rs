@@ -13,6 +13,7 @@
 
 use std::future::Future;
 use std::io::{self, BufRead, Read};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::bufread::GzDecoder;
@@ -39,6 +40,9 @@ pub enum ScrapeError {
     /// Transport or request construction failure from `reqwest` (with any URL password stripped).
     #[error("HTTP scrape request failed: {0}")]
     Http(#[source] reqwest::Error),
+    /// Reading a credentials or header file referenced by the HTTP client config failed.
+    #[error("failed to read HTTP client config file: {0}")]
+    Io(#[source] io::Error),
     /// Target returned a non-200 HTTP status code.
     #[error("target returned non-200 HTTP status {status}")]
     UnexpectedStatus {
@@ -76,7 +80,8 @@ impl From<HttpConfigError> for ScrapeError {
     fn from(err: HttpConfigError) -> Self {
         match err {
             HttpConfigError::Http(err) => Self::from(err),
-            other => Self::InvalidConfig(other.to_string()),
+            HttpConfigError::Io(err) => Self::Io(err),
+            HttpConfigError::InvalidConfig(msg) => Self::InvalidConfig(msg),
         }
     }
 }
@@ -209,12 +214,23 @@ pub struct ReqwestFetcher {
     scrape_timeout: Duration,
     enable_compression: bool,
     max_body_bytes: usize,
-    http_client_config: HttpClientConfig,
+    request_options: Option<RequestOptions>,
+}
+
+/// Authentication and custom headers from [`ScrapeConfig::http_client_config`], validated once
+/// at construction and applied to every request.
+#[derive(Clone, Debug)]
+struct RequestOptions {
+    config: Arc<HttpClientConfig>,
+    reads_files: bool,
 }
 
 impl ReqwestFetcher {
     /// Builds a new [`ReqwestFetcher`] whose `reqwest::Client` comes from
     /// [`ScrapeConfig::http_client_config`].
+    ///
+    /// The client ignores the `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` environment variables
+    /// unless `proxy_from_environment` is enabled on `http_client_config`, like Prometheus.
     ///
     /// # Errors
     ///
@@ -234,12 +250,14 @@ impl ReqwestFetcher {
     /// `.no_brotli()`, `.no_zstd()`, `.no_deflate()`) so [`ReqwestFetcher`] can enforce
     /// [`ScrapeConfig::max_body_bytes`] and measure [`FetchedScrape::wire_bytes`] directly.
     ///
+    /// Authentication and custom headers from [`ScrapeConfig::http_client_config`] are still
+    /// applied to every request. Its TLS, proxy, redirect and HTTP/2 settings are ignored, because
+    /// they belong to the client, so configure them on `client`.
+    ///
     /// # Errors
     ///
-    /// Returns [`ScrapeError::InvalidConfig`] if `config` fails validation.
-    ///
-    /// Authentication and custom headers from [`ScrapeConfig::http_client_config`] are still
-    /// applied to every request.
+    /// Returns [`ScrapeError::InvalidConfig`] if `config` fails validation, including when its
+    /// `http_client_config` uses an option that is unsupported at runtime (such as `oauth2`).
     pub fn with_client(
         client: reqwest::Client,
         config: &ScrapeConfig,
@@ -262,8 +280,32 @@ impl ReqwestFetcher {
             scrape_timeout: config.scrape_timeout,
             enable_compression: config.enable_compression,
             max_body_bytes: config.effective_max_body_bytes(),
-            http_client_config: config.http_client_config.clone(),
+            request_options: config.http_client_config.has_request_options().then(|| {
+                RequestOptions {
+                    reads_files: config.http_client_config.reads_files_per_request(),
+                    config: Arc::new(config.http_client_config.clone()),
+                }
+            }),
         })
+    }
+
+    /// Adds authentication and custom headers to `req`, reading credential and header files on
+    /// the blocking pool so a slow filesystem cannot stall the single task that polls all scrapes.
+    async fn apply_http_config(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder, ScrapeError> {
+        let Some(options) = &self.request_options else {
+            return Ok(req);
+        };
+        if !options.reads_files {
+            return Ok(options.config.apply_to_request_validated(req)?);
+        }
+        let config = Arc::clone(&options.config);
+        tokio::task::spawn_blocking(move || config.apply_to_request_validated(req))
+            .await
+            .map_err(|err| ScrapeError::Io(io::Error::other(err)))?
+            .map_err(ScrapeError::from)
     }
 }
 
@@ -289,14 +331,17 @@ impl TargetFetcher for ReqwestFetcher {
             .header(ACCEPT_ENCODING, accept_encoding)
             .header(SCRAPE_TIMEOUT_HEADER, self.timeout_header.clone())
             .header(USER_AGENT, self.user_agent.clone());
-        let req = self.http_client_config.apply_to_request(req)?;
 
         // NOTE: Do not lease a `PooledBodyBuffer` while awaiting response headers. Slow targets
         // that stall on TCP connect or server-side metric collection hold zero payload memory.
-        let mut response = tokio::time::timeout(timeout, req.send())
-            .await
-            .map_err(|_| ScrapeError::TimedOut { timeout })?
-            .map_err(|err| map_reqwest_error(err, timeout))?;
+        let mut response = tokio::time::timeout_at(started + timeout, async {
+            let req = self.apply_http_config(req).await?;
+            req.send()
+                .await
+                .map_err(|err| map_reqwest_error(err, timeout))
+        })
+        .await
+        .map_err(|_| ScrapeError::TimedOut { timeout })??;
 
         let status = response.status();
         if status != reqwest::StatusCode::OK {
@@ -612,6 +657,19 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn http_config_errors_keep_their_kind() {
+        let io_err = io::Error::from(io::ErrorKind::NotFound);
+        assert!(matches!(
+            ScrapeError::from(HttpConfigError::Io(io_err)),
+            ScrapeError::Io(err) if err.kind() == io::ErrorKind::NotFound
+        ));
+        assert!(matches!(
+            ScrapeError::from(HttpConfigError::InvalidConfig("bad".to_owned())),
+            ScrapeError::InvalidConfig(msg) if msg == "bad"
+        ));
+    }
 
     #[test]
     fn timeout_header_formatting_matches_prometheus() {

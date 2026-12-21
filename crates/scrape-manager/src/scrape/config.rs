@@ -256,6 +256,10 @@ impl SchedulingMode {
 }
 
 /// Configuration for [`crate::scrape::ReqwestFetcher`] and scrape pool scheduling.
+///
+/// [`Self::track_timestamps_staleness`] is forwarded to the decoder, which only uses it together
+/// with a `StalenessTracker`, and [`ScrapeManager`](crate::scrape::ScrapeManager) does not create
+/// one yet.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ScrapeConfig {
@@ -289,8 +293,15 @@ pub struct ScrapeConfig {
     /// `User-Agent` header value sent on HTTP scrape requests.
     pub user_agent: String,
     /// Track staleness of series that expose explicit timestamps.
+    ///
+    /// With the `arrow` feature, enabled when either this or
+    /// `decode_options.track_timestamps_staleness` is set.
     pub track_timestamps_staleness: bool,
     /// HTTP client settings (TLS, proxy, redirects, authentication and custom headers).
+    ///
+    /// [`crate::scrape::ReqwestFetcher::new`] builds its client from all of them, and
+    /// [`crate::scrape::ReqwestFetcher::with_client`] only applies authentication and custom
+    /// headers.
     pub http_client_config: HttpClientConfig,
     /// Cooperative per-step parsing budget when the `arrow` feature is enabled.
     #[cfg(feature = "arrow")]
@@ -458,13 +469,25 @@ impl ScrapeConfig {
         self
     }
 
+    /// Returns [`ScrapeConfig::decode_options`] with `track_timestamps_staleness` enabled when
+    /// either that option or [`ScrapeConfig::track_timestamps_staleness`] is set, so a caller who
+    /// enabled it through [`ScrapeConfig::with_decode_options`] is not overridden.
+    #[cfg(feature = "arrow")]
+    #[must_use]
+    pub(crate) const fn effective_decode_options(&self) -> DecodeOptions {
+        self.decode_options.with_track_timestamps_staleness(
+            self.decode_options.track_timestamps_staleness || self.track_timestamps_staleness,
+        )
+    }
+
     /// Validates interval, timeout, and pool invariants.
     ///
     /// # Errors
     ///
     /// Returns [`ScrapeError::InvalidConfig`] if `job_name` is empty, `scrape_interval` or
-    /// `scrape_timeout` is zero, `scrape_timeout > scrape_interval`, or a concurrent pool size
-    /// exceeds `max_in_flight`.
+    /// `scrape_timeout` is zero, `scrape_timeout > scrape_interval`, a concurrent pool size
+    /// exceeds `max_in_flight`, or `http_client_config` is invalid or uses an option that is
+    /// unsupported at runtime (see [`HttpClientConfig::validate_runtime`]).
     pub fn validate(&self) -> Result<(), ScrapeError> {
         if self.job_name.trim().is_empty() {
             return Err(ScrapeError::InvalidConfig(
@@ -522,6 +545,7 @@ impl ScrapeConfig {
                 )));
             }
         }
+        self.http_client_config.validate_runtime()?;
         Ok(())
     }
 
@@ -599,6 +623,42 @@ mod tests {
                 matches!(cfg.validate(), Err(ScrapeError::InvalidConfig(_))),
                 "case {idx} unexpectedly passed validate: {cfg:?}"
             );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_unsupported_http_client_config() {
+        let oauth2: HttpClientConfig = serde_yaml::from_str(
+            "oauth2: {client_id: id, client_secret: s, token_url: 'http://localhost/token'}\n",
+        )
+        .expect("parse");
+        let cfg = ScrapeConfig::new("job").with_http_client_config(oauth2);
+        assert!(matches!(
+            cfg.validate(),
+            Err(ScrapeError::InvalidConfig(msg)) if msg.contains("oauth2")
+        ));
+    }
+
+    #[cfg(feature = "arrow")]
+    #[test]
+    fn effective_decode_options_combine_both_staleness_switches() {
+        for (top_level, in_options, expected) in [
+            (false, false, false),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            let cfg = ScrapeConfig::new("job")
+                .with_track_timestamps_staleness(top_level)
+                .with_decode_options(
+                    DecodeOptions::new().with_track_timestamps_staleness(in_options),
+                );
+            assert_eq!(
+                cfg.effective_decode_options().track_timestamps_staleness,
+                expected,
+                "top_level={top_level} in_options={in_options}"
+            );
+            assert_eq!(cfg.decode_options.track_timestamps_staleness, in_options);
         }
     }
 }

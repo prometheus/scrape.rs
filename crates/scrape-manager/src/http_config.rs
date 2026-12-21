@@ -1282,6 +1282,81 @@ impl HttpClientConfig {
         Ok(self.client_builder()?.build()?)
     }
 
+    /// Validates everything that [`Self::build_client`] and [`Self::apply_to_request`] would
+    /// reject without touching the filesystem or the network.
+    ///
+    /// Besides the field checks of [`Self::validate`], this rejects options that are parsed but
+    /// unsupported at runtime (`oauth2` and `*_ref` secrets) and inline header names, header
+    /// values, `bearer_token` and `authorization` credentials that are not valid HTTP header
+    /// bytes, for example a YAML block scalar with a trailing newline. Credentials and header
+    /// values that come from files are only checked when they are read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpConfigError::InvalidConfig`] describing the first problem found.
+    pub fn validate_runtime(&self) -> Result<(), HttpConfigError> {
+        self.validate_fields()
+            .map_err(HttpConfigError::InvalidConfig)?;
+        self.check_unsupported_runtime_auth()?;
+
+        if let Some(auth) = &self.authorization
+            && auth.credentials_file.is_empty()
+        {
+            sensitive_header_value(&auth.resolve_header_value()?)?;
+        } else if !self.bearer_token.is_empty() {
+            sensitive_header_value(&format!("Bearer {}", self.bearer_token.as_str()))?;
+        }
+        if let Some(headers) = &self.http_headers {
+            for (name, header) in &headers.headers {
+                HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
+                    HttpConfigError::InvalidConfig(format!(
+                        "invalid HTTP header name {name:?}: {e}"
+                    ))
+                })?;
+                for v in &header.values {
+                    HeaderValue::from_str(v).map_err(|e| {
+                        HttpConfigError::InvalidConfig(format!(
+                            "invalid HTTP header value for {name:?}: {e}"
+                        ))
+                    })?;
+                }
+                for v in &header.secrets {
+                    sensitive_header_value(v.as_str())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reports whether [`Self::apply_to_request`] would add any header.
+    pub(crate) fn has_request_options(&self) -> bool {
+        self.basic_auth.is_some()
+            || self.authorization.is_some()
+            || !self.bearer_token.is_empty()
+            || !self.bearer_token_file.is_empty()
+            || self
+                .http_headers
+                .as_ref()
+                .is_some_and(|h| !h.headers.is_empty())
+    }
+
+    /// Reports whether [`Self::apply_to_request`] reads a file on every call.
+    pub(crate) fn reads_files_per_request(&self) -> bool {
+        !self.bearer_token_file.is_empty()
+            || self
+                .basic_auth
+                .as_ref()
+                .is_some_and(|b| !b.username_file.is_empty() || !b.password_file.is_empty())
+            || self
+                .authorization
+                .as_ref()
+                .is_some_and(|a| !a.credentials_file.is_empty())
+            || self
+                .http_headers
+                .as_ref()
+                .is_some_and(|h| h.headers.values().any(|h| !h.files.is_empty()))
+    }
+
     /// Applies authentication (`basic_auth`, `authorization`, `bearer_token`, `bearer_token_file`)
     /// and custom `http_headers` to an outgoing [`reqwest::RequestBuilder`].
     ///
@@ -1299,7 +1374,14 @@ impl HttpClientConfig {
         if let Some(headers) = &self.http_headers {
             headers.validate().map_err(HttpConfigError::InvalidConfig)?;
         }
+        self.apply_to_request_validated(req)
+    }
 
+    /// [`Self::apply_to_request`] for callers that already ran [`Self::validate_runtime`].
+    pub(crate) fn apply_to_request_validated(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder, HttpConfigError> {
         let (client, built_res) = req.build_split();
         let built = built_res?;
         let has_authorization = built.headers().contains_key(AUTHORIZATION);
@@ -1970,5 +2052,78 @@ impl<'de> Deserialize<'de> for ByteSize {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let s = deserialize_string_or_scalar(deserializer)?;
         Self::parse(&s).map_err(de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+
+    fn parse(yaml: &str) -> HttpClientConfig {
+        serde_yaml::from_str(yaml).expect("parse http client config")
+    }
+
+    #[test]
+    fn request_options_report_each_source() {
+        let none = HttpClientConfig::default();
+        assert!(!none.has_request_options());
+        assert!(!none.reads_files_per_request());
+
+        let empty_headers = parse("http_headers: {}\n");
+        assert!(!empty_headers.has_request_options());
+
+        // (yaml, reads a file on every request)
+        let cases = [
+            ("basic_auth: {username: u, password: p}\n", false),
+            ("basic_auth: {username_file: /u, password: p}\n", true),
+            ("basic_auth: {username: u, password_file: /p}\n", true),
+            ("authorization: {credentials: c}\n", false),
+            ("authorization: {credentials_file: /c}\n", true),
+            ("bearer_token: t\n", false),
+            ("bearer_token_file: /t\n", true),
+            ("http_headers: {X-A: {values: [v]}}\n", false),
+            ("http_headers: {X-A: {secrets: [v]}}\n", false),
+            ("http_headers: {X-A: {files: [/h]}}\n", true),
+        ];
+        for (yaml, reads_files) in cases {
+            let cfg = parse(yaml);
+            assert!(cfg.has_request_options(), "{yaml}");
+            assert_eq!(cfg.reads_files_per_request(), reads_files, "{yaml}");
+        }
+    }
+
+    #[test]
+    fn validate_runtime_rejects_unusable_runtime_options() {
+        assert!(HttpClientConfig::default().validate_runtime().is_ok());
+        assert!(
+            parse("authorization: {credentials: c}\nhttp_headers: {X-A: {values: [v], secrets: [s]}}\n")
+                .validate_runtime()
+                .is_ok()
+        );
+        assert!(
+            parse("authorization: {credentials_file: /not/read/at/validation}\n")
+                .validate_runtime()
+                .is_ok()
+        );
+
+        let invalid = [
+            "oauth2: {client_id: id, client_secret: s, token_url: 'http://localhost/token'}\n",
+            "basic_auth: {username: u, password_ref: r}\n",
+            "authorization: {credentials_ref: r}\n",
+            "bearer_token: t\nbearer_token_file: /t\n",
+            "authorization: {credentials: \"c\\n\"}\n",
+            "bearer_token: \"t\\n\"\n",
+            "http_headers: {\"bad name\": {values: [v]}}\n",
+            "http_headers: {X-A: {values: [\"a\\nb\"]}}\n",
+            "http_headers: {X-A: {secrets: [\"a\\nb\"]}}\n",
+            "http_headers: {Authorization: {values: [v]}}\n",
+        ];
+        for yaml in invalid {
+            let err = parse(yaml).validate_runtime().expect_err(yaml);
+            assert!(
+                matches!(err, HttpConfigError::InvalidConfig(_)),
+                "{yaml}: {err:?}"
+            );
+        }
     }
 }

@@ -506,7 +506,7 @@ impl<F: TargetFetcher> ScrapeManager<F> {
         // https://github.com/prometheus/scrape.rs/issues/33.
         let decode_opts = self
             .config
-            .decode_options
+            .effective_decode_options()
             .with_timestamp_ms(scrape_timestamp_ms)
             .with_max_data_points_per_batch(chunk_limit);
 
