@@ -168,6 +168,31 @@ async fn a_job_whose_providers_report_nothing_still_gets_an_entry() {
     assert_eq!(sources(merged, "busy_job"), ["g"]);
 }
 
+/// A successful pass counts as a change even when it carries no groups, so a job whose only
+/// provider finds nothing still gets its empty entry.
+#[tokio::test(start_paused = true)]
+async fn a_pass_without_groups_alone_triggers_an_update() {
+    let mut manager = DiscoveryManager::new().with_update_interval(Duration::from_millis(100));
+    manager.add_provider(
+        "empty",
+        ["quiet_job"],
+        Duration::from_secs(60),
+        StaticDiscoverer::new(vec![vec![]]),
+    );
+
+    let sink = Collector::new(1);
+    // `run` never returns if the pass is ignored, so bound it to fail instead of hanging.
+    tokio::time::timeout(Duration::from_secs(10), manager.run(&sink))
+        .await
+        .expect("an empty pass must reach the sink");
+
+    let updates = sink.updates.borrow();
+    assert_eq!(
+        updates[0],
+        BTreeMap::from([("quiet_job".to_owned(), vec![])])
+    );
+}
+
 /// The single address a job's `source` currently resolves to.
 fn address(merged: &BTreeMap<String, Vec<TargetGroup>>, job: &str, source: &str) -> String {
     let group = merged[job]

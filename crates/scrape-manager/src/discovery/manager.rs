@@ -324,11 +324,13 @@ impl DiscoveryManager {
 
         loop {
             let send_due = tokio::select! {
-                // Biased so a pass that is already done is merged before the send it belongs in,
-                // instead of landing in the one after it half the time. A provider yields at most
-                // once per `refresh_interval`, which `add_provider` keeps at 100ms or more, so
-                // this cannot starve the send arm.
+                // Biased with the timer first so busy providers cannot starve the send. Draining
+                // `drivers` can use up Tokio's cooperative budget, which makes the timer report
+                // `Pending` too even when it is overdue. Polled first, the timer gets a fresh
+                // budget every time the task is polled. Passes are still merged as they finish
+                // until the send is due; one that finishes later goes out with the next send.
                 biased;
+                () = tokio::time::sleep_until(next_send) => true,
                 Some((idx, pass)) = drivers.next() => {
                     if let Some(groups) = take_groups(&names, sink, idx, pass) {
                         update_group(&mut targets[idx], groups);
@@ -336,7 +338,6 @@ impl DiscoveryManager {
                     }
                     false
                 }
-                () = tokio::time::sleep_until(next_send) => true,
             };
             if !send_due {
                 continue;
@@ -527,6 +528,8 @@ mod tests {
     use std::borrow::Borrow;
     use std::cell::RefCell;
     use std::sync::{Arc, Mutex};
+
+    use futures_util::FutureExt;
 
     use super::*;
     use crate::discovery::{ADDRESS_LABEL, RefreshFuture};
@@ -1626,6 +1629,63 @@ mod tests {
             manager.staged[0]["g1"].targets[0][ADDRESS_LABEL],
             (PASSES - 1).to_string(),
             "the latest pass must win"
+        );
+    }
+
+    /// A provider whose passes block the thread for `work` instead of awaiting, then stop after
+    /// `left` passes.
+    struct Blocking {
+        work: Duration,
+        left: usize,
+    }
+
+    impl Discoverer for Blocking {
+        fn refresh(&mut self) -> RefreshFuture<'_> {
+            if self.left == 0 {
+                return Box::pin(std::future::pending());
+            }
+            self.left -= 1;
+            // The first poll of `advance` moves the paused clock before it yields, so polling it
+            // once passes time without giving control back to the runtime.
+            let _ = tokio::time::advance(self.work).now_or_never();
+            Box::pin(std::future::ready(Ok(vec![group("g", &["1"])])))
+        }
+    }
+
+    /// Providers that always have a pass ready must not hold back a send that is due.
+    ///
+    /// One round of passes takes 400ms of blocking work against a 100ms refresh interval, so some
+    /// provider is always due. There are more providers than the 128 operations Tokio lets a task
+    /// do per poll, so draining them never leaves budget to poll the send timer after them.
+    #[tokio::test(start_paused = true)]
+    async fn busy_providers_do_not_starve_a_due_send() {
+        const PROVIDERS: usize = 400;
+        const ROUNDS: usize = 20;
+        const WORK: Duration = Duration::from_millis(1);
+
+        let mut manager = DiscoveryManager::new().with_update_interval(Duration::from_millis(100));
+        for i in 0..PROVIDERS {
+            manager.add_provider(
+                format!("p{i}"),
+                ["job"],
+                Duration::from_millis(100),
+                Box::new(Blocking {
+                    work: WORK,
+                    left: ROUNDS,
+                }),
+            );
+        }
+
+        let sink = Recorder::new(1);
+        let started = Instant::now();
+        manager.run(&sink).await;
+
+        // Due at 100ms. The slack covers the passes one poll can run before the timer is polled
+        // again, far below the 8s all the scripted passes take.
+        let sent_after = sink.times.borrow()[0] - started;
+        assert!(
+            sent_after < Duration::from_millis(500),
+            "the send due at 100ms went out after {sent_after:?}"
         );
     }
 
