@@ -1092,13 +1092,12 @@ impl ScrapeConfig {
         Ok(())
     }
 
-    /// Returns a warning for selected settings that are explicitly set to a value that
-    /// [`Self::to_runtime_scrape_config`] does not support. These are the classic histogram
-    /// options and a fixed list of other options, see [`RuntimeConfigWarning`].
+    /// Returns a warning for each classic histogram option that is set to a value that the
+    /// runtime does not support, because classic histograms are always converted to NHCB.
     ///
-    /// An empty list does not mean that the conversion preserves every configured behavior. Other
-    /// settings, such as the sample and label limits or relabeling, are not carried over and not
-    /// reported.
+    /// Settings that the runtime config has no field for yet, such as the sample and label limits
+    /// or relabeling, are not reported. An empty list does not mean that the conversion preserves
+    /// every configured behavior.
     #[must_use]
     pub fn runtime_config_warnings(&self) -> Vec<RuntimeConfigWarning> {
         let job_name = &self.job_name;
@@ -1115,37 +1114,6 @@ impl ScrapeConfig {
                 },
             );
         }
-        let ignored = [
-            (
-                "native_histogram_bucket_limit",
-                self.native_histogram_bucket_limit != 0,
-            ),
-            (
-                "native_histogram_min_bucket_factor",
-                self.native_histogram_min_bucket_factor != 0.0,
-            ),
-            (
-                "metric_name_validation_scheme",
-                self.metric_name_validation_scheme == Some(ValidationScheme::Legacy),
-            ),
-            ("target_limit", self.target_limit != 0),
-            (
-                "extra_scrape_metrics",
-                self.extra_scrape_metrics == Some(true),
-            ),
-            (
-                "scrape_failure_log_file",
-                !self.scrape_failure_log_file.is_empty(),
-            ),
-        ];
-        for (option, is_set) in ignored {
-            if is_set {
-                warnings.push(RuntimeConfigWarning::IgnoredOption {
-                    job_name: job_name.clone(),
-                    option,
-                });
-            }
-        }
         warnings
     }
 
@@ -1158,7 +1126,8 @@ impl ScrapeConfig {
     /// `body_size_limit`, `track_timestamps_staleness`, the HTTP client config, the escaping scheme,
     /// and whether `scrape_protocols` include OpenMetrics. Everything else, such as the sample and
     /// label limits, `honor_labels`, `honor_timestamps`, and relabeling, is not carried over until
-    /// it is enforced. [`Self::runtime_config_warnings`] reports only some of those settings.
+    /// it is enforced. [`Self::runtime_config_warnings`] reports only the classic histogram
+    /// options.
     pub fn to_runtime_scrape_config(&self) -> crate::scrape::ScrapeConfig {
         let mut cfg = crate::scrape::ScrapeConfig::new(self.job_name.clone());
         if !self.scrape_interval.is_zero() {
@@ -1191,8 +1160,8 @@ impl ScrapeConfig {
     }
 }
 
-/// A parsed [`ScrapeConfig`] setting that [`ScrapeConfig::to_runtime_scrape_config`] ignores or
-/// overrides, returned by [`ScrapeConfig::runtime_config_warnings`].
+/// A classic histogram setting that [`ScrapeConfig::to_runtime_scrape_config`] does not support,
+/// returned by [`ScrapeConfig::runtime_config_warnings`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RuntimeConfigWarning {
@@ -1208,13 +1177,6 @@ pub enum RuntimeConfigWarning {
         /// Job the setting belongs to.
         job_name: String,
     },
-    /// The runtime config has no counterpart for this non-default setting, so it is ignored.
-    IgnoredOption {
-        /// Job the setting belongs to.
-        job_name: String,
-        /// Name of the ignored YAML option.
-        option: &'static str,
-    },
 }
 
 impl fmt::Display for RuntimeConfigWarning {
@@ -1228,12 +1190,6 @@ impl fmt::Display for RuntimeConfigWarning {
                 f,
                 "scrape config {job_name:?}: convert_classic_histograms_to_nhcb cannot be disabled, ignoring"
             ),
-            Self::IgnoredOption { job_name, option } => {
-                write!(
-                    f,
-                    "scrape config {job_name:?}: {option} is not supported, ignoring"
-                )
-            }
         }
     }
 }

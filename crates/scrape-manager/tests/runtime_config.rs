@@ -186,13 +186,6 @@ fn warnings_of(job_yaml: &str) -> Vec<RuntimeConfigWarning> {
     load_job(&yaml, "w").runtime_config_warnings()
 }
 
-fn ignored(option: &'static str) -> RuntimeConfigWarning {
-    RuntimeConfigWarning::IgnoredOption {
-        job_name: "w".to_owned(),
-        option,
-    }
-}
-
 #[test]
 fn runtime_config_warnings_report_only_unsupported_values() {
     assert!(
@@ -216,38 +209,16 @@ fn runtime_config_warnings_report_only_unsupported_values() {
         ]
     );
 
-    let cases = [
-        (
-            "    native_histogram_bucket_limit: 100\n",
-            "native_histogram_bucket_limit",
-        ),
-        (
-            "    native_histogram_min_bucket_factor: 1.1\n",
-            "native_histogram_min_bucket_factor",
-        ),
-        (
-            "    metric_name_validation_scheme: legacy\n",
-            "metric_name_validation_scheme",
-        ),
-        ("    target_limit: 10\n", "target_limit"),
-        ("    extra_scrape_metrics: true\n", "extra_scrape_metrics"),
-        (
-            "    scrape_failure_log_file: /tmp/failures.log\n",
-            "scrape_failure_log_file",
-        ),
-    ];
-    for (yaml, option) in cases {
-        assert_eq!(warnings_of(yaml), [ignored(option)], "{option}");
-    }
+    // Settings without a runtime field are not reported.
     assert!(
-        warnings_of("    extra_scrape_metrics: false\n    metric_name_validation_scheme: utf8\n")
+        warnings_of("    sample_limit: 10\n    target_limit: 10\n    extra_scrape_metrics: true\n")
             .is_empty()
     );
 }
 
 #[test]
 fn runtime_config_warnings_follow_global_defaults() {
-    let yaml = "global:\n  always_scrape_classic_histograms: true\n  convert_classic_histograms_to_nhcb: false\n  extra_scrape_metrics: true\nscrape_configs:\n  - job_name: inherits\n  - job_name: overrides\n    always_scrape_classic_histograms: false\n    convert_classic_histograms_to_nhcb: true\n    extra_scrape_metrics: false\n";
+    let yaml = "global:\n  always_scrape_classic_histograms: true\n  convert_classic_histograms_to_nhcb: false\nscrape_configs:\n  - job_name: inherits\n  - job_name: overrides\n    always_scrape_classic_histograms: false\n    convert_classic_histograms_to_nhcb: true\n";
     assert_eq!(
         load_job(yaml, "inherits").runtime_config_warnings(),
         [
@@ -256,10 +227,6 @@ fn runtime_config_warnings_follow_global_defaults() {
             },
             RuntimeConfigWarning::ConvertClassicHistogramsToNhcbDisabled {
                 job_name: "inherits".to_owned()
-            },
-            RuntimeConfigWarning::IgnoredOption {
-                job_name: "inherits".to_owned(),
-                option: "extra_scrape_metrics"
             },
         ]
     );
@@ -271,7 +238,7 @@ fn runtime_config_warnings_follow_global_defaults() {
 }
 
 #[test]
-fn runtime_config_warnings_display_names_the_job_and_option() {
+fn runtime_config_warnings_display_names_the_job_and_setting() {
     let messages: Vec<String> = [
         RuntimeConfigWarning::AlwaysScrapeClassicHistograms {
             job_name: "j".to_owned(),
@@ -279,7 +246,6 @@ fn runtime_config_warnings_display_names_the_job_and_option() {
         RuntimeConfigWarning::ConvertClassicHistogramsToNhcbDisabled {
             job_name: "j".to_owned(),
         },
-        ignored("target_limit"),
     ]
     .iter()
     .map(ToString::to_string)
@@ -289,7 +255,6 @@ fn runtime_config_warnings_display_names_the_job_and_option() {
         [
             "scrape config \"j\": always_scrape_classic_histograms is not supported, ignoring",
             "scrape config \"j\": convert_classic_histograms_to_nhcb cannot be disabled, ignoring",
-            "scrape config \"w\": target_limit is not supported, ignoring",
         ]
     );
 }
