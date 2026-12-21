@@ -53,7 +53,7 @@ usage = 'arg "<cargo_args>" var=#true required=#false help="Extra arguments for 
 run = 'eval "set -- ${usage_cargo_args:-}"; mbx clippy --locked --all-targets --no-default-features "$@" -- -D warnings'
 
 # No other build enables arrow without dto, since otap-compat turns on dto, so
-# code that only protobuf uses could leave dead code warnings in that build.
+# code that only dto builds use could leave dead code warnings in that build.
 [tasks.lint-arrow-no-dto]
 description = "Check prometheus-expfmt with Clippy, arrow feature without dto"
 run = "mbx clippy --locked -p prometheus-expfmt --all-targets --no-default-features --features arrow -- -D warnings"

@@ -32,7 +32,6 @@ use super::staleness::is_stale_nan;
 
 /// Go's `histogram.CustomBucketsSchema`, the schema of a native histogram with custom buckets
 /// (NHCB).
-#[cfg_attr(not(feature = "dto"), allow(dead_code))]
 pub(super) const CUSTOM_BUCKETS_SCHEMA: i32 = -53;
 
 /// Go's `histogram.ExponentialSchemaMin` and `histogram.ExponentialSchemaMax`.
@@ -76,7 +75,6 @@ pub(super) struct NativeView<'h> {
     pub(super) zero_count: u64,
     /// `true` if the zero count as sent is not 0. A float zero count below 1 or NaN converts
     /// to a `zero_count` of 0, but Go still rejects it on custom buckets.
-    #[cfg_attr(not(feature = "dto"), allow(dead_code))]
     pub(super) has_zero_count: bool,
     /// `true` for a float histogram, which is only validated and then dropped.
     pub(super) is_float: bool,
@@ -261,7 +259,6 @@ pub(super) fn invalid_histogram(family: &CurrentFamily, reason: String) -> Decod
 ///
 /// `dp_index` is the row of the data point, whose base columns the caller appends. The caller
 /// drops float histograms.
-#[cfg_attr(not(feature = "dto"), allow(dead_code))]
 pub(super) fn push_custom_buckets(
     dp: &mut HistogramDpTable,
     dp_index: usize,
@@ -321,7 +318,6 @@ pub(super) fn push_custom_buckets(
 
 /// The custom-bucket checks of Go's `Validate`, except the per-bucket checks that
 /// [`walk_buckets`] does.
-#[cfg_attr(not(feature = "dto"), allow(dead_code))]
 fn check_custom_buckets(histogram: &NativeView<'_>) -> Result<(), String> {
     check_custom_bounds(histogram.custom_values, histogram.positive_spans)?;
     if histogram.has_zero_count {
@@ -357,7 +353,6 @@ fn exponential_index_range(schema: i32) -> (i64, i64) {
 /// Go's `FloatHistogram.Validate` for a float histogram, which the caller then drops: the
 /// custom-bucket checks for NHCB or no custom bounds for an exponential schema, then valid
 /// spans and no negative buckets. Like Go, it does not check the count against the buckets.
-#[cfg_attr(not(feature = "dto"), allow(dead_code))]
 pub(super) fn check_float_histogram(histogram: &NativeView<'_>) -> Result<(), String> {
     debug_assert!(histogram.is_float);
     if histogram.schema == CUSTOM_BUCKETS_SCHEMA {
@@ -590,7 +585,6 @@ fn push_dense_side(
 
 /// Go's `checkHistogramCustomBounds`, without the span and bucket count check that
 /// [`walk_buckets`] does.
-#[cfg_attr(not(feature = "dto"), allow(dead_code))]
 fn check_custom_bounds(bounds: &[f64], spans: &[Span]) -> Result<(), String> {
     let mut previous = f64::NEG_INFINITY;
     for (i, &bound) in bounds.iter().enumerate() {
