@@ -33,7 +33,7 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Default cap on `Vec<u8>` capacity retained in [`crate::scrape::BodyBufferPool`] (`4 MiB`).
 pub const DEFAULT_MAX_RETAINED_BODY_BYTES: usize = 4 * 1024 * 1024;
 
-/// Default cap on scratch capacity retained per idle decoder in [`crate::scrape::DecoderPool`] (`4 MiB`).
+/// Default cap on scratch capacity retained per idle decoder in `DecoderPool` (`4 MiB`).
 pub const DEFAULT_MAX_RETAINED_DECODER_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default maximum data points per emitted Arrow chunk (`2,048`).
@@ -280,7 +280,7 @@ pub struct ScrapeConfig {
     pub max_body_bytes: usize,
     /// Maximum capacity in bytes retained per idle `Vec<u8>` in [`crate::scrape::BodyBufferPool`].
     pub max_retained_body_bytes: usize,
-    /// Maximum scratch capacity in bytes retained per idle decoder in [`crate::scrape::DecoderPool`]
+    /// Maximum scratch capacity in bytes retained per idle decoder in `DecoderPool`
     /// (`0` drops idle decoders after every scrape).
     pub max_retained_decoder_bytes: usize,
     /// Maximum data points emitted per decoded Arrow chunk (`0` decodes each scrape as one batch).

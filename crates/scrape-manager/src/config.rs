@@ -1091,7 +1091,7 @@ impl ScrapeConfig {
         Ok(())
     }
 
-    /// Converts this parsed [`ScrapeConfig`] into a runtime [`crate::scrape::ScrapeConfig`] for [`crate::scrape::Scraper`].
+    /// Converts this parsed [`ScrapeConfig`] into a runtime [`crate::scrape::ScrapeConfig`] for [`crate::scrape::ScrapeManager`].
     pub fn to_runtime_scrape_config(&self) -> crate::scrape::ScrapeConfig {
         let mut cfg = crate::scrape::ScrapeConfig::new(self.job_name.clone());
         if !self.scrape_interval.is_zero() {

@@ -162,7 +162,7 @@ pub fn format_scrape_timeout_seconds(timeout: Duration) -> String {
     format!("{secs}.{frac}")
 }
 
-/// Resolves a response `Content-Type` header into an [`expfmt::format::Format`], falling back to
+/// Resolves a response `Content-Type` header into a [`Format`], falling back to
 /// Prometheus classic text (`text/plain; version=0.0.4; charset=utf-8`) when `Content-Type` is
 /// omitted or unrecognized, and supplying `charset=utf-8` when omitted on OpenMetrics 1.0/0.0.1.
 #[must_use]
