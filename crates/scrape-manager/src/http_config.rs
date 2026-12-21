@@ -1285,14 +1285,19 @@ impl HttpClientConfig {
         Ok(self.client_builder()?.build()?)
     }
 
-    /// Validates everything that [`Self::build_client`] and [`Self::apply_to_request`] would
-    /// reject without touching the filesystem or the network.
+    /// Validates the static settings that [`Self::apply_to_request`] relies on, without touching
+    /// the filesystem or the network.
     ///
     /// Besides the field checks of [`Self::validate`], this rejects options that are parsed but
     /// unsupported at runtime (`oauth2` and `*_ref` secrets) and inline header names, header
     /// values, `bearer_token` and `authorization` credentials that are not valid HTTP header
     /// bytes, for example a YAML block scalar with a trailing newline. Credentials and header
     /// values that come from files are only checked when they are read.
+    ///
+    /// This is not a check of everything that [`Self::build_client`] rejects. Building the client
+    /// still fails for settings that need the TLS and proxy code, such as
+    /// `tls_config.server_name`, unreadable or invalid TLS files, and `proxy_connect_header` with
+    /// `proxy_from_environment`.
     ///
     /// # Errors
     ///
