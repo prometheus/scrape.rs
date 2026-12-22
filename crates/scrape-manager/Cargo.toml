@@ -13,8 +13,6 @@ exclude = [
     "benches/**",
     "tests/**",
 ]
-# Kept unpublished while initial service discovery, HTTP config, and scrape pool modules land.
-publish = false
 
 [features]
 default = ["arrow", "rustls-aws-lc-rs"]
