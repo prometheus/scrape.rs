@@ -207,6 +207,11 @@ impl ReqwestFetcher {
     /// # Errors
     ///
     /// Returns [`ScrapeError`] if `config` fails validation or the HTTP client cannot be built.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `rustls-aws-lc-rs` feature is disabled (and nothing else enables
+    /// `reqwest/rustls`) and no process-wide `rustls::crypto::CryptoProvider` has been installed.
     pub fn new(config: &ScrapeConfig) -> Result<Self, ScrapeError> {
         config.validate()?;
         // Disable automatic `reqwest` response decompression even if downstream crates enable

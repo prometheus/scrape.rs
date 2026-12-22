@@ -1198,6 +1198,10 @@ impl HttpClientConfig {
     /// and [`crate::scrape::ReqwestFetcher::with_client`], `rustls` is explicitly selected, and no
     /// client-level request timeout is configured so callers can apply per-request timeouts or
     /// layer additional builder options (such as `pool_idle_timeout` or `connect_timeout`).
+    ///
+    /// When the `rustls-aws-lc-rs` crate feature is disabled (and nothing else enables
+    /// `reqwest/rustls`), calling `.build()` on the returned builder panics unless a process-wide
+    /// `rustls::crypto::CryptoProvider` has been installed.
     pub fn client_builder(&self) -> Result<reqwest::ClientBuilder, HttpConfigError> {
         self.validate_fields()
             .map_err(HttpConfigError::InvalidConfig)?;
@@ -1278,6 +1282,11 @@ impl HttpClientConfig {
     }
 
     /// Builds a [`reqwest::Client`] from [`Self::client_builder`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `rustls-aws-lc-rs` feature is disabled (and nothing else enables
+    /// `reqwest/rustls`) and no process-wide `rustls::crypto::CryptoProvider` has been installed.
     pub fn build_client(&self) -> Result<reqwest::Client, HttpConfigError> {
         Ok(self.client_builder()?.build()?)
     }

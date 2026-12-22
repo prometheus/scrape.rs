@@ -225,6 +225,11 @@ impl ScrapeManager<ReqwestFetcher> {
     /// # Errors
     ///
     /// Returns [`ScrapeError`] if `config` fails validation or the HTTP client cannot be built.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `rustls-aws-lc-rs` feature is disabled (and nothing else enables
+    /// `reqwest/rustls`) and no process-wide `rustls::crypto::CryptoProvider` has been installed.
     pub fn with_reqwest(config: ScrapeConfig) -> Result<Self, ScrapeError> {
         let fetcher = ReqwestFetcher::new(&config)?;
         Self::new(config, fetcher)
