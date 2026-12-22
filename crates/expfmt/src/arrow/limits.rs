@@ -25,8 +25,9 @@ use crate::parse::unescape_bytes_into;
 /// A series fails when it has more labels than `label_limit`, counting `__name__`, or when a
 /// label name or value is longer in bytes than its length limit. The labels are the ones Go's
 /// parser returns for the series: `__name__` is the series name (such as `foo_bucket`), classic
-/// histogram and summary series carry their `le` or `quantile` label, and labels with empty
-/// values are left out, as Prometheus drops them.
+/// histogram and summary series carry their `le` or `quantile` label, a text `le` on a histogram
+/// or `quantile` on a summary is normalized like Go's, so `le="1"` counts as `1.0`, and labels
+/// with empty values are left out, as Prometheus drops them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LabelLimits {
@@ -129,6 +130,9 @@ impl LabelLimits {
         injected: Option<(&str, &str)>,
         scratch: &mut Vec<u8>,
     ) -> Result<(), LabelLimitError> {
+        // Go drops an empty bound, such as the one of `quantile:[:1.0]`, with the other empty
+        // labels before it checks the limits.
+        let injected = injected.filter(|(_, value)| !value.is_empty());
         let (name_limit, value_limit) = self.length_limits();
         let count = 1 + scan.count + usize::from(injected.is_some());
         let mut exceeded = scan.exceeded
@@ -139,7 +143,7 @@ impl LabelLimits {
             exceeded |= name.len() > name_limit || value.len() > value_limit;
         }
         if exceeded {
-            return Err(self.first_violation(metric, labels, injected, scratch));
+            return Err(self.first_violation(metric, labels, count, injected, scratch));
         }
         Ok(())
     }
@@ -157,16 +161,27 @@ impl LabelLimits {
     }
 
     /// Go's `verifyLabelLimits` over the sorted label set: the label count first, then the name
-    /// and the value of each label in order.
+    /// and the value of each label in order. `count` is the number of labels, `__name__`
+    /// included, so a series over `label_limit` fails without copying its labels.
     #[cold]
     fn first_violation<'l>(
         &self,
         metric: Text<'_>,
         labels: impl Iterator<Item = (Text<'l>, Text<'l>)>,
+        count: usize,
         injected: Option<(&str, &str)>,
         scratch: &mut Vec<u8>,
     ) -> LabelLimitError {
         let metric = metric.to_string(scratch);
+        if let Some(limit) = self.label_limit
+            && count > limit.get()
+        {
+            return LabelLimitError::LabelLimit {
+                metric,
+                labels: count,
+                limit: limit.get(),
+            };
+        }
         let mut lset = vec![(METRIC_NAME.to_owned(), metric.clone())];
         lset.extend(
             labels
@@ -176,16 +191,8 @@ impl LabelLimits {
         if let Some((name, value)) = injected {
             lset.push((name.to_owned(), value.to_owned()));
         }
-        lset.sort_unstable();
-        if let Some(limit) = self.label_limit
-            && lset.len() > limit.get()
-        {
-            return LabelLimitError::LabelLimit {
-                metric,
-                labels: lset.len(),
-                limit: limit.get(),
-            };
-        }
+        // Like Go's sort by name, which keeps labels with the same name in input order.
+        lset.sort_by(|a, b| a.0.cmp(&b.0));
         for (label, value) in lset {
             if let Some(limit) = self.label_name_length_limit
                 && label.len() > limit.get()

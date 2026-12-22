@@ -139,6 +139,22 @@ fn label_limits_report_the_first_violation_in_go_order() {
                 "label_value_length_limit exceeded (metric: m, label name: a, value: \"long_value\", length: 10, limit: 5)",
             ),
         ),
+        // A label's name is checked before its value.
+        (
+            r#"m{aaaaaaaaa="long_value"} 0"#,
+            limits(0, 8, 5),
+            Some(
+                "label_name_length_limit exceeded (metric: m, label name: aaaaaaaaa, length: 9, limit: 8)",
+            ),
+        ),
+        // Labels with the same name keep their input order, as Go sorts by name only.
+        (
+            r#"m{a="zzzzzzzzz",a="123456789"} 0"#,
+            limits(0, 0, 8),
+            Some(
+                "label_value_length_limit exceeded (metric: m, label name: a, value: \"zzzzzzzzz\", length: 9, limit: 8)",
+            ),
+        ),
         // A count at the limit is within it, so a length is reported.
         (
             r#"m{a="long_value"} 0"#,
@@ -343,6 +359,10 @@ fn label_limits_check_each_flat_series_of_an_openmetrics_2_composite() {
         )
     );
     assert_eq!(om2(summary, limits(2, 8, 11)), None);
+    // Go drops an empty bound with the other empty labels, so the quantile series has only
+    // `__name__`.
+    let empty_bound = "# TYPE s summary\ns {count:1,sum:1,quantile:[:1.0]}\n# EOF\n";
+    assert_eq!(om2(empty_bound, limits(1, 0, 0)), None);
 }
 
 #[test]
@@ -356,7 +376,7 @@ fn label_limits_check_openmetrics_2_native_histograms() {
 }
 
 #[test]
-fn label_limits_stop_a_stream_and_count_a_replayed_series_once() {
+fn label_limits_stop_a_stream() {
     let mut input = String::from("# TYPE g gauge\n");
     for i in 0..10 {
         input.push_str(&format!("g{{i=\"{i}\"}} {i}\n"));
@@ -389,6 +409,60 @@ fn label_limits_stop_a_stream_and_count_a_replayed_series_once() {
         "{err}"
     );
     assert!(batches >= 9, "{batches} batches before the error");
+}
+
+/// Streams `input` one entry per step and returns the decode result, the `samples_scraped`
+/// count, and whether a series was replayed after a chunk split.
+fn stream_samples(
+    input: &[u8],
+    format: &Format,
+    opts: &DecodeOptions,
+) -> (Result<(), DecodeError>, u64, bool) {
+    let mut dec = ArrowDecoder::new();
+    let mut cursor = dec.start_decode_stream(format, opts).unwrap();
+    let budget = DecodeBudget::default().with_max_entries(1);
+    let mut replayed = false;
+    loop {
+        let step = dec.step_decode(&mut cursor, input, budget);
+        replayed |= cursor.pending_series;
+        match step {
+            Ok(DecodeStep::Done) => return (Ok(()), cursor.samples_scraped(), replayed),
+            Ok(DecodeStep::Pending | DecodeStep::Batch(_)) => {}
+            Err(err) => return (Err(err), cursor.samples_scraped(), replayed),
+        }
+    }
+}
+
+// A series that starts a new chunk is read again in the next step. It is checked and counted
+// once.
+#[test]
+fn label_limits_check_a_replayed_text_series_once() {
+    // The gauge after the assembled histogram flushes it and is replayed.
+    let input = "# TYPE h histogram\nh_bucket{le=\"1\"} 1\nh_bucket{le=\"+Inf\"} 1\nh_sum 1\nh_count 1\n\
+        # TYPE g gauge\ng{a=\"1\"} 1\n";
+    let opts = DecodeOptions::new()
+        .with_max_data_points_per_batch(1)
+        .with_label_limits(limits(3, 0, 0));
+    let (result, samples, replayed) = stream_samples(input.as_bytes(), &Format::TEXT, &opts);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(replayed);
+    assert_eq!(samples, 5);
+    // The replayed gauge still fails on its first read.
+    let opts = opts.with_label_limits(limits(1, 0, 0));
+    let input = "# TYPE g gauge\ng 1\ng2{a=\"1\"} 1\n";
+    let (result, samples, _) = stream_samples(input.as_bytes(), &Format::TEXT, &opts);
+    assert!(
+        matches!(
+            result,
+            Err(DecodeError::LabelLimit(LabelLimitError::LabelLimit {
+                labels: 2,
+                limit: 1,
+                ..
+            }))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(samples, 2);
 }
 
 /// One composite line with many labels and many buckets is checked in O(labels + buckets).
@@ -509,6 +583,17 @@ mod protobuf {
                 "label_value_length_limit exceeded (metric: h, label name: quantile, value: \"0.123456789\", length: 11, limit: 10)"
             )
         );
+        // Without quantiles Go returns only `h_count` and `h_sum`, and `h_count` comes first.
+        assert_eq!(
+            decode(dto::MetricType::Summary, summary(&[]), limits(0, 0, 6)).as_deref(),
+            Some(
+                "label_value_length_limit exceeded (metric: h_count, label name: __name__, value: \"h_count\", length: 7, limit: 6)"
+            )
+        );
+        assert_eq!(
+            decode(dto::MetricType::Summary, summary(&[]), limits(2, 0, 7)),
+            None
+        );
         // Go formats the quantile with `FormatOpenMetricsFloat`, so 1.5e-07 is 7 bytes long.
         assert_eq!(
             decode(
@@ -542,6 +627,25 @@ mod protobuf {
                 limits(0, 0, 8)
             ),
             None
+        );
+        // A bucket after `+Inf` is not a series in Go.
+        assert_eq!(
+            decode(
+                dto::MetricType::Histogram,
+                classic(&[1.0, f64::INFINITY, 123.456789]),
+                limits(0, 0, 8)
+            ),
+            None
+        );
+        // A classic gauge histogram has the same series.
+        assert_eq!(
+            decode(
+                dto::MetricType::GaugeHistogram,
+                classic(&[1.0]),
+                limits(2, 0, 0)
+            )
+            .as_deref(),
+            Some("label_limit exceeded (metric: h_bucket, number of labels: 3, limit: 2)")
         );
         // Every bucket up to `+Inf` is checked.
         assert_eq!(
@@ -593,6 +697,36 @@ mod protobuf {
             decode(dto::MetricType::Histogram, native, limits(1, 0, 0)).as_deref(),
             Some("label_limit exceeded (metric: h, number of labels: 2, limit: 1)")
         );
+    }
+
+    // A metric that starts a new chunk is read again in the next step. It is checked and
+    // counted once.
+    #[test]
+    fn label_limits_check_a_replayed_protobuf_series_once() {
+        let families = MAX_METRICS_PER_BATCH + 1;
+        let mut input = Vec::new();
+        for i in 0..families {
+            dto::MetricFamily {
+                name: format!("m{i}"),
+                help: String::new(),
+                r#type: dto::MetricType::Gauge as i32,
+                metric: vec![dto::Metric {
+                    gauge: Some(dto::Gauge { value: 1.0 }),
+                    ..dto::Metric::default()
+                }],
+                unit: String::new(),
+            }
+            .encode_length_delimited(&mut input)
+            .unwrap();
+        }
+        // The chunk splits at `MAX_METRICS_PER_BATCH` metrics, not at a data point count.
+        let opts = DecodeOptions::new()
+            .with_max_data_points_per_batch(usize::MAX)
+            .with_label_limits(limits(1, 0, 0));
+        let (result, samples, replayed) = stream_samples(&input, &Format::PROTO_DELIM, &opts);
+        assert!(result.is_ok(), "{result:?}");
+        assert!(replayed);
+        assert_eq!(samples, families as u64);
     }
 
     #[test]

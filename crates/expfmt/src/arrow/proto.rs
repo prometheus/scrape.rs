@@ -539,9 +539,10 @@ impl ArrowDecoder {
         // A summary or classic histogram has one series per quantile or bucket, all with the
         // metric's labels, so the labels are read once.
         let scan = limits.scan(labels.clone(), scratch);
+        name.clear();
+        name.extend_from_slice(family.as_bytes());
         parser.try_for_each_go_series(|suffix, injected| {
-            name.clear();
-            name.extend_from_slice(family.as_bytes());
+            name.truncate(family.len());
             name.extend_from_slice(suffix.as_bytes());
             limits.check_scanned(Text::plain(name), labels.clone(), scan, injected, scratch)
         })?;
