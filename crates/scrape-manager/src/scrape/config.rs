@@ -289,8 +289,9 @@ pub struct ScrapeConfig {
     pub user_agent: String,
     /// Maximum samples per scrape, counted like Prometheus `sample_limit` (`None` disables it).
     ///
-    /// A scrape with more samples fails with [`ScrapeError::SampleLimitExceeded`] and
-    /// `up == false`. It applies to Arrow scrapes only, because raw scrapes are not decoded.
+    /// A scrape with more samples fails with `ScrapeError::SampleLimitExceeded` and
+    /// `up == false`. It applies to Arrow scrapes only (the `arrow` feature), because raw scrapes
+    /// are not decoded.
     pub sample_limit: Option<NonZeroU64>,
     /// Cooperative per-step parsing budget when the `arrow` feature is enabled.
     #[cfg(feature = "arrow")]
