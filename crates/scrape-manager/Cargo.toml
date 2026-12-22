@@ -21,11 +21,14 @@ arrow = ["prometheus-expfmt/arrow"]
 # TLS crypto-provider neutral: TLS stays enabled via reqwest/rustls-no-provider, and callers must
 # install a process-wide `rustls::crypto::CryptoProvider` before building an HTTP client.
 rustls-aws-lc-rs = ["reqwest/rustls"]
+# Registers Prometheus-compatible scrape and discovery metrics on a `prometheus-client` registry.
+metrics = ["dep:prometheus-client"]
 
 [dependencies]
 base64 = { workspace = true }
 flate2 = { workspace = true }
 futures-util = { workspace = true }
+prometheus-client = { workspace = true, optional = true }
 prometheus-expfmt = { workspace = true }
 prometheus-relabel = { workspace = true }
 regex = { workspace = true }
@@ -39,10 +42,15 @@ url = { workspace = true }
 
 [dev-dependencies]
 benchfmt = { workspace = true }
+prometheus-client = { workspace = true, features = ["prometheus_protobuf", "protobuf-protox"] }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tokio-rustls = { workspace = true }
+
+[[test]]
+name = "metrics"
+required-features = ["metrics"]
 
 [[bench]]
 name = "discovery_dns"

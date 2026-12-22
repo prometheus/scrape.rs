@@ -37,3 +37,17 @@ prometheus-scrape-manager = { git = "https://github.com/prometheus/scrape.rs", d
 When `rustls-aws-lc-rs` is disabled, install a process-wide `rustls::crypto::CryptoProvider` before any `reqwest::Client` is built. That includes `HttpClientConfig::build_client`, `HttpClientConfig::client_builder().build()`, `ReqwestFetcher::new`, `ScrapeManager::with_reqwest`, `Scraper::from_config` (for a config with at least one scrape job), and `KubernetesPodDiscovery` (for in-cluster discovery, the client is built on the first `refresh()`).
 
 Part of the [`prometheus/scrape.rs`](https://github.com/prometheus/scrape.rs) workspace.
+
+## Self-monitoring metrics
+
+The optional `metrics` feature registers Prometheus's own scrape and service discovery metrics, such as `prometheus_target_interval_length_histogram_seconds` and `prometheus_sd_discovered_targets`, on a [`prometheus-client`](https://github.com/prometheus/client_rust) registry. Histograms carry native buckets, which the registry exposes through `prometheus-client`'s `prometheus_protobuf` encoder. See [Self-monitoring metrics](../../specs/SPEC.md#self-monitoring-metrics) for the full list and how it differs from Prometheus.
+
+```rust,ignore
+let mut registry = prometheus_client::registry::Registry::default();
+let scrape_metrics = ScrapeMetrics::register(&mut registry);
+let refresh_metrics = RefreshMetrics::register(&mut registry);
+let sd_metrics = DiscoveryMetrics::register(&mut registry, "scrape", refresh_metrics);
+
+let scrape = ScrapeManager::with_reqwest(config)?.with_metrics(&scrape_metrics);
+let discovery = DiscoveryManager::new().with_metrics(sd_metrics);
+```

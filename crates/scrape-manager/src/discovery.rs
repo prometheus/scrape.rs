@@ -18,6 +18,7 @@ mod discoverer;
 pub mod dns;
 pub mod kubernetes;
 mod manager;
+mod metrics;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -30,6 +31,8 @@ pub use kubernetes::{
     KubernetesRole, KubernetesSdConfig, KubernetesSelectorConfig,
 };
 pub use manager::{DEFAULT_UPDATE_INTERVAL, DiscoveryManager, DiscoverySink};
+#[cfg(feature = "metrics")]
+pub use metrics::{DiscoveryMetrics, RefreshMetrics};
 pub use prometheus_relabel::{ADDRESS_LABEL, LabelSet, ValidationScheme};
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};

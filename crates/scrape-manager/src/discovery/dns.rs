@@ -524,6 +524,10 @@ impl Discoverer for DnsDiscovery {
     fn refresh(&mut self) -> RefreshFuture<'_> {
         Box::pin(DnsDiscovery::refresh(self))
     }
+
+    fn mechanism(&self) -> &'static str {
+        "dns"
+    }
 }
 
 /// Converts a slice of resolved [`DnsRecord`]s for `name` into a Prometheus [`TargetGroup`],
@@ -1070,6 +1074,16 @@ fn decode_dns_name_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mechanism_matches_prometheus() {
+        let sd = DnsDiscovery::new(DnsSdConfig {
+            names: vec!["example.com".to_owned()],
+            ..DnsSdConfig::default()
+        })
+        .unwrap();
+        assert_eq!(Discoverer::mechanism(&sd), "dns");
+    }
 
     #[test]
     fn decode_dns_response_compression_pointers_and_rdata_bounds() {

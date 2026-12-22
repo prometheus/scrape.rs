@@ -71,4 +71,8 @@ pub trait Discoverer {
     /// Takes `&mut self` so implementations can track the sources they reported last and
     /// synthesize removals, as described in the trait's update contract.
     fn refresh(&mut self) -> RefreshFuture<'_>;
+
+    /// Names the discovery mechanism, such as `dns` or `kubernetes`, matching the `Mech` that
+    /// Prometheus passes to `refresh.NewDiscovery`. It labels the refresh metrics of the provider.
+    fn mechanism(&self) -> &'static str;
 }
