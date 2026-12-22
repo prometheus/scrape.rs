@@ -107,6 +107,8 @@ struct TargetSlot {
     seen_epoch: u64,
     in_flight: bool,
     removed: bool,
+    /// When the last scrape of this target was popped, for the interval length histogram.
+    last_started: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -137,6 +139,8 @@ pub(crate) struct DueTarget {
     pub(crate) slot_id: usize,
     pub(crate) generation: u64,
     pub(crate) target: Arc<ScrapeTarget>,
+    /// Time since the previous scrape of this target was popped, `None` on its first scrape.
+    pub(crate) since_last_start: Option<Duration>,
 }
 
 /// Single-structure min-heap target timer queue (`O(N)` memory, `O(log N)` per scrape tick).
@@ -233,6 +237,7 @@ impl TargetSchedule {
                 seen_epoch: epoch,
                 in_flight: false,
                 removed: false,
+                last_started: None,
             };
 
             let slot_id = if let Some(reused) = self.free_slots.pop() {
@@ -298,6 +303,11 @@ impl TargetSchedule {
         self.index_by_target.is_empty()
     }
 
+    /// Number of active targets, after deduplication.
+    pub(crate) fn len(&self) -> usize {
+        self.index_by_target.len()
+    }
+
     /// Returns the earliest `Instant` at which a valid non-removed target is due.
     pub(crate) fn peek_next_due(&mut self) -> Option<Instant> {
         while let Some(&Reverse(entry)) = self.heap.peek() {
@@ -348,10 +358,15 @@ impl TargetSchedule {
 
             self.overruns = self.overruns.saturating_add(skipped);
             slot.in_flight = true;
+            let since_last_start = slot
+                .last_started
+                .replace(now)
+                .map(|prev| now.saturating_duration_since(prev));
             return Some(DueTarget {
                 slot_id: entry.slot_id,
                 generation: slot.generation,
                 target: Arc::clone(&slot.target),
+                since_last_start,
             });
         }
         None

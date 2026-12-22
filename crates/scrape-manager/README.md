@@ -12,3 +12,16 @@ Prometheus target scrape pool management (`scrape`), HTTP/TLS client configurati
 The scrape loop drives concurrent futures with `FuturesUnordered` rather than `tokio::spawn`, so thread-per-core `!Send` `LocalSet` runtimes can pass non-`Send` sinks directly.
 
 Part of the [`prometheus/scrape.rs`](https://github.com/prometheus/scrape.rs) workspace.
+
+## Self-monitoring metrics
+
+The optional `metrics` feature registers Prometheus's own scrape and service discovery metrics, such as `prometheus_target_interval_length_histogram_seconds` and `prometheus_sd_discovered_targets`, on a [`prometheus-client`](https://github.com/prometheus/client_rust) registry. Histograms carry native buckets, which the registry exposes through `prometheus-client`'s `prometheus_protobuf` encoder. See [Self-monitoring metrics](../../specs/SPEC.md#self-monitoring-metrics) for the full list and how it differs from Prometheus.
+
+```rust,ignore
+let mut registry = prometheus_client::registry::Registry::default();
+let scrape_metrics = ScrapeMetrics::register(&mut registry);
+let sd_metrics = DiscoveryMetrics::register(&mut registry);
+
+let scrape = ScrapeManager::with_reqwest(config)?.with_metrics(&scrape_metrics);
+let discovery = DiscoveryManager::new().with_metrics(&sd_metrics, "scrape");
+```
