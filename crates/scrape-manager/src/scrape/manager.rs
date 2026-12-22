@@ -11,12 +11,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-#[cfg(feature = "arrow")]
 use std::time::Instant as StdInstant;
 
 use futures_util::StreamExt;
@@ -30,6 +30,9 @@ use tokio::time::{Instant, sleep_until};
 use crate::scrape::DecoderPool;
 #[cfg(feature = "arrow")]
 use crate::scrape::http::current_timestamp_ms;
+#[cfg(feature = "metrics")]
+use crate::scrape::metrics::ScrapeMetrics;
+use crate::scrape::metrics::ScrapeRecorder;
 use crate::scrape::schedule::{TargetSchedule, advance_grid_deadline, unix_nanos_now};
 use crate::scrape::{
     BodyBufferPool, FetchedScrape, ReqwestFetcher, SchedulingMode, ScrapeConfig, ScrapeError,
@@ -217,6 +220,7 @@ pub struct ScrapeManager<F = ReqwestFetcher> {
     #[cfg(feature = "arrow")]
     decoder_pool: DecoderPool,
     counters: AtomicCounters,
+    recorder: ScrapeRecorder,
 }
 
 impl ScrapeManager<ReqwestFetcher> {
@@ -262,7 +266,21 @@ impl<F> ScrapeManager<F> {
             #[cfg(feature = "arrow")]
             decoder_pool,
             counters: AtomicCounters::default(),
+            recorder: ScrapeRecorder::default(),
         })
+    }
+
+    /// Records this manager's scrapes, target syncs, and missed ticks in `metrics`.
+    ///
+    /// The manager is one Prometheus scrape pool: [`ScrapeConfig::job_name`] becomes the
+    /// `scrape_job` label and [`ScrapeConfig::scrape_interval`] the `interval` label, formatted
+    /// like Go `time.Duration.String` (`15s`, `1m0s`).
+    #[cfg(feature = "metrics")]
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: &ScrapeMetrics) -> Self {
+        self.recorder =
+            ScrapeRecorder::new(metrics, &self.config.job_name, self.config.scrape_interval);
+        self
     }
 
     /// Returns the active [`ScrapeConfig`].
@@ -293,14 +311,25 @@ impl<F> ScrapeManager<F> {
     }
 }
 
+impl<F> ScrapeManager<F> {
+    fn add_overruns(&self, ticks: u64) {
+        self.counters.overrun.fetch_add(ticks, Ordering::Relaxed);
+        self.recorder.missed_ticks(ticks);
+    }
+}
+
 impl<F: TargetFetcher> ScrapeManager<F> {
     /// Executes a single HTTP fetch of `target` using the bounded [`BodyBufferPool`].
     pub async fn scrape_once_raw(
         &self,
         target: &ScrapeTarget,
     ) -> Result<FetchedScrape, ScrapeError> {
+        let started = StdInstant::now();
         self.counters.started.fetch_add(1, Ordering::Relaxed);
-        match self.fetcher.fetch(target, &self.body_pool).await {
+        let result = self.fetcher.fetch(target, &self.body_pool).await;
+        let body_too_large = matches!(result, Err(ScrapeError::BodyTooLarge { .. }));
+        self.recorder.scrape(started.elapsed(), body_too_large);
+        match result {
             Ok(fetched) => {
                 self.counters.succeeded.fetch_add(1, Ordering::Relaxed);
                 Ok(fetched)
@@ -357,10 +386,13 @@ impl<F: TargetFetcher> ScrapeManager<F> {
             Ok(ok) => ok,
             Err(err) => {
                 self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                let duration = started.elapsed();
+                self.recorder
+                    .scrape(duration, matches!(err, ScrapeError::BodyTooLarge { .. }));
                 let report = ScrapeReport {
                     up: false,
                     scrape_timestamp_ms: started_ms,
-                    duration: started.elapsed(),
+                    duration,
                     wire_bytes: 0,
                     uncompressed_bytes: 0,
                     data_points_decoded: 0,
@@ -418,6 +450,7 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                 }
             }
         };
+        self.recorder.scrape(report.duration, false);
 
         if sink
             .on_scrape_complete(target, report.clone())
@@ -722,8 +755,13 @@ impl<F: TargetFetcher> ScrapeManager<F> {
         Exec: Fn(Arc<ScrapeTarget>) -> Fut,
         Fut: Future<Output = ControlFlow<()>>,
     {
+        let sync_started = StdInstant::now();
         let mut targets: Vec<Arc<ScrapeTarget>> =
             initial_targets.into_iter().map(Arc::new).collect();
+        self.recorder.sync(targets.len(), sync_started.elapsed());
+        // When each target's last scrape started, for the interval length histogram. Only
+        // filled when metrics are recorded.
+        let mut last_started: HashMap<Arc<ScrapeTarget>, Instant> = HashMap::new();
         let interval = self.config.scrape_interval;
         let start_now = Instant::now();
         let mut next_due = start_now
@@ -737,7 +775,7 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                 cmd = ctrl_rx.recv() => {
                     match cmd {
                         Some(ScrapeCommand::UpdateTargets(new_targets)) => {
-                            targets = new_targets.into_iter().map(Arc::new).collect();
+                            targets = self.sync_cycle_targets(new_targets, &mut last_started);
                         }
                         Some(ScrapeCommand::Shutdown) | None => return,
                     }
@@ -748,14 +786,18 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                     let (advanced_due, missed_ticks) =
                         advance_grid_deadline(next_due, now, interval);
                     if missed_ticks > 1 {
-                        self.counters
-                            .overrun
-                            .fetch_add(missed_ticks - 1, Ordering::Relaxed);
+                        self.add_overruns(missed_ticks - 1);
                     }
                     next_due = advanced_due;
 
                     let snapshot = targets.clone();
                     for target in snapshot {
+                        if self.recorder.enabled() {
+                            let now = Instant::now();
+                            if let Some(prev) = last_started.insert(Arc::clone(&target), now) {
+                                self.recorder.interval(now.saturating_duration_since(prev));
+                            }
+                        }
                         let fut = exec_one(target);
                         tokio::pin!(fut);
                         loop {
@@ -768,7 +810,10 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                                             // Stage the updated target list for the next cycle
                                             // tick without cancelling the in-flight scrape or
                                             // skipping remaining targets in the current pass.
-                                            targets = new_targets.into_iter().map(Arc::new).collect();
+                                            targets = self.sync_cycle_targets(
+                                                new_targets,
+                                                &mut last_started,
+                                            );
                                         }
                                         Some(ScrapeCommand::Shutdown) | None => return,
                                     }
@@ -791,14 +836,33 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                     if finish_now >= next_due {
                         let (skipped_due, skipped_ticks) =
                             advance_grid_deadline(next_due, finish_now, interval);
-                        self.counters
-                            .overrun
-                            .fetch_add(skipped_ticks, Ordering::Relaxed);
+                        self.add_overruns(skipped_ticks);
                         next_due = skipped_due;
                     }
                 }
             }
         }
+    }
+
+    /// Replaces the cycle tick target list, keeping the last scrape start of targets that stay.
+    fn sync_cycle_targets(
+        &self,
+        new_targets: Vec<ScrapeTarget>,
+        last_started: &mut HashMap<Arc<ScrapeTarget>, Instant>,
+    ) -> Vec<Arc<ScrapeTarget>> {
+        let started = StdInstant::now();
+        let targets: Vec<Arc<ScrapeTarget>> = new_targets.into_iter().map(Arc::new).collect();
+        if !last_started.is_empty() {
+            let mut kept = HashMap::with_capacity(targets.len());
+            for target in &targets {
+                if let Some((key, at)) = last_started.remove_entry(target) {
+                    kept.insert(key, at);
+                }
+            }
+            *last_started = kept;
+        }
+        self.recorder.sync(targets.len(), started.elapsed());
+        targets
     }
 
     /// `wall_clock` returns the current time in nanoseconds since the Unix epoch. It is a
@@ -823,7 +887,9 @@ impl<F: TargetFetcher> ScrapeManager<F> {
             wall_clock().saturating_add(self.config.initial_delay.as_nanos());
         let mut schedule =
             TargetSchedule::new(self.config.scrape_interval, self.config.jitter_seed);
+        let sync_started = StdInstant::now();
         schedule.sync_targets(initial_targets, start_base, start_base_unix_nanos);
+        self.recorder.sync(schedule.len(), sync_started.elapsed());
 
         let mut in_flight = FuturesUnordered::new();
 
@@ -833,6 +899,9 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                 while in_flight.len() < max_in_flight
                     && let Some(due) = schedule.pop_due(now)
                 {
+                    if let Some(since) = due.since_last_start {
+                        self.recorder.interval(since);
+                    }
                     let fut = exec_one(due.target);
                     in_flight.push(async move {
                         let out = fut.await;
@@ -841,7 +910,7 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                 }
                 let overruns = schedule.take_overruns();
                 if overruns > 0 {
-                    self.counters.overrun.fetch_add(overruns, Ordering::Relaxed);
+                    self.add_overruns(overruns);
                 }
             }
 
@@ -863,7 +932,9 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                             } else {
                                 (start_base, start_base_unix_nanos)
                             };
+                            let sync_started = StdInstant::now();
                             schedule.sync_targets(new_targets, base, base_unix_nanos);
+                            self.recorder.sync(schedule.len(), sync_started.elapsed());
                         }
                         Some(ScrapeCommand::Shutdown) | None => return,
                     }
@@ -873,7 +944,7 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                     schedule.complete(slot_id, generation, Instant::now());
                     let overruns = schedule.take_overruns();
                     if overruns > 0 {
-                        self.counters.overrun.fetch_add(overruns, Ordering::Relaxed);
+                        self.add_overruns(overruns);
                     }
                     if out.is_break() {
                         return;

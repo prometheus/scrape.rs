@@ -1414,6 +1414,10 @@ impl Discoverer for KubernetesPodDiscovery {
     fn refresh(&mut self) -> RefreshFuture<'_> {
         Box::pin(KubernetesPodDiscovery::refresh(self))
     }
+
+    fn mechanism(&self) -> &'static str {
+        "kubernetes"
+    }
 }
 
 // Reject dot-segments, path delimiters, backslashes, and ASCII control characters at discovery
@@ -1957,6 +1961,16 @@ fn build_list_url(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mechanism_matches_prometheus() {
+        let sd = KubernetesPodDiscovery::new(KubernetesSdConfig {
+            role: Some(KubernetesRole::Pod),
+            ..KubernetesSdConfig::default()
+        })
+        .unwrap();
+        assert_eq!(Discoverer::mechanism(&sd), "kubernetes");
+    }
 
     #[test]
     fn build_resource_url_strips_base_query_and_fragment() {
