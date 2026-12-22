@@ -533,6 +533,8 @@ impl<F: TargetFetcher> ScrapeManager<F> {
         // loop. Decoding continues to the end without delivering more batches, so a later parse
         // error still takes precedence over the limit, as in Go's `scrapeLoopAppender.append`:
         // https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/scrape.go#L2062-L2068
+        // The check runs after each decode step, so the chunk returned by the step that crosses
+        // the limit is dropped too, even if all its samples are under the limit.
         let sample_limit = self.config.sample_limit;
         let mut sample_limit_exceeded = false;
         let mut decoded_points = 0_u64;

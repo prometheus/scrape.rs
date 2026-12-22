@@ -12,7 +12,9 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::num::{NonZeroU64, NonZeroUsize};
+#[cfg(feature = "arrow")]
+use std::num::NonZeroU64;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 #[cfg(feature = "arrow")]
@@ -289,9 +291,9 @@ pub struct ScrapeConfig {
     pub user_agent: String,
     /// Maximum samples per scrape, counted like Prometheus `sample_limit` (`None` disables it).
     ///
-    /// A scrape with more samples fails with `ScrapeError::SampleLimitExceeded` and
-    /// `up == false`. It applies to Arrow scrapes only (the `arrow` feature), because raw scrapes
-    /// are not decoded.
+    /// A scrape with more samples fails with [`ScrapeError::SampleLimitExceeded`] and
+    /// `up == false`. It applies to Arrow scrapes only, because raw scrapes are not decoded.
+    #[cfg(feature = "arrow")]
     pub sample_limit: Option<NonZeroU64>,
     /// Cooperative per-step parsing budget when the `arrow` feature is enabled.
     #[cfg(feature = "arrow")]
@@ -318,6 +320,7 @@ impl Default for ScrapeConfig {
             max_retained_decoder_bytes: DEFAULT_MAX_RETAINED_DECODER_BYTES,
             max_data_points_per_batch: DEFAULT_MAX_DATA_POINTS_PER_BATCH,
             user_agent: DEFAULT_USER_AGENT.to_owned(),
+            #[cfg(feature = "arrow")]
             sample_limit: None,
             #[cfg(feature = "arrow")]
             decode_budget: DecodeBudget::default(),
@@ -429,6 +432,7 @@ impl ScrapeConfig {
     }
 
     /// Sets [`ScrapeConfig::sample_limit`].
+    #[cfg(feature = "arrow")]
     #[must_use]
     pub const fn with_sample_limit(mut self, limit: Option<NonZeroU64>) -> Self {
         self.sample_limit = limit;

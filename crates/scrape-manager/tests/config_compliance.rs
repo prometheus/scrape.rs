@@ -796,6 +796,7 @@ fn test_common_http_and_tls_config_compliance() {
     }
 }
 
+#[cfg(feature = "arrow")]
 #[test]
 fn sample_limit_reaches_the_runtime_scrape_config() {
     let cfg = load(

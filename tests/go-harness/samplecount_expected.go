@@ -107,8 +107,10 @@ func renderSampleCount(data []byte, contentType string) (string, error) {
 			parser.Series()
 		case textparse.EntryHistogram:
 			parser.Histogram()
-		default:
+		case textparse.EntryType, textparse.EntryHelp, textparse.EntryUnit, textparse.EntryComment:
 			continue
+		default:
+			return "", fmt.Errorf("unexpected entry type %d after %d samples", entry, total)
 		}
 		total++
 	}
