@@ -1101,6 +1101,7 @@ impl ScrapeConfig {
             cfg.scrape_timeout = self.scrape_timeout.0;
         }
         cfg.enable_compression = self.enable_compression;
+        cfg.sample_limit = std::num::NonZeroU64::new(self.sample_limit);
         if !self.body_size_limit.is_zero() {
             cfg.max_body_bytes = usize::try_from(self.body_size_limit.0).unwrap_or(usize::MAX);
         }
