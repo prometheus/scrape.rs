@@ -145,7 +145,7 @@ mbx build --locked -p prometheus-scrape-manager --no-default-features
 mbx build --locked -p prometheus-scrape-manager --no-default-features --features arrow
 for flags in "--no-default-features" "--no-default-features --features arrow"; do
   # shellcheck disable=SC2086
-  providers="$(cargo tree --locked -e normal -p prometheus-scrape-manager $flags --prefix none --format '{p}' | grep -E '^(aws-lc-rs|aws-lc-sys|ring|openssl-sys|native-tls|rustls-symcrypt) ' || true)"
+  providers="$(cargo tree --locked -e normal --target all -p prometheus-scrape-manager $flags --prefix none --format '{p}' | grep -E '^(aws-lc-rs|aws-lc-sys|ring|openssl-sys|native-tls|rustls-symcrypt) ' || true)"
   if [ -n "$providers" ]; then
     echo "unexpected crypto provider in prometheus-scrape-manager ($flags):" >&2
     echo "$providers" >&2
