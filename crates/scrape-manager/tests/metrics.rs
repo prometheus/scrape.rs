@@ -12,7 +12,7 @@
 // limitations under the License.
 
 //! Integration tests for the `metrics` feature: `ScrapeMetrics`, `DiscoveryMetrics`, and
-//! `RefreshMetrics` registered on a `prometheus-client` registry.
+//! registered on a `prometheus-client` registry.
 
 #![cfg(feature = "metrics")]
 
@@ -27,7 +27,7 @@ use prometheus_client::registry::Registry;
 use prometheus_expfmt::format::{FMT_TEXT, Format};
 use prometheus_scrape_manager::discovery::{
     ADDRESS_LABEL, Discoverer, DiscoveryError, DiscoveryManager, DiscoveryMetrics, DiscoverySink,
-    RefreshFuture, RefreshMetrics, TargetGroup,
+    RefreshFuture, TargetGroup,
 };
 use prometheus_scrape_manager::scrape::{
     BodyBufferPool, FetchedScrape, RawScrapeSink, SchedulingMode, ScrapeConfig, ScrapeError,
@@ -287,6 +287,69 @@ async fn cycle_tick_keeps_interval_history_of_targets_that_stay() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn cycle_tick_counts_a_duplicated_target_once() {
+    // Ticks at 0s, 10s, and 20s scrape `a` twice each, but only the first scrape of a cycle
+    // starts a new interval.
+    let (registry, sink) = run_scrapes(
+        SchedulingMode::Sequential {
+            schedule: SequentialSchedule::CycleTick,
+        },
+        vec![target("a"), target("a")],
+        Vec::new(),
+        Duration::from_secs(25),
+    )
+    .await;
+    let out = exposition(&registry);
+    assert_eq!(sink.scrapes.get(), 6);
+    let series = r#"prometheus_target_interval_length_histogram_seconds_count{interval="10s"}"#;
+    assert_eq!(sample(&out, series), 2.0);
+    let series = r#"prometheus_target_interval_length_histogram_seconds_sum{interval="10s"}"#;
+    assert_eq!(sample(&out, series), 20.0);
+    assert_eq!(
+        sample(
+            &out,
+            r#"prometheus_target_scrape_pool_targets{scrape_job="node"}"#
+        ),
+        1.0
+    );
+}
+
+/// A sink that stops the manager from `on_batch` still gets its scrape observed.
+#[cfg(feature = "arrow")]
+#[tokio::test]
+async fn arrow_scrape_stopped_by_the_sink_is_observed() {
+    use prometheus_expfmt::arrow::OtapMetricRecords;
+    use prometheus_scrape_manager::scrape::ArrowScrapeSink;
+
+    struct StopOnBatch;
+    impl ArrowScrapeSink for StopOnBatch {
+        async fn on_batch(
+            &self,
+            _target: &ScrapeTarget,
+            _scrape_timestamp_ms: i64,
+            _records: OtapMetricRecords,
+        ) -> ControlFlow<()> {
+            ControlFlow::Break(())
+        }
+    }
+
+    let mut registry = Registry::default();
+    let metrics = ScrapeMetrics::register(&mut registry);
+    let manager = ScrapeManager::new(ScrapeConfig::new("node"), InstantFetcher)
+        .expect("manager")
+        .with_metrics(&metrics);
+    let flow = manager.scrape_once_arrow(&target("a"), &StopOnBatch).await;
+    assert!(flow.is_break());
+    assert_eq!(
+        sample(
+            &exposition(&registry),
+            "prometheus_target_scrape_duration_seconds_count"
+        ),
+        1.0
+    );
+}
+
 /// A single target whose scrapes take 25s on a 10s interval, stopped at 40s, misses the two
 /// ticks its first scrape runs through in every scheduling mode.
 #[tokio::test(start_paused = true)]
@@ -402,9 +465,8 @@ impl DiscoverySink for StopAfter {
 #[tokio::test(start_paused = true)]
 async fn discovery_records_prometheus_sd_metrics() {
     let mut registry = Registry::default();
-    let refresh = RefreshMetrics::register(&mut registry);
-    let metrics = DiscoveryMetrics::register(&mut registry, "scrape", refresh);
-    let mut manager = DiscoveryManager::new().with_metrics(metrics);
+    let metrics = DiscoveryMetrics::register(&mut registry);
+    let mut manager = DiscoveryManager::new().with_metrics(&metrics, "scrape");
     manager.add_provider(
         "static/0",
         ["b-job", "a-job"],
@@ -464,23 +526,22 @@ async fn discovery_records_prometheus_sd_metrics() {
     let discovered = |job: &str| {
         sample(
             &out,
-            &format!(r#"prometheus_sd_discovered_targets{{name="scrape",config="{job}"}}"#),
+            &format!(r#"prometheus_sd_discovered_targets{{config="{job}",name="scrape"}}"#),
         )
     };
     assert_eq!(discovered("a-job"), 2.0);
     assert_eq!(discovered("b-job"), 2.0);
     assert_eq!(discovered("c-job"), 0.0);
     let last_update =
-        r#"prometheus_sd_last_update_timestamp_seconds{name="scrape",config="a-job"}"#;
+        r#"prometheus_sd_last_update_timestamp_seconds{config="a-job",name="scrape"}"#;
     assert!(sample(&out, last_update) > 1.7e9);
 }
 
 #[tokio::test(start_paused = true)]
 async fn discovery_counts_updates_that_landed_while_the_sink_was_busy() {
     let mut registry = Registry::default();
-    let refresh = RefreshMetrics::register(&mut registry);
-    let metrics = DiscoveryMetrics::register(&mut registry, "notify", refresh);
-    let mut manager = DiscoveryManager::new().with_metrics(metrics);
+    let metrics = DiscoveryMetrics::register(&mut registry);
+    let mut manager = DiscoveryManager::new().with_metrics(&metrics, "notify");
     manager.add_provider(
         "static/0",
         ["job"],
@@ -522,7 +583,60 @@ async fn discovery_counts_updates_that_landed_while_the_sink_was_busy() {
     assert_eq!(
         sample(
             &out,
-            r#"prometheus_sd_discovered_targets{name="notify",config="job"}"#
+            r#"prometheus_sd_discovered_targets{config="job",name="notify"}"#
+        ),
+        2.0
+    );
+}
+
+/// Two managers sharing one registry, like Prometheus's `scrape` and `notify` managers, write
+/// each family once with one series per manager.
+#[tokio::test(start_paused = true)]
+async fn discovery_managers_share_one_set_of_families() {
+    let mut registry = Registry::default();
+    let metrics = DiscoveryMetrics::register(&mut registry);
+    for name in ["scrape", "notify"] {
+        let mut manager = DiscoveryManager::new().with_metrics(&metrics, name);
+        manager.add_provider(
+            "static/0",
+            ["job"],
+            Duration::from_secs(1),
+            Scripted::new("static", vec![Ok(vec![group("g", &[name])])]),
+        );
+        let sink = StopAfter {
+            calls: Cell::new(0),
+            stop_after: 1,
+            delay: Duration::ZERO,
+        };
+        manager.run(&sink).await;
+    }
+    let out = exposition(&registry);
+    let mut types: Vec<&str> = out.lines().filter(|l| l.starts_with("# TYPE ")).collect();
+    let all = types.len();
+    types.sort_unstable();
+    types.dedup();
+    assert_eq!(types.len(), all, "duplicate families in\n{out}");
+    for name in ["scrape", "notify"] {
+        assert_eq!(
+            sample(
+                &out,
+                &format!(r#"prometheus_sd_updates_total{{name="{name}"}}"#)
+            ),
+            1.0
+        );
+        assert_eq!(
+            sample(
+                &out,
+                &format!(r#"prometheus_sd_discovered_targets{{config="job",name="{name}"}}"#)
+            ),
+            1.0
+        );
+    }
+    // Refresh metrics carry no manager name, so both managers count into one series.
+    assert_eq!(
+        sample(
+            &out,
+            r#"prometheus_sd_refresh_duration_histogram_seconds_count{mechanism="static"}"#
         ),
         2.0
     );

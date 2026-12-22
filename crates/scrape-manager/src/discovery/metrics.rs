@@ -19,8 +19,6 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 #[cfg(feature = "metrics")]
-use std::borrow::Cow;
-#[cfg(feature = "metrics")]
 use std::sync::atomic::AtomicU64;
 
 #[cfg(feature = "metrics")]
@@ -42,8 +40,16 @@ use crate::scrape::metrics::classic_and_native_histogram;
 
 #[cfg(feature = "metrics")]
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-struct ConfigLabels {
+struct NameLabels {
+    name: String,
+}
+
+/// Field order is the sorted label order `client_golang` writes.
+#[cfg(feature = "metrics")]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct ConfigNameLabels {
     config: String,
+    name: String,
 }
 
 #[cfg(feature = "metrics")]
@@ -59,88 +65,51 @@ struct MechanismLabels {
     mechanism: String,
 }
 
-/// Per-mechanism refresh metrics, shared by every [`DiscoveryManager`](super::DiscoveryManager)
-/// of one process like the `RefreshManager` metrics Prometheus creates once in
-/// `discovery.CreateAndRegisterSDMetrics`.
+/// Service discovery metrics registered on a [`prometheus_client`] [`Registry`], shared by every
+/// [`DiscoveryManager`](super::DiscoveryManager) of one process.
 ///
-/// Register it once per registry and pass a clone to each [`DiscoveryMetrics::register`].
-#[cfg(feature = "metrics")]
-#[derive(Clone, Debug)]
-pub struct RefreshMetrics {
-    failures: Family<MechanismConfigLabels, Counter>,
-    duration: Family<MechanismLabels, Histogram>,
-}
-
-#[cfg(feature = "metrics")]
-impl RefreshMetrics {
-    /// Registers the refresh metrics on `registry` and returns handles to them.
-    #[must_use]
-    pub fn register(registry: &mut Registry) -> Self {
-        let failures = Family::default();
-        registry.register(
-            "prometheus_sd_refresh_failures",
-            "Number of refresh failures for the given SD mechanism",
-            failures.clone(),
-        );
-        let duration =
-            Family::new_with_constructor(classic_and_native_histogram as fn() -> Histogram);
-        registry.register(
-            "prometheus_sd_refresh_duration_histogram_seconds",
-            "The duration of a refresh for the given SD mechanism",
-            duration.clone(),
-        );
-        Self { failures, duration }
-    }
-}
-
-/// Metrics of one [`DiscoveryManager`](super::DiscoveryManager), registered under a `name`
-/// label like Prometheus `discovery.NewManagerMetrics`.
+/// Covers both the manager metrics of Prometheus `discovery.NewManagerMetrics` and the refresh
+/// metrics of `discovery.CreateAndRegisterSDMetrics`. Each family is registered once, and
+/// [`DiscoveryManager::with_metrics`](super::DiscoveryManager::with_metrics) gives each manager
+/// its own `name` label value, `scrape` or `notify` in Prometheus.
 ///
-/// Prometheus names its managers `scrape` and `notify`. Pass the result to
-/// [`DiscoveryManager::with_metrics`](super::DiscoveryManager::with_metrics).
+/// Register it once per registry: registering twice exposes every family twice.
 #[cfg(feature = "metrics")]
 #[derive(Clone, Debug)]
 pub struct DiscoveryMetrics {
-    discovered_targets: Family<ConfigLabels, Gauge>,
-    received_updates: Counter,
-    delayed_updates: Counter,
-    sent_updates: Counter,
-    last_update: Family<ConfigLabels, Gauge<f64, AtomicU64>>,
-    refresh: RefreshMetrics,
+    discovered_targets: Family<ConfigNameLabels, Gauge>,
+    received_updates: Family<NameLabels, Counter>,
+    delayed_updates: Family<NameLabels, Counter>,
+    sent_updates: Family<NameLabels, Counter>,
+    last_update: Family<ConfigNameLabels, Gauge<f64, AtomicU64>>,
+    refresh_failures: Family<MechanismConfigLabels, Counter>,
+    refresh_duration: Family<MechanismLabels, Histogram>,
 }
 
 #[cfg(feature = "metrics")]
 impl DiscoveryMetrics {
-    /// Registers the metrics of a discovery manager called `name` on `registry`, recording
-    /// provider refreshes in `refresh`.
-    ///
-    /// Register each `name` once per registry.
+    /// Registers the discovery metrics on `registry` and returns handles to them.
     #[must_use]
-    pub fn register(
-        registry: &mut Registry,
-        name: impl Into<Cow<'static, str>>,
-        refresh: RefreshMetrics,
-    ) -> Self {
-        let registry = registry.sub_registry_with_label((Cow::Borrowed("name"), name.into()));
+    pub fn register(registry: &mut Registry) -> Self {
         let discovered_targets = Family::default();
         registry.register(
             "prometheus_sd_discovered_targets",
             "Current number of discovered targets",
             discovered_targets.clone(),
         );
-        let received_updates = Counter::default();
+        let received_updates = Family::default();
         registry.register(
             "prometheus_sd_received_updates",
             "Total number of update events received from the SD providers",
             received_updates.clone(),
         );
-        let delayed_updates = Counter::default();
+        let delayed_updates = Family::default();
         registry.register(
             "prometheus_sd_updates_delayed",
             "Total number of update events that couldn't be sent immediately",
             delayed_updates.clone(),
         );
-        let sent_updates = Counter::default();
+        let sent_updates = Family::default();
         registry.register(
             "prometheus_sd_updates",
             "Total number of update events sent to the SD consumers",
@@ -152,13 +121,27 @@ impl DiscoveryMetrics {
             "Timestamp of the last update sent to the SD consumers",
             last_update.clone(),
         );
+        let refresh_failures = Family::default();
+        registry.register(
+            "prometheus_sd_refresh_failures",
+            "Number of refresh failures for the given SD mechanism",
+            refresh_failures.clone(),
+        );
+        let refresh_duration =
+            Family::new_with_constructor(classic_and_native_histogram as fn() -> Histogram);
+        registry.register(
+            "prometheus_sd_refresh_duration_histogram_seconds",
+            "The duration of a refresh for the given SD mechanism",
+            refresh_duration.clone(),
+        );
         Self {
             discovered_targets,
             received_updates,
             delayed_updates,
             sent_updates,
             last_update,
-            refresh,
+            refresh_failures,
+            refresh_duration,
         }
     }
 }
@@ -170,6 +153,18 @@ struct ProviderMetrics {
     duration: Histogram,
 }
 
+/// Handles resolved for one [`DiscoveryManager::run`](super::DiscoveryManager::run).
+#[cfg(feature = "metrics")]
+#[derive(Debug)]
+struct RunMetrics {
+    metrics: DiscoveryMetrics,
+    name: String,
+    received_updates: Counter,
+    delayed_updates: Counter,
+    sent_updates: Counter,
+    providers: Vec<ProviderMetrics>,
+}
+
 /// Records discovery metrics for one [`DiscoveryManager::run`](super::DiscoveryManager::run).
 ///
 /// Every method is a no-op when no [`DiscoveryMetrics`] is attached or the `metrics` feature is
@@ -177,43 +172,50 @@ struct ProviderMetrics {
 #[derive(Debug, Default)]
 pub(crate) struct DiscoveryRecorder {
     #[cfg(feature = "metrics")]
-    inner: Option<(DiscoveryMetrics, Vec<ProviderMetrics>)>,
+    inner: Option<RunMetrics>,
 }
 
 impl DiscoveryRecorder {
-    /// Resolves one set of refresh handles per provider, in `providers` order, from each
-    /// provider's mechanism and the first scrape job it feeds.
+    /// Resolves the handles of the manager called `name`, plus one set of refresh handles per
+    /// provider, in `providers` order, from each provider's mechanism and the first scrape job it
+    /// feeds.
     ///
     /// Prometheus labels refresh failures with the `SetName` of the one scrape job a deduplicated
     /// provider was created for; a provider here feeds a set of jobs, so the first job name in
     /// sort order stands in for it.
     #[cfg(feature = "metrics")]
     pub(crate) fn new<'a>(
-        metrics: Option<&DiscoveryMetrics>,
+        metrics: Option<&(DiscoveryMetrics, String)>,
         providers: impl Iterator<Item = (&'static str, &'a str)>,
     ) -> Self {
-        let Some(metrics) = metrics else {
+        let Some((metrics, name)) = metrics else {
             return Self::default();
         };
-        let per_provider = providers
+        let providers = providers
             .map(|(mechanism, config)| ProviderMetrics {
                 failures: metrics
-                    .refresh
-                    .failures
+                    .refresh_failures
                     .get_or_create_owned(&MechanismConfigLabels {
                         mechanism: mechanism.to_owned(),
                         config: config.to_owned(),
                     }),
                 duration: metrics
-                    .refresh
-                    .duration
+                    .refresh_duration
                     .get_or_create_owned(&MechanismLabels {
                         mechanism: mechanism.to_owned(),
                     }),
             })
             .collect();
+        let labels = NameLabels { name: name.clone() };
         Self {
-            inner: Some((metrics.clone(), per_provider)),
+            inner: Some(RunMetrics {
+                received_updates: metrics.received_updates.get_or_create_owned(&labels),
+                delayed_updates: metrics.delayed_updates.get_or_create_owned(&labels),
+                sent_updates: metrics.sent_updates.get_or_create_owned(&labels),
+                metrics: metrics.clone(),
+                name: name.clone(),
+                providers,
+            }),
         }
     }
 
@@ -221,11 +223,11 @@ impl DiscoveryRecorder {
     /// the `ReceivedUpdates` count of `Manager.updater`, which only sees successful passes.
     pub(crate) fn pass(&self, idx: usize, took: Duration, ok: bool) {
         #[cfg(feature = "metrics")]
-        if let Some((metrics, providers)) = &self.inner {
-            let provider = &providers[idx];
+        if let Some(m) = &self.inner {
+            let provider = &m.providers[idx];
             provider.duration.observe(took.as_secs_f64());
             if ok {
-                metrics.received_updates.inc();
+                m.received_updates.inc();
             } else {
                 provider.failures.inc();
             }
@@ -238,21 +240,22 @@ impl DiscoveryRecorder {
     /// counts `Manager.allGroups` sets.
     pub(crate) fn sent(&self, merged: &BTreeMap<String, Vec<&TargetGroup>>) {
         #[cfg(feature = "metrics")]
-        if let Some((metrics, _)) = &self.inner {
-            metrics.sent_updates.inc();
+        if let Some(m) = &self.inner {
+            m.sent_updates.inc();
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0.0, |d| d.as_secs_f64());
             for (job, groups) in merged {
-                let labels = ConfigLabels {
+                let labels = ConfigNameLabels {
                     config: job.clone(),
+                    name: m.name.clone(),
                 };
                 let targets: usize = groups.iter().map(|g| g.targets.len()).sum();
-                metrics
+                m.metrics
                     .discovered_targets
                     .get_or_create(&labels)
                     .set(i64::try_from(targets).unwrap_or(i64::MAX));
-                metrics.last_update.get_or_create(&labels).set(now);
+                m.metrics.last_update.get_or_create(&labels).set(now);
             }
         }
         #[cfg(not(feature = "metrics"))]
@@ -264,8 +267,8 @@ impl DiscoveryRecorder {
     /// non-blocking send on `syncCh` finds the receiver busy.
     pub(crate) fn delayed(&self) {
         #[cfg(feature = "metrics")]
-        if let Some((metrics, _)) = &self.inner {
-            metrics.delayed_updates.inc();
+        if let Some(m) = &self.inner {
+            m.delayed_updates.inc();
         }
     }
 }
