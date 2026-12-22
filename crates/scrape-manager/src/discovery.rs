@@ -360,11 +360,14 @@ pub(crate) mod serde_duration {
 
     use super::{format_duration, parse_duration};
 
-    pub fn serialize<S: Serializer>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+    pub(crate) fn serialize<S: Serializer>(
+        duration: &Duration,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&format_duration(*duration))
     }
 
-    pub fn deserialize_or<'de, D: Deserializer<'de>>(
+    pub(crate) fn deserialize_or<'de, D: Deserializer<'de>>(
         deserializer: D,
         default: Duration,
     ) -> Result<Duration, D::Error> {
