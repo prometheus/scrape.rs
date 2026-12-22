@@ -2119,6 +2119,7 @@ mod tests {
 
     #[test]
     fn in_cluster_auth_ca_and_namespace_validation() {
+        crate::install_test_crypto_provider();
         use std::path::PathBuf;
         use std::sync::atomic::{AtomicU64, Ordering};
 

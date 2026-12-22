@@ -136,6 +136,24 @@ if [ -n "$expected" ]; then
 fi
 '''
 
+[tasks.crypto-neutral-check]
+description = "Verify prometheus-scrape-manager builds without rustls-aws-lc-rs and pulls in no crypto provider"
+shell = "bash -c"
+run = '''
+set -euo pipefail
+mbx build --locked -p prometheus-scrape-manager --no-default-features
+mbx build --locked -p prometheus-scrape-manager --no-default-features --features arrow
+for flags in "--no-default-features" "--no-default-features --features arrow"; do
+  # shellcheck disable=SC2086
+  providers="$(cargo tree --locked -e normal -p prometheus-scrape-manager $flags --prefix none --format '{p}' | grep -E '^(aws-lc-rs|aws-lc-sys|ring|openssl-sys|native-tls|rustls-symcrypt) ' || true)"
+  if [ -n "$providers" ]; then
+    echo "unexpected crypto provider in prometheus-scrape-manager ($flags):" >&2
+    echo "$providers" >&2
+    exit 1
+  fi
+done
+'''
+
 [tasks.build-benches]
 description = "Compile benchmarks without running them"
 run = "mbx build --locked --all-features --benches"
@@ -179,6 +197,7 @@ run = [
     # features, so a feature only a dev-dependency enables still compiles. A
     # plain build is what catches that leak.
     "mise run build",
+    "mise run crypto-neutral-check",
     "mise run doc",
     "mise run test",
     "mise run test-no-default",

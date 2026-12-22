@@ -72,6 +72,8 @@ jobs:
       # on.
       - name: Build (all features)
         run: mise run build
+      - name: Check crypto-provider neutrality (scrape-manager)
+        run: mise run crypto-neutral-check
       - name: Check rustdoc
         run: mise run doc
       - name: Run tests (all features)

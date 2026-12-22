@@ -13,6 +13,8 @@
 
 //! Integration tests for Kubernetes pod service discovery (`kubernetes_sd_configs` for `role: pod`).
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -650,6 +652,7 @@ fn kubernetes_pod_target_groups_match_prometheus_pod_test() {
 
 #[test]
 fn kubernetes_model_and_validation_edge_cases() {
+    common::install_crypto_provider();
     assert!(serde_json::from_str::<KubernetesSdConfig>(r#"{"role": "POD"}"#).is_err());
     // Go `config.URL` calls `url.Parse` without checking scheme; runner creation enforces http(s).
     let mut non_http_scheme: KubernetesSdConfig =
@@ -859,6 +862,7 @@ Wi4p371XqrD1t0g2GlEzPX/LUmu8W75gcC25q8tbO3De79D36OZWBVOQ\n\
 
 #[tokio::test]
 async fn kubernetes_pod_discovery_reqwest_end_to_end() {
+    common::install_crypto_provider();
     let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .await
         .unwrap();
@@ -1020,6 +1024,7 @@ async fn kubernetes_pod_discovery_reqwest_end_to_end() {
 
 #[test]
 fn https_mtls_all_namespaces_404_tolerance_and_localset_execution() {
+    common::install_crypto_provider();
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -1245,6 +1250,7 @@ fn https_mtls_all_namespaces_404_tolerance_and_localset_execution() {
 
 #[tokio::test]
 async fn kubernetes_pod_discovery_enforces_per_request_timeout() {
+    common::install_crypto_provider();
     use prometheus_scrape_manager::discovery::DiscoveryError;
     use std::time::Duration;
 
@@ -1319,6 +1325,7 @@ async fn kubernetes_pod_discovery_enforces_per_request_timeout() {
 
 #[tokio::test]
 async fn kubernetes_pod_discovery_follows_list_pagination_and_rejects_cycles() {
+    common::install_crypto_provider();
     let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .await
         .unwrap();
@@ -1408,6 +1415,7 @@ async fn kubernetes_pod_discovery_follows_list_pagination_and_rejects_cycles() {
 
 #[tokio::test]
 async fn discovery_error_redacts_url_password_and_converts_http_config_errors() {
+    common::install_crypto_provider();
     use prometheus_scrape_manager::discovery::DiscoveryError;
     use prometheus_scrape_manager::http_config::HttpConfigError;
 
@@ -1458,6 +1466,7 @@ async fn discovery_error_redacts_url_password_and_converts_http_config_errors() 
 
 #[tokio::test]
 async fn kubernetes_pod_discovery_http_json_errors_remaining_endpoints_and_with_client() {
+    common::install_crypto_provider();
     use prometheus_scrape_manager::discovery::DiscoveryError;
     use std::sync::{Arc, Mutex};
 
@@ -1722,6 +1731,7 @@ async fn kubernetes_pod_discovery_http_json_errors_remaining_endpoints_and_with_
 /// `discovery/kubernetes/pod.go` when a pod leaves the store.
 #[tokio::test]
 async fn pod_removed_between_refreshes_is_reported_as_an_empty_group() {
+    common::install_crypto_provider();
     let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .await
         .unwrap();
@@ -1864,6 +1874,7 @@ fn sorted_sources(groups: &[prometheus_scrape_manager::discovery::TargetGroup]) 
 /// disappearing at once is the extreme case of that comparison.
 #[tokio::test]
 async fn pod_removals_survive_a_failed_refresh_and_an_empty_pod_list() {
+    common::install_crypto_provider();
     let addr = spawn_scripted_api(vec![
         ("200 OK", TWO_PODS),
         (
@@ -1909,6 +1920,7 @@ async fn pod_removals_survive_a_failed_refresh_and_an_empty_pod_list() {
 /// targets that this clone never reported.
 #[tokio::test]
 async fn a_clone_does_not_inherit_the_originals_reported_sources() {
+    common::install_crypto_provider();
     use std::time::Duration;
 
     let addr = spawn_scripted_api(vec![("200 OK", TWO_PODS), ("200 OK", r#"{"items": []}"#)]).await;

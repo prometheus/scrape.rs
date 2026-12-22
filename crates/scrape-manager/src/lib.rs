@@ -15,6 +15,15 @@
 //!
 //! Re-exports [`prometheus_expfmt`] and [`prometheus_relabel`] and hosts the async runtime I/O
 //! layers for [`prometheus/scrape.rs`](https://github.com/prometheus/scrape.rs).
+//!
+//! # Features
+//!
+//! - `arrow` (enabled by default): enables streaming Arrow/OTAP decoding via
+//!   `prometheus-expfmt/arrow` (`ArrowScrapeSink`, `DecoderPool`, and `ScrapeManager::run_arrow`).
+//! - `rustls-aws-lc-rs` (enabled by default): enables `reqwest`'s `aws-lc-rs` crypto provider for
+//!   `rustls`. Disable default features to stay crypto-provider neutral; TLS remains enabled via
+//!   `reqwest/rustls-no-provider`, so callers must install a process-wide
+//!   `rustls::crypto::CryptoProvider` before constructing a `reqwest::Client`.
 
 pub use prometheus_expfmt as expfmt;
 pub use prometheus_relabel as relabel;
@@ -23,3 +32,8 @@ pub mod config;
 pub mod discovery;
 pub mod http_config;
 pub mod scrape;
+
+#[cfg(test)]
+pub(crate) fn install_test_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}

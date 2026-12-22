@@ -13,6 +13,8 @@
 
 //! Integration tests for [`DiscoveryManager`], driving discoverers defined outside the crate.
 
+mod common;
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -399,6 +401,7 @@ impl DiscoverySink for UntilConverged {
 /// with `SERVFAIL` is left out of the batch instead, so it keeps the target it resolved to before.
 #[tokio::test]
 async fn kubernetes_and_dns_discoverers_report_targets_and_removals_through_the_manager() {
+    common::install_crypto_provider();
     let removed = Arc::new(AtomicBool::new(false));
     let api_addr = spawn_pod_api(Arc::clone(&removed)).await;
     let servfails = Arc::new(AtomicUsize::new(0));

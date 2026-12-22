@@ -34,7 +34,7 @@ prost-build = "=0.14.4"
 prost-types = { version = "0.14" }
 protox = "0.10"
 regex = { version = "1" }
-reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }

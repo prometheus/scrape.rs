@@ -261,6 +261,10 @@ pub fn arrow_to_metric_families(
 ) -> Result<Vec<dto::MetricFamily>, DecodeError>;
 ```
 
+### TLS and crypto-provider neutrality
+
+`prometheus-scrape-manager` enables `reqwest` with `default-features = false` and `features = ["http2", "rustls-no-provider"]`, keeping `rustls` as the TLS backend without forcing a specific cryptographic provider on downstream consumers. The default `rustls-aws-lc-rs` feature forwards `reqwest/rustls` so standalone callers work out of the box. Consumers that supply their own provider (such as `ring`, `openssl`, or `symcrypt` in `open-telemetry/otel-arrow`) depend on `prometheus-scrape-manager` with `default-features = false, features = ["arrow"]` and install a process-wide `rustls::crypto::CryptoProvider` before building an HTTP client.
+
 ### Bounded scrape scheduling and memory pools
 
 `prometheus-scrape-manager` (`crates/scrape-manager`) schedules periodic HTTP scrapes and feeds wire payloads into `ArrowDecoder` with bounded scratch memory. Go Prometheus spawns one goroutine, `scrapeCache`, and `gzip.Reader` per target in [`scrape/scrape.go`](https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/scrape.go#L510-L584) and pulls from an unbounded `sync.Pool` buffer allocator in [`scrapeAndReport`](https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/scrape.go#L1568-L1575), so working-set memory grows when many targets return responses at the same time. `ScrapeManager` decouples schedule concurrency from buffer and decoder residency:

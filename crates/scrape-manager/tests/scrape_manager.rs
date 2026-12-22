@@ -13,6 +13,8 @@
 
 //! Integration tests for `prometheus_scrape_manager::scrape::ScrapeManager`.
 
+mod common;
+
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
@@ -366,6 +368,7 @@ async fn real_http_concurrent_header_stalls_complete_in_parallel_with_bounded_bu
             NonZeroUsize::new(1).unwrap(),
         ));
 
+    common::install_crypto_provider();
     let manager = ScrapeManager::with_reqwest(cfg).expect("reqwest manager");
 
     let raw_sink = RecordingRawSink::new();

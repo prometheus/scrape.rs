@@ -17,8 +17,12 @@ exclude = [
 publish = false
 
 [features]
-default = ["arrow"]
+default = ["arrow", "rustls-aws-lc-rs"]
 arrow = ["prometheus-expfmt/arrow"]
+# Enables reqwest's default aws-lc-rs crypto provider for rustls. Disable default features to keep
+# TLS crypto-provider neutral: TLS stays enabled via reqwest/rustls-no-provider, and callers must
+# install a process-wide `rustls::crypto::CryptoProvider` before building an HTTP client.
+rustls-aws-lc-rs = ["reqwest/rustls"]
 
 [dependencies]
 base64 = { workspace = true }

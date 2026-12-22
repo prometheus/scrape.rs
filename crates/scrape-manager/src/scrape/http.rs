@@ -651,6 +651,7 @@ mod tests {
 
     #[tokio::test]
     async fn reqwest_fetcher_handles_gzip_headers_and_gzip_bomb_limit() {
+        crate::install_test_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
 
@@ -737,6 +738,7 @@ demo_requests_total{instance=\"b\",method=\"POST\"} 40\n\
 
     #[tokio::test]
     async fn body_buffer_pool_wait_does_not_count_against_scrape_timeout() {
+        crate::install_test_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
 
@@ -781,6 +783,7 @@ demo_requests_total{instance=\"b\",method=\"POST\"} 40\n\
 
     #[tokio::test]
     async fn scrape_timestamp_is_taken_before_a_slow_body_is_read() {
+        crate::install_test_crypto_provider();
         const BODY_DELAY: Duration = Duration::from_millis(250);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -848,6 +851,7 @@ demo_requests_total{instance=\"b\",method=\"POST\"} 40\n\
 
     #[tokio::test]
     async fn reqwest_fetcher_rejects_non_200_bad_encoding_large_content_length_and_timeouts() {
+        crate::install_test_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
 
