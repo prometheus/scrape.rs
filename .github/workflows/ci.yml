@@ -72,6 +72,10 @@ jobs:
       # on.
       - name: Build (all features)
         run: mise run build
+      # Compiles prometheus-scrape-manager without --all-targets (so
+      # [dev-dependencies] cannot unify rustls/aws-lc-rs) and checks
+      # `cargo tree -e normal --target all` to reject any transitive TLS crypto
+      # provider crate when rustls-aws-lc-rs is disabled.
       - name: Check crypto-provider neutrality (scrape-manager)
         run: mise run crypto-neutral-check
       - name: Check rustdoc
