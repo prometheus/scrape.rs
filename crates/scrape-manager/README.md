@@ -20,9 +20,8 @@ The optional `metrics` feature registers Prometheus's own scrape and service dis
 ```rust,ignore
 let mut registry = prometheus_client::registry::Registry::default();
 let scrape_metrics = ScrapeMetrics::register(&mut registry);
-let refresh_metrics = RefreshMetrics::register(&mut registry);
-let sd_metrics = DiscoveryMetrics::register(&mut registry, "scrape", refresh_metrics);
+let sd_metrics = DiscoveryMetrics::register(&mut registry);
 
 let scrape = ScrapeManager::with_reqwest(config)?.with_metrics(&scrape_metrics);
-let discovery = DiscoveryManager::new().with_metrics(sd_metrics);
+let discovery = DiscoveryManager::new().with_metrics(&sd_metrics, "scrape");
 ```

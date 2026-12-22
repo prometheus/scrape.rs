@@ -32,7 +32,7 @@ pub use kubernetes::{
 };
 pub use manager::{DEFAULT_UPDATE_INTERVAL, DiscoveryManager, DiscoverySink};
 #[cfg(feature = "metrics")]
-pub use metrics::{DiscoveryMetrics, RefreshMetrics};
+pub use metrics::DiscoveryMetrics;
 pub use prometheus_relabel::{ADDRESS_LABEL, LabelSet, ValidationScheme};
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};

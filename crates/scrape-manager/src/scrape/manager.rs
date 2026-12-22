@@ -11,7 +11,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -419,7 +420,10 @@ impl<F: TargetFetcher> ScrapeManager<F> {
             .await;
 
         let report = match decode_outcome {
-            ControlFlow::Break(()) => return ControlFlow::Break(()),
+            ControlFlow::Break(()) => {
+                self.recorder.scrape(started.elapsed(), false);
+                return ControlFlow::Break(());
+            }
             ControlFlow::Continue((points, batches, Ok(()))) => {
                 self.counters.succeeded.fetch_add(1, Ordering::Relaxed);
                 self.counters
@@ -755,13 +759,10 @@ impl<F: TargetFetcher> ScrapeManager<F> {
         Exec: Fn(Arc<ScrapeTarget>) -> Fut,
         Fut: Future<Output = ControlFlow<()>>,
     {
-        let sync_started = StdInstant::now();
-        let mut targets: Vec<Arc<ScrapeTarget>> =
-            initial_targets.into_iter().map(Arc::new).collect();
-        self.recorder.sync(targets.len(), sync_started.elapsed());
         // When each target's last scrape started, for the interval length histogram. Only
         // filled when metrics are recorded.
         let mut last_started: HashMap<Arc<ScrapeTarget>, Instant> = HashMap::new();
+        let mut targets = self.sync_cycle_targets(initial_targets, &mut last_started);
         let interval = self.config.scrape_interval;
         let start_now = Instant::now();
         let mut next_due = start_now
@@ -790,12 +791,22 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                     }
                     next_due = advanced_due;
 
+                    let cycle_started = now;
                     let snapshot = targets.clone();
                     for target in snapshot {
                         if self.recorder.enabled() {
                             let now = Instant::now();
-                            if let Some(prev) = last_started.insert(Arc::clone(&target), now) {
-                                self.recorder.interval(now.saturating_duration_since(prev));
+                            match last_started.entry(Arc::clone(&target)) {
+                                Entry::Vacant(entry) => {
+                                    entry.insert(now);
+                                }
+                                // A target listed twice is scraped twice per cycle, but only its
+                                // first scrape in a cycle starts a new interval.
+                                Entry::Occupied(mut entry) if *entry.get() < cycle_started => {
+                                    let prev = entry.insert(now);
+                                    self.recorder.interval(now.saturating_duration_since(prev));
+                                }
+                                Entry::Occupied(_) => {}
                             }
                         }
                         let fut = exec_one(target);
@@ -844,7 +855,10 @@ impl<F: TargetFetcher> ScrapeManager<F> {
         }
     }
 
-    /// Replaces the cycle tick target list, keeping the last scrape start of targets that stay.
+    /// Builds the cycle tick target list, keeping the last scrape start of targets that stay.
+    ///
+    /// The list keeps duplicates, which are scraped once per listing, but the targets gauge
+    /// counts distinct targets like the jittered schedule and Go `scrapePool.Sync`.
     fn sync_cycle_targets(
         &self,
         new_targets: Vec<ScrapeTarget>,
@@ -861,7 +875,10 @@ impl<F: TargetFetcher> ScrapeManager<F> {
             }
             *last_started = kept;
         }
-        self.recorder.sync(targets.len(), started.elapsed());
+        if self.recorder.enabled() {
+            let distinct = targets.iter().collect::<HashSet<_>>().len();
+            self.recorder.sync(distinct, started.elapsed());
+        }
         targets
     }
 

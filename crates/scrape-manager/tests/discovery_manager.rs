@@ -86,10 +86,6 @@ impl Discoverer for StaticDiscoverer {
         self.next += 1;
         Box::pin(std::future::ready(Ok(groups)))
     }
-
-    fn mechanism(&self) -> &'static str {
-        "static"
-    }
 }
 
 struct Collector {

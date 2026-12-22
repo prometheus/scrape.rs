@@ -73,6 +73,29 @@ pub trait Discoverer {
     fn refresh(&mut self) -> RefreshFuture<'_>;
 
     /// Names the discovery mechanism, such as `dns` or `kubernetes`, matching the `Mech` that
-    /// Prometheus passes to `refresh.NewDiscovery`. It labels the refresh metrics of the provider.
-    fn mechanism(&self) -> &'static str;
+    /// Prometheus passes to `refresh.NewDiscovery`. It labels the refresh metrics of the provider
+    /// and is read only with the `metrics` feature.
+    ///
+    /// Defaults to `unknown`, so implementations that do not record metrics need not name one.
+    fn mechanism(&self) -> &'static str {
+        "unknown"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Unnamed;
+
+    impl Discoverer for Unnamed {
+        fn refresh(&mut self) -> RefreshFuture<'_> {
+            Box::pin(std::future::ready(Ok(Vec::new())))
+        }
+    }
+
+    #[test]
+    fn mechanism_defaults_to_unknown() {
+        assert_eq!(Unnamed.mechanism(), "unknown");
+    }
 }

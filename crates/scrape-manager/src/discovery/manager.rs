@@ -186,7 +186,7 @@ pub struct DiscoveryManager {
     pending: bool,
     update_interval: Duration,
     #[cfg(feature = "metrics")]
-    metrics: Option<DiscoveryMetrics>,
+    metrics: Option<(DiscoveryMetrics, String)>,
 }
 
 impl Default for DiscoveryManager {
@@ -210,11 +210,12 @@ impl DiscoveryManager {
         }
     }
 
-    /// Records provider refreshes and target set updates in `metrics`.
+    /// Records provider refreshes and target set updates in `metrics`, under the `name` label
+    /// `name`. Prometheus names its managers `scrape` and `notify`.
     #[cfg(feature = "metrics")]
     #[must_use]
-    pub fn with_metrics(mut self, metrics: DiscoveryMetrics) -> Self {
-        self.metrics = Some(metrics);
+    pub fn with_metrics(mut self, metrics: &DiscoveryMetrics, name: impl Into<String>) -> Self {
+        self.metrics = Some((metrics.clone(), name.into()));
         self
     }
 
