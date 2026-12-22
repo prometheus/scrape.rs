@@ -49,7 +49,7 @@ use crate::format::{Format, FormatType, is_open_metrics_20_version};
 use crate::parse::{
     Entry, LabelSpan, METRIC_NAME_LABEL, MetricType, OmScratch, OpenMetrics2Parser,
     OpenMetrics2ParserState, OpenMetricsParser, OpenMetricsParserState, ParseError, Parser,
-    PromParser, PromParserState, parse_go_float, unescape_bytes_into,
+    PromParser, PromParserState, normalize_float_label, parse_go_float, unescape_bytes_into,
 };
 use crate::parse::{ProtobufParser, ProtobufParserState};
 
@@ -1731,18 +1731,48 @@ impl ArrowDecoder {
         Ok(())
     }
 
-    #[inline]
     /// Checks the labels of the current text series against [`DecodeOptions::label_limits`].
+    ///
+    /// Like the parsers' `labels`, it measures `le` on a histogram and `quantile` on a summary
+    /// after Go's `normalizeFloatsInLabelValues`, so `le="1"` counts as `1.0`.
     fn check_series_label_limits(
         &mut self,
         parser: &ActiveParser<'_>,
         opts: &DecodeOptions,
     ) -> Result<(), DecodeError> {
         let (raw_name, label_spans, full_input, _, _) = parser.raw_series_parts();
-        let labels = label_spans.iter().map(|span| {
+        let metric_type = parser.metric_type().1;
+        let float_label = match metric_type {
+            MetricType::Histogram => Some(crate::parse::BUCKET_LABEL),
+            MetricType::Summary => Some(crate::parse::QUANTILE_LABEL),
+            _ => None,
+        };
+        // An escaped label name is never `le` or `quantile`, and a value with an escape is not
+        // a float, so the raw bytes are enough to find and normalize the value. A value with an
+        // escape stays escaped so it is measured unescaped.
+        let normalized = float_label.and_then(|label| {
+            let index = label_spans
+                .iter()
+                .position(|span| &full_input[span.name_start..span.name_end] == label.as_bytes())?;
+            let span = &label_spans[index];
+            let raw = std::str::from_utf8(&full_input[span.val_start..span.val_end])
+                .ok()
+                .filter(|raw| !raw.contains('\\'))?;
+            Some((
+                index,
+                normalize_float_label(metric_type, label, std::borrow::Cow::Borrowed(raw)),
+            ))
+        });
+        let labels = label_spans.iter().enumerate().map(|(index, span)| {
+            let value = match &normalized {
+                Some((normalized_index, value)) if *normalized_index == index => {
+                    Text::plain(value.as_bytes())
+                }
+                _ => Text::escaped(&full_input[span.val_start..span.val_end]),
+            };
             (
                 Text::escaped(&full_input[span.name_start..span.name_end]),
-                Text::escaped(&full_input[span.val_start..span.val_end]),
+                value,
             )
         });
         opts.label_limits.check(
@@ -1781,6 +1811,7 @@ impl ArrowDecoder {
         Ok(())
     }
 
+    #[inline]
     fn ingest_series_entry<const TRACKED: bool>(
         &mut self,
         parser: &mut ActiveParser<'_>,

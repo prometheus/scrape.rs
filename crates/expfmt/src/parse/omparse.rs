@@ -722,7 +722,7 @@ fn is_float_label(metric_type: MetricType, name: &str) -> bool {
 
 /// Go's `normalizeFloatsInLabelValues`: `le` on histograms and `quantile` on summaries
 /// use OpenMetrics float formatting. Keeps `value` borrowed when it is already canonical.
-pub(super) fn normalize_float_label<'v>(
+pub(crate) fn normalize_float_label<'v>(
     metric_type: MetricType,
     name: &str,
     value: Cow<'v, str>,

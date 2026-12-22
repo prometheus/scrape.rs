@@ -240,6 +240,69 @@ fn label_limits_check_series_that_translation_drops() {
     );
 }
 
+// Go checks the label set after `normalizeFloatsInLabelValues`, which rewrites `le` on a
+// histogram and `quantile` on a summary:
+// https://github.com/prometheus/prometheus/blob/v0.315.1/model/textparse/promparse.go#L265
+#[test]
+fn label_limits_measure_normalized_le_and_quantile_values() {
+    // In OpenMetrics 2.0 a `_bucket` line starts its own family, so neither Go nor the parser
+    // normalizes it, and composite values inject normalized `le` and `quantile` labels.
+    for format in [&Format::TEXT, &Format::OPEN_METRICS_1_0_0] {
+        let eof = if format == &Format::TEXT {
+            ""
+        } else {
+            "# EOF\n"
+        };
+        let decode = |input: &str| {
+            limit_error(
+                &format!("{input}{eof}"),
+                format,
+                DecodeOptions::new().with_label_limits(limits(0, 0, 8)),
+            )
+        };
+        // `1.000000000` is 11 bytes and becomes `1.0`.
+        let histogram = "# TYPE h histogram\nh_bucket{le=\"1.000000000\"} 1\nh_bucket{le=\"+Inf\"} 1\nh_count 1\n";
+        assert_eq!(decode(histogram), None, "{format:?}");
+        let summary = "# TYPE s summary\ns{quantile=\"0.5000000000\"} 1\ns_count 1\n";
+        assert_eq!(decode(summary), None, "{format:?}");
+        // `12345678` is 8 bytes and becomes `1.2345678e+07`, which Go reports.
+        let longer =
+            "# TYPE h histogram\nh_bucket{le=\"12345678\"} 1\nh_bucket{le=\"+Inf\"} 1\nh_count 1\n";
+        assert_eq!(
+            decode(longer).as_deref(),
+            Some(
+                "label_value_length_limit exceeded (metric: h_bucket, label name: le, value: \"1.2345678e+07\", length: 13, limit: 8)"
+            ),
+            "{format:?}"
+        );
+        // Only the `le` value is normalized.
+        let sibling = "# TYPE h histogram\nh_bucket{a=\"123456789\",le=\"1\"} 1\nh_bucket{a=\"1\",le=\"+Inf\"} 1\nh_count 1\n";
+        assert_eq!(
+            decode(sibling).as_deref(),
+            Some(
+                "label_value_length_limit exceeded (metric: h_bucket, label name: a, value: \"123456789\", length: 9, limit: 8)"
+            ),
+            "{format:?}"
+        );
+        // Other families keep the raw value.
+        let gauge = "# TYPE g gauge\ng{le=\"1.000000000\"} 1\n";
+        assert!(decode(gauge).is_some(), "{format:?}");
+    }
+}
+
+// A value with an escape is measured unescaped, even on `le`.
+#[test]
+fn label_limits_unescape_a_float_label_value_that_is_not_a_float() {
+    let opts = DecodeOptions::new().with_label_limits(limits(0, 0, 8));
+    // `a\\bcdefg` is 9 bytes raw and 8 unescaped.
+    let input = "# TYPE h histogram\nh_bucket{le=\"a\\\\bcdefg\"} 1\n";
+    if let Err(DecodeError::LabelLimit(err)) =
+        ArrowDecoder::new().decode(input.as_bytes(), &Format::TEXT, &opts)
+    {
+        panic!("unexpected label limit error: {err}");
+    }
+}
+
 #[test]
 fn label_limits_are_off_by_default() {
     let mut input = String::from("m{");
