@@ -14,6 +14,7 @@
 //! Layer 0 parser benchmarks.
 //! - `Parse`: Prometheus text 0.0.4 and OpenMetrics 1.0/2.0, each op reads every sample like
 //!   Go's scrape loop.
+//! - `ParseNHCB`: the same read through `NhcbParser`, which returns classic histograms as NHCB.
 //! - `ParsePromProto`: the protobuf parser, mirroring Go's `BenchmarkParsePromProto` in
 //!   `model/textparse/benchmark_test.go`: every entry is read with its accessor, then labels,
 //!   start timestamp, and all exemplars.
@@ -30,7 +31,8 @@ use std::path::Path;
 
 use benchfmt::{CountingAlloc, Suite};
 use prometheus_expfmt::__bench::{
-    Entry, LabelsBuffer, OpenMetrics2Parser, OpenMetricsParser, Parser, PromParser, ProtobufParser,
+    Entry, LabelsBuffer, NhcbParser, OpenMetrics2Parser, OpenMetricsParser, Parser, PromParser,
+    ProtobufParser,
 };
 
 #[global_allocator]
@@ -144,6 +146,38 @@ fn main() {
             b.report_allocs();
             while b.keep_running() {
                 read_all(PromParser::new(black_box(input)), &mut labels);
+            }
+        });
+    }
+
+    for (case, format) in [
+        ("alltypes", "om"),
+        ("alltypes", "om2"),
+        ("histograms", "om"),
+        ("histograms", "om2"),
+        ("alltypes.237mfs", "prom"),
+    ] {
+        let file = if format == "prom" {
+            format!("{case}.prom.txt")
+        } else {
+            format!("{case}.bench.{format}.txt")
+        };
+        let input: &'static [u8] = fs::read(root.join(file)).unwrap().leak();
+        let parse: fn(&'static [u8], &mut LabelsBuffer<'static>) = match format {
+            "om" => {
+                |input, labels| read_all(NhcbParser::new(OpenMetricsParser::new(input)), labels)
+            }
+            "om2" => {
+                |input, labels| read_all(NhcbParser::new(OpenMetrics2Parser::new(input)), labels)
+            }
+            _ => |input, labels| read_all(NhcbParser::new(PromParser::new(input)), labels),
+        };
+        suite = suite.bench(format!("ParseNHCB/case={case}/format={format}"), move |b| {
+            let mut labels = LabelsBuffer::new();
+            b.set_bytes(input.len() as u64);
+            b.report_allocs();
+            while b.keep_running() {
+                parse(black_box(input), &mut labels);
             }
         });
     }

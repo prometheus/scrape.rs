@@ -28,7 +28,9 @@
 // testdata/textparse/TestProtobufParse.pb and TestProtobufParseWithNHCB.pb, and writes
 // the entries textparse.NewProtobufParser returns to testdata/protobufparse/, with
 // classic histograms converted to NHCB. It also marshals the hand-written NHCB
-// cases from testdata/nhcb/*.prototxt to testdata/nhcb/*.pb.
+// cases from testdata/nhcb/*.prototxt to testdata/nhcb/*.pb. It also extracts the text
+// inputs of nhcbparse_test.go to testdata/textparse/, and writes the entries
+// textparse.NewNHCBParser returns around each text parser to testdata/nhcbparse/.
 package main
 
 import (
@@ -99,6 +101,12 @@ func run() error {
 	}
 	synced = append(synced, textparseFiles...)
 
+	nhcbTextFiles, err := copyDirFiles(filepath.Join("testdata", "nhcbtext"), filepath.Join(outRoot, "nhcbtext"), outRoot)
+	if err != nil {
+		return err
+	}
+	synced = append(synced, nhcbTextFiles...)
+
 	omErrorFiles, err := copyDirFiles(filepath.Join("testdata", "omerrors"), filepath.Join(outRoot, "omerrors"), outRoot)
 	if err != nil {
 		return err
@@ -166,6 +174,12 @@ func run() error {
 	}
 	synced = append(synced, nhcbInputs...)
 
+	nhcbTextInputs, err := writeNHCBTextInputs(outRoot, filepath.Join(promMod.Dir, "model", "textparse", "nhcbparse_test.go"))
+	if err != nil {
+		return err
+	}
+	synced = append(synced, nhcbTextInputs...)
+
 	promParseFiles, err := writePromParseExpected(outRoot)
 	if err != nil {
 		return err
@@ -189,6 +203,12 @@ func run() error {
 		return err
 	}
 	synced = append(synced, protobufParseFiles...)
+
+	nhcbParseFiles, err := writeNHCBParseExpected(outRoot)
+	if err != nil {
+		return err
+	}
+	synced = append(synced, nhcbParseFiles...)
 
 	configFiles, err := copyDirFilesRecursive(
 		filepath.Join(promMod.Dir, "config", "testdata"),
@@ -331,7 +351,12 @@ func copyDirFilesRecursive(srcDir, dstDir, outRoot string) ([]string, error) {
 // `input += ...` literal, in source order. Assignments inside nested blocks are ignored
 // because they belong to subtests or conditional paths, not to the shared input.
 func extractFuncInputLiteral(srcFile, funcName string) (string, error) {
-	fset, assigns, err := topLevelAssigns(srcFile, funcName, "input")
+	return extractFuncVarLiteral(srcFile, funcName, "input")
+}
+
+// extractFuncVarLiteral is extractFuncInputLiteral for a variable named varName.
+func extractFuncVarLiteral(srcFile, funcName, varName string) (string, error) {
+	fset, assigns, err := topLevelAssigns(srcFile, funcName, varName)
 	if err != nil {
 		return "", err
 	}
@@ -343,17 +368,17 @@ func extractFuncInputLiteral(srcFile, funcName string) (string, error) {
 			continue
 		}
 		if found && assign.Tok != token.ADD_ASSIGN {
-			return "", fmt.Errorf("%s: unsupported input %s in %s", pos, assign.Tok, funcName)
+			return "", fmt.Errorf("%s: unsupported %s %s in %s", pos, varName, assign.Tok, funcName)
 		}
 		val, ok := evalStringExpr(assign.Rhs[0])
 		if !ok {
-			return "", fmt.Errorf("%s: input %s with a non-literal expression in %s", pos, assign.Tok, funcName)
+			return "", fmt.Errorf("%s: %s %s with a non-literal expression in %s", pos, varName, assign.Tok, funcName)
 		}
 		extracted += val
 		found = true
 	}
 	if !found {
-		return "", fmt.Errorf("could not find input literal in %s (%s)", funcName, srcFile)
+		return "", fmt.Errorf("could not find %s literal in %s (%s)", varName, funcName, srcFile)
 	}
 	return extracted, nil
 }

@@ -1,0 +1,14 @@
+help "test_histogram1" "Test histogram 1"
+type "test_histogram1" histogram
+series "test_histogram1_count" 4065e00000000000 1234568 "__name__"="test_histogram1_count"
+st 1000
+series "test_histogram1_sum" 3f4b22279eab7b5d 1234568 "__name__"="test_histogram1_sum"
+st 1000
+series "test_histogram1_bucket{le=\"-0.0004899999999999998\"}" 4000000000000000 1234568 "__name__"="test_histogram1_bucket" "le"="-0.0004899999999999998"
+st 1000
+series "test_histogram1_bucket{le=\"-0.0003899999999999998\"}" 4010000000000000 1234568 "__name__"="test_histogram1_bucket" "le"="-0.0003899999999999998"
+st 1000
+series "test_histogram1_bucket{le=\"-0.0002899999999999998\"}" 4030000000000000 1234568 "__name__"="test_histogram1_bucket" "le"="-0.0002899999999999998"
+st 1000
+series "test_histogram1_bucket{le=\"+Inf\"}" 4065e00000000000 1234568 "__name__"="test_histogram1_bucket" "le"="+Inf"
+st 1000

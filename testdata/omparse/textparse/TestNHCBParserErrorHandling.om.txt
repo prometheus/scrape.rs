@@ -1,0 +1,18 @@
+help "something" "Histogram with non cumulative buckets"
+type "something" histogram
+series "something_count" 4032000000000000 - "__name__"="something_count"
+st 1520430001000
+series "something_sum" 4113d2d59999999a - "__name__"="something_sum"
+st 1520430001000
+series "something_bucket{le=\"0.0\"}" 4032000000000000 - "__name__"="something_bucket" "le"="0.0"
+st 1520430001000
+series "something_bucket{le=\"+Inf\"}" 3ff0000000000000 - "__name__"="something_bucket" "le"="+Inf"
+st 1520430001000
+series "something_count{a=\"b\"}" 4022000000000000 - "__name__"="something_count" "a"="b"
+st 1520430002000
+series "something_sum{a=\"b\"}" 40e4916000000000 - "__name__"="something_sum" "a"="b"
+st 1520430002000
+series "something_bucket{a=\"b\",le=\"0.0\"}" 3ff0000000000000 - "__name__"="something_bucket" "a"="b" "le"="0.0"
+st 1520430002000
+series "something_bucket{a=\"b\",le=\"+Inf\"}" 4022000000000000 - "__name__"="something_bucket" "a"="b" "le"="+Inf"
+st 1520430002000

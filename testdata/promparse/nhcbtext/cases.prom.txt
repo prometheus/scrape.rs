@@ -1,0 +1,65 @@
+type "quoted" histogram
+series "quoted_bucket{a=\"q\\\"b\\\\s\\nn\x09t\x07\x08\x0c\x0b\x0d\x01\x7f é\",le=\"1\"}" 3ff0000000000000 - "__name__"="quoted_bucket" "a"="q\"b\\s\x0an\x09t\x07\x08\x0c\x0b\x0d\x01\x7f é" "le"="1.0"
+series "quoted_bucket{a=\"q\\\"b\\\\s\\nn\x09t\x07\x08\x0c\x0b\x0d\x01\x7f é\",le=\"+Inf\"}" 4000000000000000 - "__name__"="quoted_bucket" "a"="q\"b\\s\x0an\x09t\x07\x08\x0c\x0b\x0d\x01\x7f é" "le"="+Inf"
+series "quoted_count{a=\"q\\\"b\\\\s\\nn\x09t\x07\x08\x0c\x0b\x0d\x01\x7f é\"}" 4000000000000000 - "__name__"="quoted_count" "a"="q\"b\\s\x0an\x09t\x07\x08\x0c\x0b\x0d\x01\x7f é"
+series "quoted_sum{a=\"q\\\"b\\\\s\\nn\x09t\x07\x08\x0c\x0b\x0d\x01\x7f é\"}" 4008000000000000 - "__name__"="quoted_sum" "a"="q\"b\\s\x0an\x09t\x07\x08\x0c\x0b\x0d\x01\x7f é"
+type "names" histogram
+series "names_bucket{\"9a\"=\"w\",\"_a_9\"=\"x\",\"a.b\"=\"y\",le=\"+Inf\"}" 3ff0000000000000 - "9a"="w" "__name__"="names_bucket" "_a_9"="x" "a.b"="y" "le"="+Inf"
+series "names_count{\"9a\"=\"w\",\"_a_9\"=\"x\",\"a.b\"=\"y\"}" 3ff0000000000000 - "9a"="w" "__name__"="names_count" "_a_9"="x" "a.b"="y"
+series "names_sum{\"9a\"=\"w\",\"_a_9\"=\"x\",\"a.b\"=\"y\"}" 3ff0000000000000 - "9a"="w" "__name__"="names_sum" "_a_9"="x" "a.b"="y"
+type "mismatch" histogram
+series "mismatch_bucket{le=\"1\"}" 3ff0000000000000 - "__name__"="mismatch_bucket" "le"="1.0"
+series "mismatch_bucket{le=\"+Inf\"}" 4000000000000000 - "__name__"="mismatch_bucket" "le"="+Inf"
+series "mismatch_count" 4008000000000000 - "__name__"="mismatch_count"
+series "mismatch_sum" 3ff0000000000000 - "__name__"="mismatch_sum"
+type "negative_count" histogram
+series "negative_count_count" bff0000000000000 - "__name__"="negative_count_count"
+series "negative_count_sum" 3ff0000000000000 - "__name__"="negative_count_sum"
+type "no_count" histogram
+series "no_count_bucket{le=\"1\"}" 3ff0000000000000 - "__name__"="no_count_bucket" "le"="1.0"
+series "no_count_bucket{le=\"+Inf\"}" 4000000000000000 - "__name__"="no_count_bucket" "le"="+Inf"
+series "no_count_sum" 3ff0000000000000 - "__name__"="no_count_sum"
+type "only_count" histogram
+series "only_count_count" 4008000000000000 - "__name__"="only_count_count"
+type "bad_le" histogram
+series "bad_le_bucket{le=\"x\"}" 3ff0000000000000 - "__name__"="bad_le_bucket" "le"="x"
+series "bad_le_bucket{le=\"NaN\"}" 3ff0000000000000 - "__name__"="bad_le_bucket" "le"="NaN"
+series "bad_le_bucket" 3ff0000000000000 - "__name__"="bad_le_bucket"
+series "bad_le_bucket{le=\"+Inf\"}" 3ff0000000000000 - "__name__"="bad_le_bucket" "le"="+Inf"
+type "interrupted" histogram
+series "interrupted_bucket{le=\"+Inf\"}" 3ff0000000000000 - "__name__"="interrupted_bucket" "le"="+Inf"
+series "other" 4014000000000000 - "__name__"="other"
+series "interrupted_count" 3ff0000000000000 - "__name__"="interrupted_count"
+series "interrupted" 401c000000000000 - "__name__"="interrupted"
+series "interrupted_sum" 4000000000000000 - "__name__"="interrupted_sum"
+type "not_cumulative" histogram
+series "not_cumulative_bucket{le=\"1\"}" 4000000000000000 - "__name__"="not_cumulative_bucket" "le"="1.0"
+series "not_cumulative_bucket{le=\"+Inf\"}" 3ff0000000000000 - "__name__"="not_cumulative_bucket" "le"="+Inf"
+type "after_rejected" histogram
+series "after_rejected_bucket{le=\"+Inf\"}" 3ff0000000000000 - "__name__"="after_rejected_bucket" "le"="+Inf"
+type "timestamps" histogram
+series "timestamps_bucket{le=\"+Inf\"}" 3ff0000000000000 1000 "__name__"="timestamps_bucket" "le"="+Inf"
+series "timestamps_count" 3ff0000000000000 2000 "__name__"="timestamps_count"
+series "next_series" 3ff0000000000000 3000 "__name__"="next_series"
+type "floats" histogram
+series "floats_bucket{le=\"1\"}" 3fe0000000000000 - "__name__"="floats_bucket" "le"="1.0"
+series "floats_bucket{le=\"+Inf\"}" 3ff8000000000000 - "__name__"="floats_bucket" "le"="+Inf"
+series "floats_count" 3ff8000000000000 - "__name__"="floats_count"
+series "floats_sum" 4000000000000000 - "__name__"="floats_sum"
+type "unsorted" histogram
+series "unsorted_bucket{le=\"10\"}" 4014000000000000 - "__name__"="unsorted_bucket" "le"="10.0"
+series "unsorted_bucket{le=\"1\"}" 4000000000000000 - "__name__"="unsorted_bucket" "le"="1.0"
+series "unsorted_bucket{le=\"1\"}" 4008000000000000 - "__name__"="unsorted_bucket" "le"="1.0"
+series "unsorted_bucket{le=\"5\"}" 4010000000000000 - "__name__"="unsorted_bucket" "le"="5.0"
+series "unsorted_bucket{le=\"+Inf\"}" 4018000000000000 - "__name__"="unsorted_bucket" "le"="+Inf"
+series "unsorted_count" 4018000000000000 - "__name__"="unsorted_count"
+type "sparse" histogram
+series "sparse_bucket{le=\"1\"}" 0000000000000000 - "__name__"="sparse_bucket" "le"="1.0"
+series "sparse_bucket{le=\"2\"}" 0000000000000000 - "__name__"="sparse_bucket" "le"="2.0"
+series "sparse_bucket{le=\"3\"}" 0000000000000000 - "__name__"="sparse_bucket" "le"="3.0"
+series "sparse_bucket{le=\"4\"}" 0000000000000000 - "__name__"="sparse_bucket" "le"="4.0"
+series "sparse_bucket{le=\"5\"}" 4010000000000000 - "__name__"="sparse_bucket" "le"="5.0"
+series "sparse_bucket{le=\"6\"}" 4010000000000000 - "__name__"="sparse_bucket" "le"="6.0"
+series "sparse_bucket{le=\"+Inf\"}" 4010000000000000 - "__name__"="sparse_bucket" "le"="+Inf"
+type "gauge_like" gauge
+series "gauge_like_bucket{le=\"1\"}" 3ff0000000000000 - "__name__"="gauge_like_bucket" "le"="1"

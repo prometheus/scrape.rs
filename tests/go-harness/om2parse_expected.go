@@ -20,7 +20,6 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"github.com/prometheus/prometheus/model/labels"
@@ -33,6 +32,7 @@ const om2TestPrefix = "TestOpenMetrics2Parse"
 var om2ParseInputGlobs = []string{
 	"textparse/*.om2.txt",
 	"om2errors/*.om2.txt",
+	"nhcbtext/*.om2.txt",
 }
 
 // om2Unextractable lists the TestOpenMetrics2Parse* functions whose input is not a
@@ -161,21 +161,10 @@ func keyedStrings(fset *token.FileSet, node ast.Node, key string) ([]string, err
 // on each input and writes its entries, with a start timestamp per series, to
 // testdata/om2parse/.
 func writeOM2ParseExpected(outRoot string) ([]string, error) {
-	var inputs []string
-	for _, glob := range om2ParseInputGlobs {
-		matches, err := filepath.Glob(filepath.Join(outRoot, glob))
-		if err != nil {
-			return nil, fmt.Errorf("glob %s: %w", glob, err)
-		}
-		for _, match := range matches {
-			rel, err := filepath.Rel(outRoot, match)
-			if err != nil {
-				return nil, err
-			}
-			inputs = append(inputs, filepath.ToSlash(rel))
-		}
+	inputs, err := globInputs(outRoot, om2ParseInputGlobs)
+	if err != nil {
+		return nil, err
 	}
-	sort.Strings(inputs)
 
 	var written []string
 	for _, input := range inputs {

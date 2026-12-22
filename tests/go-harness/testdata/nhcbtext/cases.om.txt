@@ -1,0 +1,17 @@
+# TYPE h histogram
+h_bucket{le="1"} 1 # {id="a"} 0.5
+h_bucket{le="+Inf"} 2 # {id="b"} 3
+h 7
+h_count 2
+h_sum 3
+h_created 100
+# TYPE g histogram
+g_bucket{le="+Inf"} 1 # {id="c"} 1
+g_count 1
+g_sum 1
+g_created 200
+# TYPE gh gaugehistogram
+gh_bucket{le="+Inf"} 1
+gh_gcount 1
+gh_gsum 1
+# EOF
