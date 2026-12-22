@@ -535,6 +535,10 @@ impl<F: TargetFetcher> ScrapeManager<F> {
         // https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/scrape.go#L2062-L2068
         // The check runs after each decode step, so the chunk returned by the step that crosses
         // the limit is dropped too, even if all its samples are under the limit.
+        // TODO(#57): Past the limit Go's `limitAppender` only parses, but this still interns
+        // labels and builds Arrow chunks just to drop them, and a build error such as
+        // `DecodeError::TimestampOverflow` replaces the limit error. A parse-only mode in
+        // `ArrowDecoder` would fix both while keeping the full `samples_scraped` count.
         let sample_limit = self.config.sample_limit;
         let mut sample_limit_exceeded = false;
         let mut decoded_points = 0_u64;
@@ -646,11 +650,10 @@ impl<F: TargetFetcher> ScrapeManager<F> {
 
         guard.release();
         drop(body_lease);
-        let result = match sample_limit {
-            Some(limit) if sample_limit_exceeded => {
-                Err(ScrapeError::SampleLimitExceeded { limit: limit.get() })
-            }
-            _ => Ok(()),
+        let result = if sample_limit_exceeded {
+            Err(ScrapeError::SampleLimitExceeded)
+        } else {
+            Ok(())
         };
         ControlFlow::Continue((decoded_points, batches_emitted, result))
     }

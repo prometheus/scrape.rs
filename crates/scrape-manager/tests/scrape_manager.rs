@@ -756,7 +756,7 @@ async fn cooperative_arrow_decode_reports_partial_errors_reclaims_pools_on_break
 async fn sample_limit_counts_prometheus_samples_and_fails_the_scrape() {
     use std::num::NonZeroU64;
 
-    use prometheus_expfmt::arrow::OtapMetricRecords;
+    use prometheus_expfmt::arrow::{DecodeOptions, OtapMetricRecords, UntypedPolicy};
     use prometheus_scrape_manager::scrape::{ArrowScrapeSink, ScrapeReport};
 
     struct BodyFetcher(Vec<u8>, Format);
@@ -802,9 +802,20 @@ async fn sample_limit_counts_prometheus_samples_and_fails_the_scrape() {
         limit: Option<u64>,
         points_per_batch: usize,
     ) -> (ScrapeReport, usize) {
+        scrape_with(body, format, limit, points_per_batch, DecodeOptions::new()).await
+    }
+
+    async fn scrape_with(
+        body: &str,
+        format: Format,
+        limit: Option<u64>,
+        points_per_batch: usize,
+        decode_options: DecodeOptions,
+    ) -> (ScrapeReport, usize) {
         let cfg = ScrapeConfig::new("limits")
             .with_scheduling(SchedulingMode::sequential())
             .with_max_data_points_per_batch(points_per_batch)
+            .with_decode_options(decode_options)
             .with_sample_limit(limit.map(|l| NonZeroU64::new(l).expect("non-zero limit")));
         let manager =
             ScrapeManager::new(cfg, BodyFetcher(body.as_bytes().to_vec(), format)).expect("cfg");
@@ -848,8 +859,10 @@ async fn sample_limit_counts_prometheus_samples_and_fails_the_scrape() {
     let (report, points) = scrape(&gauges, Format::TEXT, Some(5), 2).await;
     assert!(!report.up);
     assert_eq!(report.error.as_deref(), Some("sample limit exceeded"));
-    assert!(report.batches_emitted > 0 && report.data_points_decoded < 10);
-    assert_eq!(points as u64, report.data_points_decoded);
+    assert_eq!(
+        (report.batches_emitted, report.data_points_decoded, points),
+        (2, 4, 4)
+    );
 
     // Decoding goes on after the limit, so a later parse error wins, as in Go.
     let mut missing_eof = String::from("# TYPE g gauge\n");
@@ -860,7 +873,7 @@ async fn sample_limit_counts_prometheus_samples_and_fails_the_scrape() {
     assert!(!report.up);
     let err = report.error.expect("error");
     assert!(err.starts_with("failed to decode"), "{err}");
-    let (report, _) = scrape(
+    let (report, points) = scrape(
         &format!("{missing_eof}# EOF\n"),
         Format::OPEN_METRICS_1_0_0,
         Some(5),
@@ -868,6 +881,22 @@ async fn sample_limit_counts_prometheus_samples_and_fails_the_scrape() {
     )
     .await;
     assert_eq!(report.error.as_deref(), Some("sample limit exceeded"));
+    assert_eq!(
+        (report.batches_emitted, report.data_points_decoded, points),
+        (2, 4, 4)
+    );
+
+    // Dropped untyped samples still count. The decode step that crosses the limit returns
+    // `DecodeStep::Done` without a chunk, and the scrape still fails.
+    let untyped = "a 1\nb 2\nc 3\n";
+    let drop_untyped = DecodeOptions::new().with_untyped_policy(UntypedPolicy::Drop);
+    let (report, points) = scrape_with(untyped, Format::TEXT, Some(3), 0, drop_untyped).await;
+    assert!(report.up, "{:?}", report.error);
+    assert_eq!((report.batches_emitted, points), (0, 0));
+    let (report, points) = scrape_with(untyped, Format::TEXT, Some(2), 0, drop_untyped).await;
+    assert!(!report.up);
+    assert_eq!(report.error.as_deref(), Some("sample limit exceeded"));
+    assert_eq!((report.batches_emitted, points), (0, 0));
 }
 
 // Ports the scrape outcomes of Go's `sample_limit` tests at v0.315.1. Their staleness and

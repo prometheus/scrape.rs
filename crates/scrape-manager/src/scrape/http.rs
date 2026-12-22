@@ -70,10 +70,7 @@ pub enum ScrapeError {
     /// The message is Go's `errSampleLimit` text.
     #[cfg(feature = "arrow")]
     #[error("sample limit exceeded")]
-    SampleLimitExceeded {
-        /// Configured sample limit that was exceeded.
-        limit: u64,
-    },
+    SampleLimitExceeded,
     /// Exposition payload failed syntax or Arrow decoding.
     #[cfg(feature = "arrow")]
     #[error("failed to decode exposition payload: {0}")]
