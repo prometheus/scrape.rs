@@ -16,7 +16,7 @@ The scrape loop drives concurrent futures with `FuturesUnordered` rather than `t
 `prometheus-scrape-manager` enables `reqwest`'s `rustls-no-provider` feature unconditionally and gates `reqwest`'s default `aws-lc-rs` provider behind the `rustls-aws-lc-rs` feature (enabled by default alongside `arrow`). Consumers that select their own `rustls` crypto provider (such as `ring`, `openssl`, or `symcrypt`) can disable default features:
 
 ```toml
-prometheus-scrape-manager = { version = "0.2", default-features = false, features = ["arrow"] }
+prometheus-scrape-manager = { git = "https://github.com/prometheus/scrape.rs", default-features = false, features = ["arrow"] }
 ```
 
 When `rustls-aws-lc-rs` is disabled, install a process-wide `rustls::crypto::CryptoProvider` before constructing a `reqwest::Client` via `HttpClientConfig::build_client`, `ReqwestFetcher::new`, `ScrapeManager::with_reqwest`, or `KubernetesPodDiscovery::new`.
