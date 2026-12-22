@@ -31,6 +31,7 @@ use crate::parse::{METRIC_NAME_LABEL, checked_timestamp_millis};
 use super::columns::{ExemplarTable, ms_to_ns, parse_hex_array};
 use super::family::CurrentFamily;
 use super::intern::StringInterner;
+use super::limits::Text;
 use super::native::{
     CUSTOM_BUCKETS_SCHEMA, EXPONENTIAL_SCHEMAS, NativeView, check_float_histogram,
     invalid_histogram, push_custom_buckets, push_exponential,
@@ -168,6 +169,9 @@ impl ArrowDecoder {
                 Entry::Series | Entry::Histogram => {
                     if !replayed {
                         self.samples_scraped += parser.go_sample_count();
+                        if opts.label_limits.is_enabled() {
+                            self.check_proto_label_limits(parser, opts)?;
+                        }
                     }
                     // The parser returns one series per summary, its `_count` series, as the
                     // decoder resets it with `skip_entry_bytes`.
@@ -515,6 +519,33 @@ impl ArrowDecoder {
             DpKind::Histogram
         };
         Ok(Some((kind, is_stale)))
+    }
+
+    /// Checks each series Go's parser returns for the current metric against
+    /// [`DecodeOptions::label_limits`].
+    fn check_proto_label_limits(
+        &mut self,
+        parser: &ProtobufParser<'_>,
+        opts: &DecodeOptions,
+    ) -> Result<(), DecodeError> {
+        let family = parser.family_name();
+        let labels =
+            parser.current_metric().label.iter().map(|&(name, value)| {
+                (Text::plain(name.as_bytes()), Text::plain(value.as_bytes()))
+            });
+        let limits = &opts.label_limits;
+        let name = &mut self.series_name_buf;
+        let scratch = &mut self.unescape_buf;
+        // A summary or classic histogram has one series per quantile or bucket, all with the
+        // metric's labels, so the labels are read once.
+        let scan = limits.scan(labels.clone(), scratch);
+        parser.try_for_each_go_series(|suffix, injected| {
+            name.clear();
+            name.extend_from_slice(family.as_bytes());
+            name.extend_from_slice(suffix.as_bytes());
+            limits.check_scanned(Text::plain(name), labels.clone(), scan, injected, scratch)
+        })?;
+        Ok(())
     }
 
     /// Interns the labels of a protobuf metric into `temp_attrs`, sorted by key ID, with the

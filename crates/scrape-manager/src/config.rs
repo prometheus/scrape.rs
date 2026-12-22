@@ -1104,6 +1104,15 @@ impl ScrapeConfig {
         #[cfg(feature = "arrow")]
         {
             cfg.sample_limit = std::num::NonZeroU64::new(self.sample_limit);
+            let limit = |value: u64| {
+                std::num::NonZeroUsize::new(usize::try_from(value).unwrap_or(usize::MAX))
+            };
+            cfg.decode_options = cfg.decode_options.with_label_limits(
+                prometheus_expfmt::arrow::LabelLimits::new()
+                    .with_label_limit(limit(self.label_limit))
+                    .with_label_name_length_limit(limit(self.label_name_length_limit))
+                    .with_label_value_length_limit(limit(self.label_value_length_limit)),
+            );
         }
         if !self.body_size_limit.is_zero() {
             cfg.max_body_bytes = usize::try_from(self.body_size_limit.0).unwrap_or(usize::MAX);
