@@ -263,7 +263,7 @@ pub fn arrow_to_metric_families(
 
 ### TLS and crypto-provider neutrality
 
-`prometheus-scrape-manager` enables `reqwest` with `default-features = false` and `features = ["http2", "rustls-no-provider"]`, keeping `rustls` as the TLS backend without forcing a specific cryptographic provider on downstream consumers. The default `rustls-aws-lc-rs` feature forwards `reqwest/rustls` so standalone callers work out of the box. Consumers that supply their own provider (such as `ring`, `openssl`, or `symcrypt` in `open-telemetry/otel-arrow`) depend on `prometheus-scrape-manager` with `default-features = false, features = ["arrow"]` and install a process-wide `rustls::crypto::CryptoProvider` before building an HTTP client.
+`prometheus-scrape-manager` enables `reqwest` with `default-features = false` and `features = ["http2", "rustls-no-provider"]`, keeping `rustls` as the TLS backend without forcing a specific cryptographic provider on downstream consumers. The default `rustls-aws-lc-rs` feature forwards `reqwest/rustls` so standalone callers work out of the box. Consumers that supply their own provider (such as `ring`, `openssl`, or `symcrypt` in `open-telemetry/otel-arrow`) depend on `prometheus-scrape-manager` with `default-features = false, features = ["arrow"]` and install a process-wide `rustls::crypto::CryptoProvider` before any `reqwest::Client` is built, including `HttpClientConfig::build_client`, `HttpClientConfig::client_builder().build()`, `ReqwestFetcher::new`, `ScrapeManager::with_reqwest`, and `KubernetesPodDiscovery` (whose in-cluster client is built on the first `refresh()`).
 
 ### Bounded scrape scheduling and memory pools
 

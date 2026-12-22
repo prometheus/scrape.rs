@@ -23,7 +23,12 @@
 //! - `rustls-aws-lc-rs` (enabled by default): enables `reqwest`'s `aws-lc-rs` crypto provider for
 //!   `rustls`. Disable default features to stay crypto-provider neutral; TLS remains enabled via
 //!   `reqwest/rustls-no-provider`, so callers must install a process-wide
-//!   `rustls::crypto::CryptoProvider` before constructing a `reqwest::Client`.
+//!   `rustls::crypto::CryptoProvider` before any `reqwest::Client` is built (including
+//!   [`http_config::HttpClientConfig::build_client`],
+//!   [`http_config::HttpClientConfig::client_builder`] followed by `.build()`,
+//!   [`scrape::ReqwestFetcher::new`], [`scrape::ScrapeManager::with_reqwest`], and
+//!   [`discovery::KubernetesPodDiscovery`], which builds its in-cluster client on the first
+//!   [`refresh`](discovery::KubernetesPodDiscovery::refresh)).
 
 pub use prometheus_expfmt as expfmt;
 pub use prometheus_relabel as relabel;
