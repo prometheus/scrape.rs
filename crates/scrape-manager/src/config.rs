@@ -19,7 +19,7 @@ use std::fmt;
 use std::path::Path;
 
 use base64::Engine as _;
-use prometheus_relabel::{Config as RelabelConfig, ValidationScheme};
+use prometheus_relabel::{Config as RelabelConfig, TargetPopulateConfig, ValidationScheme};
 use regex::Regex;
 use serde::de;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -1089,6 +1089,27 @@ impl ScrapeConfig {
         }
 
         Ok(())
+    }
+
+    /// Converts this parsed [`ScrapeConfig`] into the [`TargetPopulateConfig`] that
+    /// [`crate::scrape::targets_from_group`] and [`crate::scrape::TargetRouter`] populate
+    /// discovered targets with.
+    ///
+    /// Matches the fields Prometheus [`PopulateLabels`](https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/target.go#L639-L667)
+    /// reads from `config.ScrapeConfig`: the job name, the scrape interval and timeout formatted
+    /// like `model.Duration.String`, the metrics path, the scheme, and the query parameters.
+    /// Call it on a config returned by [`load`] or [`load_file`], which fill the interval and
+    /// timeout from `global`.
+    #[must_use]
+    pub fn to_target_populate_config(&self) -> TargetPopulateConfig {
+        TargetPopulateConfig {
+            job_name: self.job_name.clone(),
+            scrape_interval: self.scrape_interval.to_string(),
+            scrape_timeout: self.scrape_timeout.to_string(),
+            metrics_path: self.metrics_path.clone(),
+            scheme: self.scheme.clone(),
+            params: self.params.clone(),
+        }
     }
 
     /// Converts this parsed [`ScrapeConfig`] into a runtime [`crate::scrape::ScrapeConfig`] for [`crate::scrape::ScrapeManager`].
@@ -3217,5 +3238,61 @@ impl Sha256 {
             out.push_str(&format!("{word:08x}"));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_target_populate_config_carries_the_fields_populate_labels_reads() {
+        let cfg = load(
+            r"
+global: {scrape_interval: 1m30s, scrape_timeout: 20s}
+scrape_configs:
+- job_name: nödé
+  scheme: https
+  metrics_path: /probe
+  params:
+    module: [http_2xx, tcp]
+    empty: []
+- job_name: defaults
+  scrape_interval: 500ms
+  scrape_timeout: 250ms
+",
+            false,
+        )
+        .expect("valid config");
+
+        let first = cfg.scrape_configs[0].to_target_populate_config();
+        assert_eq!(
+            first,
+            TargetPopulateConfig {
+                job_name: "nödé".to_owned(),
+                scrape_interval: "1m30s".to_owned(),
+                scrape_timeout: "20s".to_owned(),
+                metrics_path: "/probe".to_owned(),
+                scheme: "https".to_owned(),
+                params: BTreeMap::from([
+                    ("empty".to_owned(), Vec::new()),
+                    (
+                        "module".to_owned(),
+                        vec!["http_2xx".to_owned(), "tcp".to_owned()]
+                    ),
+                ]),
+            }
+        );
+
+        let second = cfg.scrape_configs[1].to_target_populate_config();
+        assert_eq!(
+            (
+                second.scrape_interval.as_str(),
+                second.scrape_timeout.as_str(),
+                second.metrics_path.as_str(),
+                second.scheme.as_str(),
+            ),
+            ("500ms", "250ms", "/metrics", "http")
+        );
     }
 }

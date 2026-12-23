@@ -16,6 +16,10 @@
 //! Re-exports [`prometheus_expfmt`] and [`prometheus_relabel`] and hosts the async runtime I/O
 //! layers for [`prometheus/scrape.rs`](https://github.com/prometheus/scrape.rs).
 //!
+//! Start with [`Scraper`], which builds discovery and one scrape manager per job from a
+//! Prometheus configuration and runs them as one future. [`scrape::TargetRouter`] connects the
+//! same pieces for callers who arrange them differently.
+//!
 //! # Features
 //!
 //! - `arrow` (enabled by default): enables streaming Arrow/OTAP decoding via
@@ -37,6 +41,9 @@ pub mod config;
 pub mod discovery;
 pub mod http_config;
 pub mod scrape;
+mod scraper;
+
+pub use scraper::{Scraper, ScraperBuildError, ShutdownHandle};
 
 #[cfg(test)]
 pub(crate) fn install_test_crypto_provider() {
