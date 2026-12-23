@@ -68,6 +68,10 @@ pub enum TargetBuildErrorKind {
 ///
 /// - `reqwest::Url` (`url::Url`) rejects IPv6 zone identifiers (for example `[fe80::1%eth0]:9100`),
 ///   returning [`TargetBuildErrorKind::InvalidUrl`] instead of keeping the zone in `URL.Host`.
+/// - [`populate_labels`] validates per-target `__scrape_interval__`, `__scrape_timeout__`, and
+///   histogram override labels, but [`ScrapeTarget`] currently carries only the URL and public
+///   labels, so those per-target overrides do not take effect yet and targets scrape at the pool's
+///   [`ScrapeConfig`](crate::scrape::ScrapeConfig) defaults.
 #[must_use]
 pub fn targets_from_group(
     group: &TargetGroup,
@@ -93,6 +97,10 @@ pub fn targets_from_group(
 
         match build_target_url(&populated.labels, &cfg.params) {
             Ok(url) => {
+                // NOTE: `populate_labels` validates per-target `__scrape_interval__`,
+                // `__scrape_timeout__`, and histogram override labels, but `ScrapeTarget` carries
+                // only the URL and public labels today, so targets still use the pool's
+                // `ScrapeConfig` defaults.
                 targets.push(ScrapeTarget::new(url).with_labels(populated.public_labels()));
             }
             Err(msg) => {
