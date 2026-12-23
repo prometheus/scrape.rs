@@ -64,6 +64,9 @@ pub struct ProtobufParser<'a> {
     entry_bytes: Vec<u8>,
     /// Indexes into `label_at`, sorted by label name.
     label_order: Vec<usize>,
+    /// Index into `label_at` of the first label that repeats the name before it in
+    /// `label_order`. Like Go, the parser itself accepts it.
+    duplicate_label: Option<usize>,
     int_histogram: Histogram<u64, i64>,
     float_histogram: Histogram<f64, f64>,
     is_float_histogram: bool,
@@ -99,6 +102,7 @@ pub(crate) struct ProtobufParserState {
     magic_label: Option<(&'static str, FloatBuf)>,
     entry_bytes: Vec<u8>,
     label_order: Vec<usize>,
+    duplicate_label: Option<usize>,
     int_histogram: Histogram<u64, i64>,
     float_histogram: Histogram<f64, f64>,
     is_float_histogram: bool,
@@ -128,6 +132,7 @@ impl ProtobufParserState {
         self.magic_label = None;
         self.entry_bytes.clear();
         self.label_order.clear();
+        self.duplicate_label = None;
         self.is_float_histogram = false;
         self.nhcb_buckets.clear();
         self.skip_entry_bytes = skip_entry_bytes;
@@ -171,6 +176,7 @@ impl<'a> ProtobufParser<'a> {
             magic_label: None,
             entry_bytes: Vec::new(),
             label_order: Vec::new(),
+            duplicate_label: None,
             int_histogram: Histogram::default(),
             float_histogram: Histogram::default(),
             is_float_histogram: false,
@@ -199,6 +205,7 @@ impl<'a> ProtobufParser<'a> {
             magic_label: state.magic_label,
             entry_bytes: state.entry_bytes,
             label_order: state.label_order,
+            duplicate_label: state.duplicate_label,
             int_histogram: state.int_histogram,
             float_histogram: state.float_histogram,
             is_float_histogram: state.is_float_histogram,
@@ -228,6 +235,7 @@ impl<'a> ProtobufParser<'a> {
             magic_label: self.magic_label,
             entry_bytes: self.entry_bytes,
             label_order: self.label_order,
+            duplicate_label: self.duplicate_label,
             int_histogram: self.int_histogram,
             float_histogram: self.float_histogram,
             is_float_histogram: self.is_float_histogram,
@@ -421,7 +429,15 @@ impl<'a> ProtobufParser<'a> {
         order.clear();
         order.extend(0..self.label_count());
         order.sort_by(|&left, &right| self.label_at(left).0.cmp(self.label_at(right).0));
-        for (name, value) in order.iter().map(|&index| self.label_at(index)) {
+        let mut duplicate = None;
+        let mut previous = "";
+        for &index in &order {
+            let (name, value) = self.label_at(index);
+            // Names are never empty here, `update_series` rejects them.
+            if name == previous && duplicate.is_none() {
+                duplicate = Some(index);
+            }
+            previous = name;
             let value = value.into_str();
             if name == METRIC_NAME_LABEL {
                 entry_bytes.extend_from_slice(value.as_bytes());
@@ -434,6 +450,7 @@ impl<'a> ProtobufParser<'a> {
         }
         self.entry_bytes = entry_bytes;
         self.label_order = order;
+        self.duplicate_label = duplicate;
     }
 
     /// Labels of the current sample, borrowing the input and parser scratch.
@@ -444,6 +461,12 @@ impl<'a> ProtobufParser<'a> {
             let (name, value) = self.label_at(index);
             (name, value.into_str())
         })
+    }
+
+    /// Family name and label name of the current sample if it repeats a label name.
+    pub(crate) fn duplicate_label(&self) -> Option<(&'a str, &'a str)> {
+        let index = self.duplicate_label?;
+        Some((self.family_name, self.label_at(index).0))
     }
 
     fn label_count(&self) -> usize {

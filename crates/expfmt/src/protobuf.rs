@@ -12,30 +12,31 @@
 // limitations under the License.
 
 //! Sample-by-sample access to varint length-delimited Prometheus `MetricFamily` messages.
-//! It needs no optional feature, neither `dto` nor `arrow`. Format-agnostic value and native
-//! histogram view types live in [`crate::samples`] and are re-exported here for convenience.
+//! It needs no optional feature, neither `dto` nor `arrow`. Sample values and histogram views
+//! are in [`crate::samples`].
 
 use std::fmt;
 use std::iter::FusedIterator;
 
-use crate::parse::{Entry, ParseError, Parser, ProtobufParser};
-pub use crate::samples::{
-    CUSTOM_BUCKETS_SCHEMA, CounterResetHint, FloatHistogram, HistogramRef, IntHistogram,
-    SampleValue, Span,
-};
-
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-enum DecodeErrorKind {
-    #[error(transparent)]
-    Parse(ParseError),
-    #[error("duplicate label name {0:?}")]
-    DuplicateLabel(String),
-}
+use crate::parse::{Entry, Parser, ProtobufParser};
+use crate::samples::{HistogramRef, SampleValue};
 
 /// An error decoding a delimited protobuf scrape.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error(transparent)]
-pub struct DecodeError(DecodeErrorKind);
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum DecodeError {
+    /// Malformed protobuf or an inconsistent histogram.
+    #[error("{0}")]
+    InvalidData(String),
+    /// A sample repeats a label name.
+    #[error("duplicate label name {label:?} in metric {metric:?}")]
+    DuplicateLabel {
+        /// Metric family name.
+        metric: String,
+        /// Repeated label name.
+        label: String,
+    },
+}
 
 /// A cursor over samples in a buffered protobuf scrape.
 ///
@@ -50,8 +51,9 @@ pub struct DecodeError(DecodeErrorKind);
 ///
 /// # Validation boundary
 ///
-/// - Duplicate label names on a sample — including a wire `__name__` or a wire
-///   `quantile` colliding with a summary quantile — are rejected with [`DecodeError`].
+/// - Duplicate label names on a sample, including a wire `__name__` or a wire
+///   `quantile` colliding with a summary quantile, are rejected with
+///   [`DecodeError::DuplicateLabel`].
 /// - Empty label values are preserved as decoded; callers targeting Prometheus
 ///   Remote Write should filter out empty label values.
 /// - Native histograms are checked for wire framing, span-to-bucket length parity,
@@ -93,7 +95,7 @@ impl<'input> ProtobufSamples<'input> {
         }
         while let Some(entry) = self.parser.next_entry().map_err(|err| {
             self.done = true;
-            DecodeError(DecodeErrorKind::Parse(err))
+            DecodeError::InvalidData(err.to_string())
         })? {
             let (timestamp_ms, value) = match entry {
                 Entry::Series => {
@@ -109,10 +111,12 @@ impl<'input> ProtobufSamples<'input> {
                 }
                 _ => continue,
             };
-            if let Some(duplicate) = find_duplicate_label(self.parser.sample_labels()) {
-                let duplicate = duplicate.to_owned();
+            if let Some((metric, label)) = self.parser.duplicate_label() {
                 self.done = true;
-                return Err(DecodeError(DecodeErrorKind::DuplicateLabel(duplicate)));
+                return Err(DecodeError::DuplicateLabel {
+                    metric: metric.to_owned(),
+                    label: label.to_owned(),
+                });
             }
             return Ok(Some(Sample {
                 timestamp_ms,
@@ -123,19 +127,6 @@ impl<'input> ProtobufSamples<'input> {
         self.done = true;
         Ok(None)
     }
-}
-
-fn find_duplicate_label<'a>(
-    mut labels: impl Iterator<Item = (&'a str, &'a str)>,
-) -> Option<&'a str> {
-    let mut prev = labels.next()?.0;
-    for (name, _) in labels {
-        if name == prev {
-            return Some(name);
-        }
-        prev = name;
-    }
-    None
 }
 
 /// The current sample. Its borrowed data must be consumed or copied before advancing.

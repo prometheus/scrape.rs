@@ -17,9 +17,7 @@
 
 use prometheus_expfmt::dto;
 use prometheus_expfmt::protobuf::{DecodeError, ProtobufSamples, Sample};
-use prometheus_expfmt::samples::{
-    CUSTOM_BUCKETS_SCHEMA, CounterResetHint, HistogramRef, SampleValue, Span,
-};
+use prometheus_expfmt::samples::{CounterResetHint, HistogramRef, SampleValue, Span};
 use prost::Message;
 
 const BODY: &[u8] = include_bytes!("../../../testdata/textparse/TestProtobufParse.pb");
@@ -187,7 +185,7 @@ fn reads_all_samples_from_the_go_reference_scrape() {
                     panic!("{name} must be an integer NHCB histogram");
                 };
                 assert_eq!(sample.timestamp_ms, None);
-                assert_eq!(h.schema(), CUSTOM_BUCKETS_SCHEMA);
+                assert_eq!(h.schema(), -53);
                 assert!(h.is_custom_buckets());
                 assert_eq!(h.count(), 175);
                 assert_eq!(
@@ -212,7 +210,7 @@ fn reads_all_samples_from_the_go_reference_scrape() {
                     panic!("{name} must be an integer NHCB histogram");
                 };
                 assert_eq!(sample.timestamp_ms, None);
-                assert_eq!(h.schema(), CUSTOM_BUCKETS_SCHEMA);
+                assert_eq!(h.schema(), -53);
                 assert!(h.is_custom_buckets());
                 assert_eq!(h.count(), 6);
                 assert_eq!(h.sum(), 50.0);
@@ -417,12 +415,8 @@ fn debug_and_error_traits_work() {
     assert!(sample_debug.contains("Sample"));
     assert!(sample_debug.contains("go_build_info"));
 
-    let mut bad1 = ProtobufSamples::new(b"\x80");
-    let mut bad2 = ProtobufSamples::new(b"\x80");
-    let err1: DecodeError = bad1.next_sample().unwrap_err();
-    let err2: DecodeError = bad2.next_sample().unwrap_err();
-    assert_eq!(err1, err2);
-    assert_eq!(err1.clone(), err2);
+    let error = ProtobufSamples::new(b"\x80").next_sample().unwrap_err();
+    assert!(matches!(error, DecodeError::InvalidData(_)), "{error}");
 }
 
 #[test]
@@ -496,108 +490,131 @@ fn summary_with_empty_label_name_stops_instead_of_looping() {
     assert!(reader.next_sample().unwrap().is_none());
 }
 
-#[test]
-fn duplicate_and_reserved_labels_are_rejected_and_fuse_cursor() {
-    let valid_tail = dto::MetricFamily {
-        name: "after_bad".to_owned(),
-        r#type: dto::MetricType::Gauge as i32,
-        metric: vec![dto::Metric {
+fn labels(pairs: &[(&str, &str)]) -> Vec<dto::LabelPair> {
+    pairs
+        .iter()
+        .map(|&(name, value)| dto::LabelPair {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        })
+        .collect()
+}
+
+fn family(name: &str, kind: dto::MetricType, metric: dto::Metric) -> dto::MetricFamily {
+    dto::MetricFamily {
+        name: name.to_owned(),
+        r#type: kind as i32,
+        metric: vec![metric],
+        ..Default::default()
+    }
+}
+
+fn gauge(name: &str, pairs: &[(&str, &str)]) -> dto::MetricFamily {
+    family(
+        name,
+        dto::MetricType::Gauge,
+        dto::Metric {
+            label: labels(pairs),
             gauge: Some(dto::Gauge { value: 1.0 }),
             ..Default::default()
-        }],
+        },
+    )
+}
+
+/// The next sample must repeat `label`, and the cursor must not reach the family after it.
+fn assert_duplicate(reader: &mut ProtobufSamples<'_>, metric: &str, label: &str) {
+    match reader.next_sample().unwrap_err() {
+        DecodeError::DuplicateLabel {
+            metric: got_metric,
+            label: got_label,
+        } => assert_eq!((got_metric.as_str(), got_label.as_str()), (metric, label)),
+        error => panic!("unexpected error: {error}"),
+    }
+    assert!(reader.next_sample().unwrap().is_none());
+}
+
+#[test]
+fn duplicate_labels_are_rejected_and_fuse_cursor() {
+    // `zone` sits between the two `env` labels, so finding them needs the sorted order.
+    let split = [("env", "a"), ("zone", "z"), ("env", "b")];
+    let histogram = family(
+        "h",
+        dto::MetricType::Histogram,
+        dto::Metric {
+            label: labels(&split),
+            histogram: Some(dto::Histogram {
+                sample_count: 1,
+                sample_sum: 1.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    for (bad, metric, label) in [
+        (gauge("m", &split), "m", "env"),
+        (gauge("m", &[("__name__", "other")]), "m", "__name__"),
+        (histogram, "h", "env"),
+    ] {
+        let body = delimited(&[bad, gauge("after_bad", &[])]);
+        assert_duplicate(&mut ProtobufSamples::new(&body), metric, label);
+    }
+}
+
+#[test]
+fn wire_quantile_collides_only_with_summary_quantiles() {
+    let summary = family(
+        "s",
+        dto::MetricType::Summary,
+        dto::Metric {
+            label: labels(&[("quantile", "0.5")]),
+            summary: Some(dto::Summary {
+                sample_count: 1,
+                sample_sum: 2.0,
+                quantile: vec![dto::Quantile {
+                    quantile: 0.9,
+                    value: 1.5,
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    let body = delimited(&[summary, gauge("after_bad", &[])]);
+    let mut reader = ProtobufSamples::new(&body);
+    // `_count` and `_sum` do not inject `quantile`.
+    for name in ["s_count", "s_sum"] {
+        assert_eq!(metric_name(reader.next_sample().unwrap().unwrap()), name);
+    }
+    assert_duplicate(&mut reader, "s", "quantile");
+}
+
+#[test]
+fn classic_float_histogram_becomes_a_float_nhcb() {
+    let bucket = |upper_bound, count| dto::Bucket {
+        upper_bound,
+        cumulative_count_float: count,
         ..Default::default()
     };
-
-    // 1. Duplicate wire label name.
-    let dup_wire = delimited(&[
-        dto::MetricFamily {
-            name: "m".to_owned(),
-            r#type: dto::MetricType::Gauge as i32,
-            metric: vec![dto::Metric {
-                label: vec![
-                    dto::LabelPair {
-                        name: "env".to_owned(),
-                        value: "a".to_owned(),
-                    },
-                    dto::LabelPair {
-                        name: "env".to_owned(),
-                        value: "b".to_owned(),
-                    },
-                ],
-                gauge: Some(dto::Gauge { value: 1.0 }),
+    let body = delimited(&[family(
+        "h",
+        dto::MetricType::Histogram,
+        dto::Metric {
+            histogram: Some(dto::Histogram {
+                sample_count_float: 3.5,
+                sample_sum: 4.0,
+                bucket: vec![bucket(1.0, 1.5), bucket(f64::INFINITY, 3.5)],
                 ..Default::default()
-            }],
+            }),
             ..Default::default()
         },
-        valid_tail.clone(),
-    ]);
-    let mut reader = ProtobufSamples::new(&dup_wire);
-    let err = reader.next_sample().unwrap_err();
-    assert!(err.to_string().contains("env"), "unexpected error: {err}");
-    assert!(reader.next_sample().unwrap().is_none());
-
-    // 2. Wire `__name__` collides with the metric name.
-    let dup_name = delimited(&[
-        dto::MetricFamily {
-            name: "m".to_owned(),
-            r#type: dto::MetricType::Gauge as i32,
-            metric: vec![dto::Metric {
-                label: vec![dto::LabelPair {
-                    name: "__name__".to_owned(),
-                    value: "other".to_owned(),
-                }],
-                gauge: Some(dto::Gauge { value: 1.0 }),
-                ..Default::default()
-            }],
-            ..Default::default()
-        },
-        valid_tail.clone(),
-    ]);
-    let mut reader = ProtobufSamples::new(&dup_name);
-    let err = reader.next_sample().unwrap_err();
-    assert!(
-        err.to_string().contains("__name__"),
-        "unexpected error: {err}"
-    );
-    assert!(reader.next_sample().unwrap().is_none());
-
-    // 3. Wire `quantile` collides with a summary quantile sample.
-    let dup_quantile = delimited(&[
-        dto::MetricFamily {
-            name: "s".to_owned(),
-            r#type: dto::MetricType::Summary as i32,
-            metric: vec![dto::Metric {
-                label: vec![dto::LabelPair {
-                    name: "quantile".to_owned(),
-                    value: "0.5".to_owned(),
-                }],
-                summary: Some(dto::Summary {
-                    sample_count: 1,
-                    sample_sum: 2.0,
-                    quantile: vec![dto::Quantile {
-                        quantile: 0.9,
-                        value: 1.5,
-                    }],
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }],
-            ..Default::default()
-        },
-        valid_tail,
-    ]);
-    let mut reader = ProtobufSamples::new(&dup_quantile);
-    // `_count` and `_sum` do not inject `quantile`.
-    assert_eq!(
-        metric_name(reader.next_sample().unwrap().unwrap()),
-        "s_count"
-    );
-    assert_eq!(metric_name(reader.next_sample().unwrap().unwrap()), "s_sum");
-    // The quantile sample collides with the wire `quantile` label and fuses.
-    let err = reader.next_sample().unwrap_err();
-    assert!(
-        err.to_string().contains("quantile"),
-        "unexpected error: {err}"
-    );
-    assert!(reader.next_sample().unwrap().is_none());
+    )]);
+    let mut reader = ProtobufSamples::new(&body);
+    let sample = reader.next_sample().unwrap().unwrap();
+    let SampleValue::Histogram(HistogramRef::Float(h)) = sample.value else {
+        panic!("expected a float histogram, got {:?}", sample.value);
+    };
+    assert!(h.is_custom_buckets());
+    assert_eq!(h.count(), 3.5);
+    assert_eq!(h.custom_values(), [1.0]);
+    assert_eq!(h.positive_counts(), [1.5, 2.0]);
 }
