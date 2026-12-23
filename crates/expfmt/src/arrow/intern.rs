@@ -126,7 +126,8 @@ impl StringInterner {
         self.offsets.shrink_to_fit();
     }
 
-    /// Resets the interner for the next scrape while preserving backing capacities.
+    /// Resets the interner for the next scrape while preserving backing capacities and rotating
+    /// the hash seed.
     pub(super) fn clear(&mut self) {
         self.bytes.clear();
         if !self.offsets.is_empty() {
@@ -134,6 +135,7 @@ impl StringInterner {
             self.offsets.push(0);
         }
         self.buckets.fill(Bucket::EMPTY);
+        self.hasher = RandomState::new();
     }
 
     #[inline]
@@ -333,10 +335,13 @@ mod tests {
             h.finish() as u32
         });
 
-        let cap1 = StringInterner::with_capacity(16, 64);
+        let mut cap1 = StringInterner::with_capacity(16, 64);
         let cap2 = StringInterner::with_capacity(16, 64);
         assert_ne!(hashes(&cap1), hashes(&cap2));
         assert_ne!(hashes(&cap1), placeholder_hashes);
+        let before_clear = hashes(&cap1);
+        cap1.clear();
+        assert_ne!(before_clear, hashes(&cap1));
 
         let mut lazy1 = StringInterner::new();
         let mut lazy2 = StringInterner::new();
@@ -345,6 +350,9 @@ mod tests {
         assert_eq!(lazy1.lookup(b"instance"), Some(0));
         assert_ne!(hashes(&lazy1), hashes(&lazy2));
         assert_ne!(hashes(&lazy1), placeholder_hashes);
+        let lazy_before_clear = hashes(&lazy1);
+        lazy1.clear();
+        assert_ne!(lazy_before_clear, hashes(&lazy1));
     }
 
     #[cfg(debug_assertions)]

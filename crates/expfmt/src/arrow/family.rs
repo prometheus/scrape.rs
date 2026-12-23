@@ -479,6 +479,7 @@ impl FamilyAssembly {
     pub(super) fn clear(&mut self) {
         if !self.groups.is_empty() {
             self.group_buckets.fill(GroupBucket::EMPTY);
+            self.hasher = RandomState::new();
         }
         self.groups.clear();
         self.group_attrs.clear();
@@ -954,6 +955,13 @@ mod tests {
             initial_slots.len() > 3000,
             "expected crafted FxHash attr collisions to spread across >3000 slots, got {}",
             initial_slots.len()
+        );
+
+        let before_clear = probes.map(|p| hash_attrs(&assembly.hasher, p));
+        assembly.clear();
+        assert_ne!(
+            before_clear,
+            probes.map(|p| hash_attrs(&assembly.hasher, p))
         );
     }
 

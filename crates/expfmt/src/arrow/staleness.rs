@@ -515,8 +515,8 @@ impl StalenessTracker {
         self.active_count == 0
     }
 
-    /// Resets the tracker, clearing all tracked series and family metadata while retaining
-    /// allocated buffer capacities.
+    /// Resets the tracker, clearing all tracked series and family metadata and rotating its hash
+    /// seeds while retaining allocated buffer capacities.
     pub fn clear(&mut self) {
         self.families.clear();
         self.family_bytes.clear();
@@ -534,6 +534,7 @@ impl StalenessTracker {
         self.active_count = 0;
         self.stale_cursor = 0;
         self.active_scrape_id = 0;
+        self.hasher = RandomState::new();
     }
 
     /// Returns the total heap buffer capacity in bytes currently retained by this tracker.
@@ -1726,6 +1727,13 @@ mod tests {
         assert_ne!(family_hashes(&lazy1), family_hashes(&lazy2));
         assert_ne!(family_hashes(&lazy1), placeholder_family_hashes);
         assert_ne!(series_hashes(&lazy1), series_hashes(&lazy2));
+
+        // Clearing a pooled tracker rotates its hash seed so reused targets do not share one.
+        let fam_before_clear = family_hashes(&lazy1);
+        let ser_before_clear = series_hashes(&lazy1);
+        lazy1.clear();
+        assert_ne!(fam_before_clear, family_hashes(&lazy1));
+        assert_ne!(ser_before_clear, series_hashes(&lazy1));
 
         // Key fields must all influence their respective hashes.
         let diff_type = (0_u32..4).map(|i| {
