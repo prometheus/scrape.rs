@@ -128,7 +128,9 @@ fn build_target_url(
     }
 
     if let Some(metrics_path) = labels.get(METRICS_PATH_LABEL) {
-        url.set_path(metrics_path);
+        // Go puts `__metrics_path__` into `url.URL.Path` (not `RawPath`), so `EscapedPath`
+        // escapes literal `%` as `%25`; `url::Url::set_path` leaves `%` sequences untouched.
+        url.set_path(&metrics_path.replace('%', "%25"));
     }
 
     let mut params: BTreeMap<&str, Vec<&str>> = config_params
@@ -210,6 +212,22 @@ mod tests {
             url.as_str(),
             "https://example.com:1234/metricz?abc=overwrite&abc=bar&abc=baz&cde=huu&empty=filled&uni=caf%C3%A9+%2B+1&xyz=hoo"
         );
+    }
+
+    #[test]
+    fn target_url_escapes_percent_in_metrics_path() {
+        for (path, expected) in [
+            ("/a%2Fb", "http://example.com:1234/a%252Fb"),
+            ("/100%done", "http://example.com:1234/100%25done"),
+        ] {
+            let labels = label_set(&[
+                (ADDRESS_LABEL, "example.com:1234"),
+                (SCHEME_LABEL, "http"),
+                (METRICS_PATH_LABEL, path),
+            ]);
+            let url = build_target_url(&labels, &BTreeMap::new()).expect("valid url");
+            assert_eq!(url.as_str(), expected, "path {path:?}");
+        }
     }
 
     // Mirrors Go `TestTargetsFromGroup` (`scrape/target_test.go`).
