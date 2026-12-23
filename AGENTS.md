@@ -65,6 +65,8 @@ cd tests/go-harness && go generate ./... && go test ./...
 
 CI regenerates them and fails if `git diff --exit-code testdata` shows a change.
 
+Add new `tests/go-harness` generators and generated `testdata/` suites only when a change needs full-corpus parity against Go, such as a new parser or an upstream `Test*` suite. For small features built on top of already-verified parsers, write targeted unit tests instead and reuse a few existing fixtures from `testdata/` when real payloads help. When a full-corpus generated suite is genuinely warranted and each expectation is only a line or two, write all entries into a single file like `testdata/config_expected/expectations.json` instead of adding one tiny file per input.
+
 ## Go is the reference
 
 The Go code in `prometheus/prometheus` and `prometheus/common`, at the versions pinned in `tests/go-harness/go.mod`, is the reference for Prometheus protocol and config semantics: parsing, relabeling, discovery, HTTP config, and scrape config. Go is not the reference for Arrow/OTAP decoding in `crates/expfmt/src/arrow`, which follows [`open-telemetry/otel-arrow`](https://github.com/open-telemetry/otel-arrow), or for the bounded scrape scheduling and memory pools in [specs/SPEC.md](specs/SPEC.md#bounded-scrape-scheduling-and-memory-pools).
