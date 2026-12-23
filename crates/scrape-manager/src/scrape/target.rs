@@ -75,6 +75,8 @@ pub enum TargetBuildErrorKind {
 /// - Query parameters are encoded via `url::Url::query_pairs_mut` (`form_urlencoded`), which
 ///   escapes `~` as `%7E` and leaves `*` unescaped, whereas Go `url.Values.Encode` leaves `~`
 ///   unescaped and escapes `*` as `%2A` (both decode identically on HTTP servers).
+/// - `url::Url::set_path` normalizes dot segments in `__metrics_path__` (for example `/x/../y`
+///   becomes `/y`), whereas Go leaves them uncollapsed.
 #[must_use]
 pub fn targets_from_group(
     group: &TargetGroup,
@@ -245,6 +247,17 @@ mod tests {
             let url = build_target_url(&labels, &BTreeMap::new()).expect("valid url");
             assert_eq!(url.as_str(), expected, "path {path:?}");
         }
+    }
+
+    #[test]
+    fn target_url_collapses_path_dot_segments() {
+        let labels = label_set(&[
+            (ADDRESS_LABEL, "example.com:1234"),
+            (SCHEME_LABEL, "http"),
+            (METRICS_PATH_LABEL, "/x/../y"),
+        ]);
+        let url = build_target_url(&labels, &BTreeMap::new()).expect("valid url");
+        assert_eq!(url.as_str(), "http://example.com:1234/y");
     }
 
     // Mirrors Go `TestTargetsFromGroup` (`scrape/target_test.go`).
