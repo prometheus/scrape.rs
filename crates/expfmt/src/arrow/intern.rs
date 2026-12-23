@@ -13,24 +13,23 @@
 
 //! Contiguous arena-backed string interner whose internal layout matches Arrow's `StringArray`.
 
+use std::hash::{BuildHasher, Hasher};
+
+use ahash::RandomState;
 use arrow_array::StringArray;
 use arrow_buffer::{Buffer, OffsetBuffer, ScalarBuffer};
 
 /// Sentinel `Bucket::id` marking an unoccupied open-addressed hash table slot.
 const EMPTY_SLOT: u32 = u32::MAX;
 
-/// Multiplicative constant from `rustc-hash` (`FxHasher`), derived from the golden ratio over
-/// 64 bits.
-const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
-
-/// Open-addressed hash table slot mapping a string's 32-bit folded hash to its interned `u32` ID.
+/// Open-addressed hash table slot mapping a string's 32-bit hash to its interned `u32` ID.
 ///
-/// Storing the 32-bit folded `fx_hash` inline beside `id` packs each slot into 8 bytes (8 slots
-/// per 64-byte cache line) so linear probing skips non-matching slots without touching `offsets`
-/// or `bytes` until a hash match occurs.
+/// Storing the 32-bit hash inline beside `id` packs each slot into 8 bytes (8 slots per 64-byte
+/// cache line) so linear probing skips non-matching slots without touching `offsets` or `bytes`
+/// until a hash match occurs.
 #[derive(Clone, Copy)]
 struct Bucket {
-    /// Cached 32-bit folded `fx_hash` of the interned byte slice, or `0` when `id == EMPTY_SLOT`.
+    /// Cached 32-bit per-interner hash of the interned byte slice, or `0` when `id == EMPTY_SLOT`.
     hash: u32,
     /// Index into `StringInterner::offsets` (`0..len()`), or `EMPTY_SLOT` when vacant.
     id: u32,
@@ -58,26 +57,6 @@ pub(super) const fn bucket_capacity_for_len(len: usize) -> usize {
     }
 }
 
-/// Fast non-cryptographic byte hash used for per-scrape label and metric-name interning.
-#[inline]
-fn fx_hash(bytes: &[u8]) -> u32 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        let word = u64::from_le_bytes(*chunk);
-        hash = (hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
-    }
-    for &b in remainder {
-        hash = (hash.rotate_left(5) ^ u64::from(b)).wrapping_mul(FX_SEED);
-    }
-    // Wrapping multiplication only carries bits from low to high, so changes in the trailing
-    // bytes of the last 8-byte chunk never reach the low bits masked for bucket indexing. Fold
-    // the upper half down bijectively so short IDs differing at the end spread across slots.
-    hash ^= hash >> 32;
-    hash = hash.wrapping_mul(FX_SEED);
-    (hash ^ (hash >> 32)) as u32
-}
-
 /// Reusable open-addressed string interner backed by a single `Vec<u8>` buffer and `Vec<i32>`
 /// offset table.
 ///
@@ -88,6 +67,10 @@ pub(super) struct StringInterner {
     bytes: Vec<u8>,
     offsets: Vec<i32>,
     buckets: Vec<Bucket>,
+    // NOTE: Initialized with a placeholder in `const fn new()` and replaced by `RandomState::new()`
+    // before `buckets` becomes non-empty, so `hash_bytes` never hashes with fixed seeds while
+    // keeping `new()` const and avoiding an `Option` branch on the hot path.
+    hasher: RandomState,
 }
 
 impl StringInterner {
@@ -96,6 +79,7 @@ impl StringInterner {
             bytes: Vec::new(),
             offsets: Vec::new(),
             buckets: Vec::new(),
+            hasher: RandomState::with_seeds(0, 0, 0, 0),
         }
     }
 
@@ -110,7 +94,15 @@ impl StringInterner {
             bytes: Vec::with_capacity(byte_cap),
             offsets,
             buckets: vec![Bucket::EMPTY; bucket_cap],
+            hasher: RandomState::new(),
         }
+    }
+
+    #[inline]
+    fn hash_bytes(&self, bytes: &[u8]) -> u32 {
+        let mut h = self.hasher.build_hasher();
+        h.write(bytes);
+        h.finish() as u32
     }
 
     /// Shrinks excess capacity in the backing `bytes` and `offsets` buffers to match their current
@@ -164,7 +156,7 @@ impl StringInterner {
         if self.buckets.is_empty() {
             return None;
         }
-        let hash = fx_hash(raw);
+        let hash = self.hash_bytes(raw);
         let mask = self.buckets.len() - 1;
         let mut slot = (hash as usize) & mask;
 
@@ -187,8 +179,9 @@ impl StringInterner {
         if self.buckets.is_empty() {
             self.offsets.push(0);
             self.buckets.resize(16, Bucket::EMPTY);
+            self.hasher = RandomState::new();
         }
-        let hash = fx_hash(raw);
+        let hash = self.hash_bytes(raw);
         let mask = self.buckets.len() - 1;
         let mut slot = (hash as usize) & mask;
 
@@ -265,8 +258,26 @@ mod tests {
 
     use super::*;
 
+    /// Previous unseeded FxHash used by `StringInterner`, kept here to craft colliding inputs for
+    /// regression tests.
+    fn legacy_fx_hash(bytes: &[u8]) -> u32 {
+        const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            let word = u64::from_le_bytes(*chunk);
+            hash = (hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
+        }
+        for &b in remainder {
+            hash = (hash.rotate_left(5) ^ u64::from(b)).wrapping_mul(FX_SEED);
+        }
+        hash ^= hash >> 32;
+        hash = hash.wrapping_mul(FX_SEED);
+        (hash ^ (hash >> 32)) as u32
+    }
+
     #[test]
-    fn fx_hash_spreads_8_byte_ids_differing_only_in_trailing_bytes() {
+    fn hash_bytes_spreads_8_byte_ids_differing_only_in_trailing_bytes() {
         let mut interner = StringInterner::with_capacity(4096, 4096 * 8);
         let mask = interner.buckets.len() - 1;
         let mut initial_slots = HashSet::with_capacity(4096);
@@ -274,7 +285,7 @@ mod tests {
         for i in 0..4096_u32 {
             let s = format!("h{i:07}");
             assert_eq!(s.len(), 8);
-            initial_slots.insert((fx_hash(s.as_bytes()) as usize) & mask);
+            initial_slots.insert((interner.hash_bytes(s.as_bytes()) as usize) & mask);
             assert_eq!(interner.intern(s.as_bytes()), Some(i));
             assert_eq!(interner.intern(s.as_bytes()), Some(i));
         }
@@ -285,16 +296,71 @@ mod tests {
         );
 
         // Byte 7 (bits 56..63) must also mix down into small 16-slot masks.
-        let byte7_slots: HashSet<usize> = (b'a'..=b'z')
+        let byte7_slots: HashSet<usize> = (0_u8..=255)
             .map(|ch| {
                 let s = [b'h', b'o', b's', b't', b'0', b'0', b'0', ch];
-                (fx_hash(&s) as usize) & 15
+                (interner.hash_bytes(&s) as usize) & 15
             })
             .collect();
         assert!(
-            byte7_slots.len() >= 10,
+            byte7_slots.len() >= 14,
             "expected byte-7 differences to spread across 16-slot mask, got {}",
             byte7_slots.len()
+        );
+    }
+
+    #[test]
+    fn hash_bytes_is_seeded_per_interner() {
+        let probes: [&[u8]; 4] = [b"instance", b"job", b"pod", b"namespace"];
+        let hashes = |interner: &StringInterner| probes.map(|p| interner.hash_bytes(p));
+
+        let placeholder = StringInterner::new();
+        let cap1 = StringInterner::with_capacity(16, 64);
+        let cap2 = StringInterner::with_capacity(16, 64);
+        assert_ne!(hashes(&cap1), hashes(&cap2));
+        assert_ne!(hashes(&cap1), hashes(&placeholder));
+
+        let mut lazy1 = StringInterner::new();
+        let mut lazy2 = StringInterner::new();
+        assert_eq!(lazy1.intern(b"instance"), Some(0));
+        assert_eq!(lazy2.intern(b"instance"), Some(0));
+        assert_eq!(lazy1.lookup(b"instance"), Some(0));
+        assert_ne!(hashes(&lazy1), hashes(&lazy2));
+        assert_ne!(hashes(&lazy1), hashes(&placeholder));
+    }
+
+    #[test]
+    fn fx_hash_adversarial_collisions_spread_across_buckets() {
+        const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
+        let h0 = 0xcbf2_9ce4_8422_2325_u64;
+
+        let mut interner = StringInterner::with_capacity(4096, 4096 * 16);
+        let mask = interner.buckets.len() - 1;
+        let mut initial_slots = HashSet::with_capacity(4096);
+        let mut expected_fx = None;
+
+        for i in 0..4096_u32 {
+            // Pick w1 to cancel w0 after the first unseeded FxHash round so every crafted key
+            // collides to the exact same legacy FxHash.
+            let w0 = u64::from(i);
+            let h1 = (h0.rotate_left(5) ^ w0).wrapping_mul(FX_SEED);
+            let w1 = h1.rotate_left(5);
+            let mut key = [0_u8; 16];
+            key[..8].copy_from_slice(&w0.to_le_bytes());
+            key[8..].copy_from_slice(&w1.to_le_bytes());
+
+            let fx = legacy_fx_hash(&key);
+            assert_eq!(*expected_fx.get_or_insert(fx), fx);
+
+            initial_slots.insert((interner.hash_bytes(&key) as usize) & mask);
+            assert_eq!(interner.intern(&key), Some(i));
+            assert_eq!(interner.lookup(&key), Some(i));
+        }
+
+        assert!(
+            initial_slots.len() > 3000,
+            "expected crafted FxHash collisions to spread across >3000 slots, got {}",
+            initial_slots.len()
         );
     }
 }

@@ -24,7 +24,10 @@
 //! consecutive scrapes in arena-backed tables so steady-state scrapes whose series set does not
 //! change perform zero heap allocations.
 
+use std::hash::{BuildHasher, Hasher};
 use std::time::{Duration, Instant};
+
+use ahash::RandomState;
 
 use crate::parse::MetricType;
 
@@ -71,9 +74,6 @@ pub const fn is_stale_nan(v: f64) -> bool {
 /// Sentinel index (`u32::MAX`) marking an unoccupied hash-table slot.
 const NONE_IDX: u32 = u32::MAX;
 
-/// Multiplicative constant from `rustc-hash` (`FxHasher`).
-const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
-
 #[inline]
 const fn metric_type_tag(mt: MetricType) -> u8 {
     match mt {
@@ -89,35 +89,31 @@ const fn metric_type_tag(mt: MetricType) -> u8 {
 }
 
 #[inline]
-fn hash_family_key(name: &[u8], metric_type: MetricType, saw_total_suffix: bool) -> u32 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    let (chunks, remainder) = name.as_chunks::<8>();
-    for chunk in chunks {
-        let word = u64::from_le_bytes(*chunk);
-        hash = (hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
-    }
-    for &b in remainder {
-        hash = (hash.rotate_left(5) ^ u64::from(b)).wrapping_mul(FX_SEED);
-    }
-    let tag = (u64::from(metric_type_tag(metric_type)) << 1) | u64::from(saw_total_suffix);
-    hash = (hash.rotate_left(5) ^ tag).wrapping_mul(FX_SEED);
-    hash ^= hash >> 32;
-    hash = hash.wrapping_mul(FX_SEED);
-    (hash ^ (hash >> 32)) as u32
+fn hash_family_key(
+    hasher: &RandomState,
+    name: &[u8],
+    metric_type: MetricType,
+    saw_total_suffix: bool,
+) -> u32 {
+    let mut h = hasher.build_hasher();
+    h.write(name);
+    h.write_u8(metric_type_tag(metric_type));
+    h.write_u8(u8::from(saw_total_suffix));
+    h.finish() as u32
 }
 
 #[inline]
-const fn hash_series_with_attr_hash(family_idx: u32, kind: DpKind, attr_hash: u64) -> u32 {
+fn hash_series_with_attr_hash(
+    hasher: &RandomState,
+    family_idx: u32,
+    kind: DpKind,
+    attr_hash: u64,
+) -> u32 {
     let word = ((family_idx as u64) << 8) | (kind as u64);
-    let mut hash = (attr_hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
-    hash ^= hash >> 32;
-    hash = hash.wrapping_mul(FX_SEED);
-    (hash ^ (hash >> 32)) as u32
-}
-
-#[inline]
-const fn fold_u64_hash(hash: u64) -> u32 {
-    (hash ^ (hash >> 32)) as u32
+    let mut h = hasher.build_hasher();
+    h.write_u64(attr_hash);
+    h.write_u64(word);
+    h.finish() as u32
 }
 
 /// Outcome of a bounded EOF stale-series drain step in [`StalenessTracker::finish_scrape_step`].
@@ -406,6 +402,10 @@ pub struct StalenessTracker {
     active_count: usize,
     stale_cursor: usize,
     active_scrape_id: u64,
+    // NOTE: Initialized with a placeholder in `const fn new()` and replaced by `RandomState::new()`
+    // before `family_buckets` becomes non-empty (which always precedes inserting into
+    // `attr_set_buckets` or `series_buckets`), keeping `new()` const with no hot-path check.
+    hasher: RandomState,
 }
 
 impl Default for StalenessTracker {
@@ -450,6 +450,7 @@ impl StalenessTracker {
             active_count: 0,
             stale_cursor: 0,
             active_scrape_id: 0,
+            hasher: RandomState::with_seeds(0, 0, 0, 0),
         }
     }
 
@@ -486,6 +487,7 @@ impl StalenessTracker {
             active_count: 0,
             stale_cursor: 0,
             active_scrape_id: 0,
+            hasher: RandomState::new(),
         }
     }
 
@@ -830,7 +832,7 @@ impl StalenessTracker {
             let new_entry = next_attr_sets[new_attr_set_id as usize];
             let attr_slice = &next_series_attrs
                 [new_entry.start as usize..(new_entry.start + new_entry.len) as usize];
-            let attr_hash64 = hash_attrs(attr_slice);
+            let attr_hash64 = hash_attrs(&self.hasher, attr_slice);
             let kind = s.kind();
 
             let new_series_idx = next_series.len() as u32;
@@ -842,7 +844,7 @@ impl StalenessTracker {
                 SeenState::Unseen,
             ));
 
-            let hash = hash_series_with_attr_hash(new_fam_idx, kind, attr_hash64);
+            let hash = hash_series_with_attr_hash(&self.hasher, new_fam_idx, kind, attr_hash64);
             let mut slot = (hash as usize) & ser_mask;
             while next_series_buckets[slot].series_idx != NONE_IDX {
                 slot = (slot + 1) & ser_mask;
@@ -859,7 +861,7 @@ impl StalenessTracker {
         for (idx, entry) in next_attr_sets.iter().enumerate() {
             let slice =
                 &next_series_attrs[entry.start as usize..(entry.start + entry.len) as usize];
-            let hash = fold_u64_hash(hash_attrs(slice));
+            let hash = hash_attrs(&self.hasher, slice) as u32;
             let mut slot = (hash as usize) & attr_set_mask;
             while next_attr_set_buckets[slot].attr_set_id != NONE_IDX {
                 slot = (slot + 1) & attr_set_mask;
@@ -875,7 +877,7 @@ impl StalenessTracker {
         let mut next_family_buckets = vec![FamilyBucket::EMPTY; fam_bucket_cap];
         for (idx, fam) in next_families.iter().enumerate() {
             let name = &next_family_bytes[fam.name_start as usize..fam.name_end as usize];
-            let hash = hash_family_key(name, fam.metric_type, fam.saw_total_suffix);
+            let hash = hash_family_key(&self.hasher, name, fam.metric_type, fam.saw_total_suffix);
             let mut slot = (hash as usize) & fam_mask;
             while next_family_buckets[slot].family_idx != NONE_IDX {
                 slot = (slot + 1) & fam_mask;
@@ -983,8 +985,8 @@ impl StalenessTracker {
         if self.series_buckets.is_empty() {
             self.series_buckets.resize(16, SeriesBucket::EMPTY);
         }
-        let attr_hash64 = hash_attrs(&self.temp_tracker_attrs);
-        let hash = hash_series_with_attr_hash(fam_idx, kind, attr_hash64);
+        let attr_hash64 = hash_attrs(&self.hasher, &self.temp_tracker_attrs);
+        let hash = hash_series_with_attr_hash(&self.hasher, fam_idx, kind, attr_hash64);
         let mask = self.series_buckets.len() - 1;
         let mut slot = (hash as usize) & mask;
 
@@ -1015,7 +1017,7 @@ impl StalenessTracker {
             slot = (slot + 1) & mask;
         }
 
-        let attr_set_id = self.find_or_insert_attr_set(fold_u64_hash(attr_hash64))?;
+        let attr_set_id = self.find_or_insert_attr_set(attr_hash64 as u32)?;
 
         let series_idx =
             u32::try_from(self.series.len()).map_err(|_| DecodeError::CapacityOverflow {
@@ -1128,7 +1130,7 @@ impl StalenessTracker {
         if self.family_buckets.is_empty() {
             return Ok(());
         }
-        let hash = hash_family_key(name, metric_type, saw_total_suffix);
+        let hash = hash_family_key(&self.hasher, name, metric_type, saw_total_suffix);
         let mask = self.family_buckets.len() - 1;
         let mut slot = (hash as usize) & mask;
 
@@ -1170,8 +1172,9 @@ impl StalenessTracker {
 
         if self.family_buckets.is_empty() {
             self.family_buckets.resize(16, FamilyBucket::EMPTY);
+            self.hasher = RandomState::new();
         }
-        let hash = hash_family_key(name, metric_type, saw_total_suffix);
+        let hash = hash_family_key(&self.hasher, name, metric_type, saw_total_suffix);
         let mask = self.family_buckets.len() - 1;
         let mut slot = (hash as usize) & mask;
 
@@ -1649,5 +1652,80 @@ impl StalenessTracker {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staleness_hashes_are_seeded_per_tracker() {
+        let family_hashes = |t: &StalenessTracker| {
+            [b"m0".as_slice(), b"m1", b"m2", b"m3"]
+                .map(|name| hash_family_key(&t.hasher, name, MetricType::Counter, false))
+        };
+        let series_hashes = |t: &StalenessTracker| {
+            [0_u32, 1, 2, 3].map(|fam| {
+                let attr_hash = hash_attrs(&t.hasher, &[(1, fam)]);
+                hash_series_with_attr_hash(&t.hasher, fam, DpKind::Number, attr_hash)
+            })
+        };
+
+        let placeholder = StalenessTracker::new();
+        let cap1 = StalenessTracker::with_capacity(4, 16, 32);
+        let cap2 = StalenessTracker::with_capacity(4, 16, 32);
+        assert_ne!(family_hashes(&cap1), family_hashes(&cap2));
+        assert_ne!(family_hashes(&cap1), family_hashes(&placeholder));
+        assert_ne!(series_hashes(&cap1), series_hashes(&cap2));
+        assert_ne!(series_hashes(&cap1), series_hashes(&placeholder));
+
+        // Lazy initialization from `const fn new()` must seed before first insert.
+        let mut lazy1 = StalenessTracker::new();
+        let mut lazy2 = StalenessTracker::new();
+        let keys = StringInterner::new();
+        let vals = StringInterner::new();
+        let mut fam1 = CurrentFamily::with_capacity(16, 16);
+        fam1.start_new(b"http_requests_total", b"http_requests_total");
+        fam1.metric_type = MetricType::Counter;
+        let mut fam2 = CurrentFamily::with_capacity(16, 16);
+        fam2.start_new(b"http_requests_total", b"http_requests_total");
+        fam2.metric_type = MetricType::Counter;
+        lazy1
+            .record_series(&mut fam1, DpKind::Number, &[], &keys, &vals, false)
+            .unwrap();
+        lazy2
+            .record_series(&mut fam2, DpKind::Number, &[], &keys, &vals, false)
+            .unwrap();
+        assert_ne!(family_hashes(&lazy1), family_hashes(&lazy2));
+        assert_ne!(family_hashes(&lazy1), family_hashes(&placeholder));
+        assert_ne!(series_hashes(&lazy1), series_hashes(&lazy2));
+
+        // Key fields must all influence their respective hashes.
+        let diff_type = (0_u32..4).map(|i| {
+            let name = format!("metric_{i}");
+            hash_family_key(&cap1.hasher, name.as_bytes(), MetricType::Unknown, false)
+                != hash_family_key(&cap1.hasher, name.as_bytes(), MetricType::Counter, false)
+        });
+        assert!(diff_type.into_iter().any(|d| d));
+
+        let diff_suffix = (0_u32..4).map(|i| {
+            let name = format!("metric_{i}");
+            hash_family_key(&cap1.hasher, name.as_bytes(), MetricType::Counter, false)
+                != hash_family_key(&cap1.hasher, name.as_bytes(), MetricType::Counter, true)
+        });
+        assert!(diff_suffix.into_iter().any(|d| d));
+
+        let diff_kind = (0_u32..4).map(|i| {
+            hash_series_with_attr_hash(&cap1.hasher, i, DpKind::Number, 42)
+                != hash_series_with_attr_hash(&cap1.hasher, i, DpKind::Histogram, 42)
+        });
+        assert!(diff_kind.into_iter().any(|d| d));
+
+        let diff_fam = (0_u32..4).map(|i| {
+            hash_series_with_attr_hash(&cap1.hasher, i, DpKind::Number, 42)
+                != hash_series_with_attr_hash(&cap1.hasher, i + 100, DpKind::Number, 42)
+        });
+        assert!(diff_fam.into_iter().any(|d| d));
     }
 }

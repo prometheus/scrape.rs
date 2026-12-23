@@ -13,6 +13,10 @@
 
 //! Contiguous metric-family state machine and multi-line histogram/summary assembly buffers.
 
+use std::hash::{BuildHasher, Hasher};
+
+use ahash::RandomState;
+
 use crate::parse::MetricType;
 
 use super::columns::{HistogramDpTable, MetricTable, SummaryDpTable, f64_to_u64_count};
@@ -372,20 +376,14 @@ pub(super) fn emit_family_row(
 /// [`FamilyAssembly`].
 const NONE_IDX: u32 = u32::MAX;
 
-/// Multiplicative constant from `rustc-hash` (`FxHasher`) used to hash interned `(key_id, val_id)`
-/// attribute slices when indexing [`FamilyAssembly`] groups.
-const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
-
 #[inline]
-pub(super) fn hash_attrs(attrs: &[(u32, u32)]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+pub(super) fn hash_attrs(hasher: &RandomState, attrs: &[(u32, u32)]) -> u64 {
+    let mut h = hasher.build_hasher();
     for &(k, v) in attrs {
         let word = (u64::from(k) << 32) | u64::from(v);
-        hash = (hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
+        h.write_u64(word);
     }
-    hash ^= hash >> 32;
-    hash = hash.wrapping_mul(FX_SEED);
-    hash ^ (hash >> 32)
+    h.finish()
 }
 
 #[derive(Clone, Copy)]
@@ -470,6 +468,7 @@ pub(super) struct FamilyAssembly {
     pub(super) exemplar_attrs: Vec<(u32, u32)>,
     pub(super) group_points: Vec<(f64, f64)>,
     pub(super) last_group_idx: Option<usize>,
+    hasher: RandomState,
 }
 
 impl FamilyAssembly {
@@ -517,7 +516,7 @@ impl FamilyAssembly {
             return false;
         }
 
-        let hash = hash_attrs(attrs);
+        let hash = hash_attrs(&self.hasher, attrs);
         let mask = self.group_buckets.len() - 1;
         let mut slot = (hash as usize) & mask;
         loop {
@@ -556,7 +555,7 @@ impl FamilyAssembly {
             self.group_buckets.resize(16, GroupBucket::EMPTY);
         }
 
-        let hash = hash_attrs(attrs);
+        let hash = hash_attrs(&self.hasher, attrs);
         let mask = self.group_buckets.len() - 1;
         let mut slot = (hash as usize) & mask;
         loop {
@@ -883,5 +882,74 @@ impl FamilyAssembly {
 
         self.clear();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    fn legacy_fx_hash_attrs(attrs: &[(u32, u32)]) -> u64 {
+        const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for &(k, v) in attrs {
+            let word = (u64::from(k) << 32) | u64::from(v);
+            hash = (hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
+        }
+        hash ^= hash >> 32;
+        hash = hash.wrapping_mul(FX_SEED);
+        hash ^ (hash >> 32)
+    }
+
+    #[test]
+    fn hash_attrs_is_seeded_per_assembly_and_resists_fx_collisions() {
+        const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
+        let h0 = 0xcbf2_9ce4_8422_2325_u64;
+
+        let a1 = FamilyAssembly::default();
+        let a2 = FamilyAssembly::default();
+        let probes: [&[(u32, u32)]; 2] = [&[(1, 2), (3, 4)], &[(5, 6)]];
+        assert_ne!(
+            probes.map(|p| hash_attrs(&a1.hasher, p)),
+            probes.map(|p| hash_attrs(&a2.hasher, p))
+        );
+        assert_ne!(
+            hash_attrs(&a1.hasher, &[(1, 7)]),
+            hash_attrs(&a1.hasher, &[(2, 7)])
+        );
+        assert_ne!(
+            hash_attrs(&a1.hasher, &[(1, 7)]),
+            hash_attrs(&a1.hasher, &[(1, 8)])
+        );
+
+        let mut assembly = FamilyAssembly::default();
+        assert!(!assembly.contains_group(&[(u32::MAX, u32::MAX)]));
+        let mut initial_slots = HashSet::with_capacity(4096);
+        let mut expected_fx = None;
+        for i in 0..4096_u32 {
+            let w0 = u64::from(i);
+            let h1 = (h0.rotate_left(5) ^ w0).wrapping_mul(FX_SEED);
+            let w1 = h1.rotate_left(5);
+            let attrs = [
+                ((w0 >> 32) as u32, w0 as u32),
+                ((w1 >> 32) as u32, w1 as u32),
+            ];
+
+            let fx = legacy_fx_hash_attrs(&attrs);
+            assert_eq!(*expected_fx.get_or_insert(fx), fx);
+
+            let h = hash_attrs(&assembly.hasher, &attrs);
+            initial_slots.insert((h as usize) & 8191);
+            assert_eq!(assembly.find_or_create_group(&attrs), i as usize);
+            assert!(assembly.contains_group(&attrs));
+        }
+        assert!(!assembly.contains_group(&[(u32::MAX, u32::MAX)]));
+        assert!(
+            initial_slots.len() > 3000,
+            "expected crafted FxHash attr collisions to spread across >3000 slots, got {}",
+            initial_slots.len()
+        );
     }
 }

@@ -16,12 +16,13 @@ exclude = [
 
 [features]
 default = ["arrow", "dto"]
-arrow = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-schema"]
+arrow = ["dep:ahash", "dep:arrow-array", "dep:arrow-buffer", "dep:arrow-schema"]
 dto = ["dep:prost", "dep:prost-types"]
 # Exposes the internal parsers to benches/parse.rs. Not a stable API.
 __bench = []
 
 [dependencies]
+ahash = { workspace = true, optional = true }
 arrow-array = { workspace = true, optional = true }
 arrow-buffer = { workspace = true, optional = true }
 arrow-schema = { workspace = true, optional = true }

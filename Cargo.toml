@@ -18,6 +18,7 @@ repository = "https://github.com/prometheus/scrape.rs"
 prometheus-expfmt = { version = "0.3.0", path = "crates/expfmt", default-features = false }
 prometheus-relabel = { version = "0.3.0", path = "crates/relabel" }
 
+ahash = { version = "0.8", default-features = false, features = ["runtime-rng"] }
 # NOTE: Pin Arrow to a single major version per release line. A multi-major range such as
 # `>=59, <61` causes Cargo to resolve the newer major alongside Arrow 59 on fresh lockfiles,
 # `cargo update`, or `cargo publish`, breaking `RecordBatch` type identity in Arrow 59 consumers.
