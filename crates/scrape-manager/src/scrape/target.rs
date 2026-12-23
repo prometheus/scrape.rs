@@ -72,6 +72,9 @@ pub enum TargetBuildErrorKind {
 ///   histogram override labels, but [`ScrapeTarget`] currently carries only the URL and public
 ///   labels, so those per-target overrides do not take effect yet and targets scrape at the pool's
 ///   [`ScrapeConfig`](crate::scrape::ScrapeConfig) defaults.
+/// - Query parameters are encoded via `url::Url::query_pairs_mut` (`form_urlencoded`), which
+///   escapes `~` as `%7E` and leaves `*` unescaped, whereas Go `url.Values.Encode` leaves `~`
+///   unescaped and escapes `*` as `%2A` (both decode identically on HTTP servers).
 #[must_use]
 pub fn targets_from_group(
     group: &TargetGroup,
@@ -161,7 +164,8 @@ fn build_target_url(
         }
     }
     // Guard against calling `query_pairs_mut()` with zero pairs, because `url::Url` retains a
-    // trailing `?` when the serializer finishes empty.
+    // trailing `?` when the serializer finishes empty. `form_urlencoded` encodes `~` as `%7E` and
+    // leaves `*` literal, whereas Go `url.Values.Encode` does the reverse (equivalent on decode).
     if params.values().any(|vals| !vals.is_empty()) {
         let mut pairs = url.query_pairs_mut();
         for (k, vals) in params {
