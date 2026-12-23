@@ -60,7 +60,7 @@ Run the workspace unit and fixture test suite:
 mise run test
 ```
 
-The crates pin Arrow `59` on `main`, matching [`otel-arrow-dfe-pdata`](https://github.com/open-telemetry/otel-arrow/tree/main/rust/otap-dataflow/crates/pdata). Because `arrow_array::RecordBatch` is part of the public API, each release line targets a single Arrow major version so `cargo update`, `cargo publish`, and fresh lockfiles resolve one consistent Arrow tree. Consumers that need Arrow 60 before `otel-arrow` upgrades can use a dedicated Arrow 60 branch.
+The crates pin Arrow `59` on `main`, matching [`otel-arrow-dfe-pdata`](https://github.com/open-telemetry/otel-arrow/tree/main/rust/otap-dataflow/crates/pdata). Because `arrow_array::RecordBatch` is part of the public API, each release line targets a single Arrow major version so `cargo update`, `cargo publish`, and fresh lockfiles resolve one consistent Arrow tree. Arrow 60 consumers can stay on `0.2.0` for now. If a consumer needs newer changes on Arrow 60 before `otel-arrow` upgrades, we will maintain a dedicated Arrow 60 branch and release line.
 
 Run the [`otel-arrow-dfe-pdata`](https://github.com/open-telemetry/otel-arrow/tree/main/rust/otap-dataflow/crates/pdata) compatibility test suite, a separate workspace with its own manifest:
 
