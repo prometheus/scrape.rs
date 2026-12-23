@@ -22,6 +22,16 @@ use arrow_buffer::{Buffer, OffsetBuffer, ScalarBuffer};
 /// Sentinel `Bucket::id` marking an unoccupied open-addressed hash table slot.
 const EMPTY_SLOT: u32 = u32::MAX;
 
+/// Placeholder seed used by `const fn new()` constructors until first bucket allocation replaces
+/// it with `RandomState::new()`.
+pub(super) const PLACEHOLDER_HASHER: RandomState = RandomState::with_seeds(0, 0, 0, 0);
+
+/// Returns `true` when `hasher` still holds [`PLACEHOLDER_HASHER`]'s fixed seeds.
+#[inline]
+pub(super) fn is_placeholder_hasher(hasher: &RandomState) -> bool {
+    hasher.hash_one(0_u64) == PLACEHOLDER_HASHER.hash_one(0_u64)
+}
+
 /// Open-addressed hash table slot mapping a string's 32-bit hash to its interned `u32` ID.
 ///
 /// Storing the 32-bit hash inline beside `id` packs each slot into 8 bytes (8 slots per 64-byte
@@ -79,7 +89,7 @@ impl StringInterner {
             bytes: Vec::new(),
             offsets: Vec::new(),
             buckets: Vec::new(),
-            hasher: RandomState::with_seeds(0, 0, 0, 0),
+            hasher: PLACEHOLDER_HASHER,
         }
     }
 
@@ -100,6 +110,10 @@ impl StringInterner {
 
     #[inline]
     fn hash_bytes(&self, bytes: &[u8]) -> u32 {
+        debug_assert!(
+            !is_placeholder_hasher(&self.hasher),
+            "StringInterner::hash_bytes called with unseeded placeholder hasher"
+        );
         let mut h = self.hasher.build_hasher();
         h.write(bytes);
         h.finish() as u32
@@ -313,12 +327,16 @@ mod tests {
     fn hash_bytes_is_seeded_per_interner() {
         let probes: [&[u8]; 4] = [b"instance", b"job", b"pod", b"namespace"];
         let hashes = |interner: &StringInterner| probes.map(|p| interner.hash_bytes(p));
+        let placeholder_hashes = probes.map(|p| {
+            let mut h = PLACEHOLDER_HASHER.build_hasher();
+            h.write(p);
+            h.finish() as u32
+        });
 
-        let placeholder = StringInterner::new();
         let cap1 = StringInterner::with_capacity(16, 64);
         let cap2 = StringInterner::with_capacity(16, 64);
         assert_ne!(hashes(&cap1), hashes(&cap2));
-        assert_ne!(hashes(&cap1), hashes(&placeholder));
+        assert_ne!(hashes(&cap1), placeholder_hashes);
 
         let mut lazy1 = StringInterner::new();
         let mut lazy2 = StringInterner::new();
@@ -326,7 +344,16 @@ mod tests {
         assert_eq!(lazy2.intern(b"instance"), Some(0));
         assert_eq!(lazy1.lookup(b"instance"), Some(0));
         assert_ne!(hashes(&lazy1), hashes(&lazy2));
-        assert_ne!(hashes(&lazy1), hashes(&placeholder));
+        assert_ne!(hashes(&lazy1), placeholder_hashes);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "unseeded placeholder")]
+    fn hash_bytes_debug_asserts_against_placeholder_seed() {
+        let unseeded = StringInterner::new();
+        assert!(is_placeholder_hasher(&unseeded.hasher));
+        let _ = unseeded.hash_bytes(b"instance");
     }
 
     #[test]

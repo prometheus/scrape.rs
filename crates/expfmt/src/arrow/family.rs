@@ -20,7 +20,7 @@ use ahash::RandomState;
 use crate::parse::MetricType;
 
 use super::columns::{HistogramDpTable, MetricTable, SummaryDpTable, f64_to_u64_count};
-use super::intern::StringInterner;
+use super::intern::{StringInterner, is_placeholder_hasher};
 use super::options::{
     CounterSuffixPolicy, DecodeError, DecodeOptions, UnitSuffixPolicy, UntypedPolicy,
 };
@@ -378,6 +378,10 @@ const NONE_IDX: u32 = u32::MAX;
 
 #[inline]
 pub(super) fn hash_attrs(hasher: &RandomState, attrs: &[(u32, u32)]) -> u64 {
+    debug_assert!(
+        !is_placeholder_hasher(hasher),
+        "hash_attrs called with unseeded placeholder hasher"
+    );
     let mut h = hasher.build_hasher();
     for &(k, v) in attrs {
         let word = (u64::from(k) << 32) | u64::from(v);
@@ -951,5 +955,12 @@ mod tests {
             "expected crafted FxHash attr collisions to spread across >3000 slots, got {}",
             initial_slots.len()
         );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "unseeded placeholder")]
+    fn hash_attrs_debug_asserts_against_placeholder_seed() {
+        let _ = hash_attrs(&super::super::intern::PLACEHOLDER_HASHER, &[(1, 2)]);
     }
 }

@@ -35,7 +35,9 @@ use super::columns::{
     ExpHistogramDpTable, HistogramDpTable, MetricTable, NumberDpTable, SummaryDpTable,
 };
 use super::family::{CurrentFamily, emit_family_row, hash_attrs};
-use super::intern::{StringInterner, bucket_capacity_for_len};
+use super::intern::{
+    PLACEHOLDER_HASHER, StringInterner, bucket_capacity_for_len, is_placeholder_hasher,
+};
 use super::options::{
     DECODE_BUDGET_DURATION_CHECK_INTERVAL, DecodeError, DecodeOptions, UntypedPolicy,
 };
@@ -95,6 +97,10 @@ fn hash_family_key(
     metric_type: MetricType,
     saw_total_suffix: bool,
 ) -> u32 {
+    debug_assert!(
+        !is_placeholder_hasher(hasher),
+        "hash_family_key called with unseeded placeholder hasher"
+    );
     let mut h = hasher.build_hasher();
     h.write(name);
     h.write_u8(metric_type_tag(metric_type));
@@ -109,6 +115,10 @@ fn hash_series_with_attr_hash(
     kind: DpKind,
     attr_hash: u64,
 ) -> u32 {
+    debug_assert!(
+        !is_placeholder_hasher(hasher),
+        "hash_series_with_attr_hash called with unseeded placeholder hasher"
+    );
     let word = ((family_idx as u64) << 8) | (kind as u64);
     let mut h = hasher.build_hasher();
     h.write_u64(attr_hash);
@@ -450,7 +460,7 @@ impl StalenessTracker {
             active_count: 0,
             stale_cursor: 0,
             active_scrape_id: 0,
-            hasher: RandomState::with_seeds(0, 0, 0, 0),
+            hasher: PLACEHOLDER_HASHER,
         }
     }
 
@@ -1672,13 +1682,29 @@ mod tests {
             })
         };
 
-        let placeholder = StalenessTracker::new();
+        let placeholder_family_hashes = [b"m0".as_slice(), b"m1", b"m2", b"m3"].map(|name| {
+            let mut h = PLACEHOLDER_HASHER.build_hasher();
+            h.write(name);
+            h.write_u8(metric_type_tag(MetricType::Counter));
+            h.write_u8(0);
+            h.finish() as u32
+        });
+        let placeholder_series_hashes = [0_u32, 1, 2, 3].map(|fam| {
+            let mut ah = PLACEHOLDER_HASHER.build_hasher();
+            ah.write_u64((1_u64 << 32) | u64::from(fam));
+            let attr_hash = ah.finish();
+            let mut sh = PLACEHOLDER_HASHER.build_hasher();
+            sh.write_u64(attr_hash);
+            sh.write_u64((u64::from(fam) << 8) | (DpKind::Number as u64));
+            sh.finish() as u32
+        });
+
         let cap1 = StalenessTracker::with_capacity(4, 16, 32);
         let cap2 = StalenessTracker::with_capacity(4, 16, 32);
         assert_ne!(family_hashes(&cap1), family_hashes(&cap2));
-        assert_ne!(family_hashes(&cap1), family_hashes(&placeholder));
+        assert_ne!(family_hashes(&cap1), placeholder_family_hashes);
         assert_ne!(series_hashes(&cap1), series_hashes(&cap2));
-        assert_ne!(series_hashes(&cap1), series_hashes(&placeholder));
+        assert_ne!(series_hashes(&cap1), placeholder_series_hashes);
 
         // Lazy initialization from `const fn new()` must seed before first insert.
         let mut lazy1 = StalenessTracker::new();
@@ -1698,7 +1724,7 @@ mod tests {
             .record_series(&mut fam2, DpKind::Number, &[], &keys, &vals, false)
             .unwrap();
         assert_ne!(family_hashes(&lazy1), family_hashes(&lazy2));
-        assert_ne!(family_hashes(&lazy1), family_hashes(&placeholder));
+        assert_ne!(family_hashes(&lazy1), placeholder_family_hashes);
         assert_ne!(series_hashes(&lazy1), series_hashes(&lazy2));
 
         // Key fields must all influence their respective hashes.
@@ -1727,5 +1753,21 @@ mod tests {
                 != hash_series_with_attr_hash(&cap1.hasher, i + 100, DpKind::Number, 42)
         });
         assert!(diff_fam.into_iter().any(|d| d));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "unseeded placeholder")]
+    fn hash_family_key_debug_asserts_against_placeholder_seed() {
+        let unseeded = StalenessTracker::new();
+        let _ = hash_family_key(&unseeded.hasher, b"m0", MetricType::Counter, false);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "unseeded placeholder")]
+    fn hash_series_debug_asserts_against_placeholder_seed() {
+        let unseeded = StalenessTracker::new();
+        let _ = hash_series_with_attr_hash(&unseeded.hasher, 0, DpKind::Number, 42);
     }
 }
