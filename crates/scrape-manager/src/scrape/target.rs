@@ -116,9 +116,14 @@ fn build_target_url(
     let raw_base = format!("{scheme}://{address}");
     let mut url = Url::parse(&raw_base)
         .map_err(|err| format!("invalid scrape target URL {raw_base:?}: {err}"))?;
-    // `populate_labels` rejects `/`, but backslashes normalize to `/` in HTTP(S) URLs and `?` or
-    // `#` would smuggle query/fragment components through `__address__`.
-    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+    // `populate_labels` rejects `/`, but `@` would parse as URL userinfo (sending Basic auth and
+    // redirecting the host), backslashes normalize to `/` in HTTP(S) URLs, and `?` or `#` would
+    // smuggle query/fragment components through `__address__`.
+    if address.contains('@')
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         return Err(format!("invalid scrape target address {address:?}"));
     }
 
@@ -343,6 +348,9 @@ mod tests {
         };
         let cases = [
             label_set(&[(ADDRESS_LABEL, "localhost:9090"), (SCHEME_LABEL, "ftp")]),
+            label_set(&[(ADDRESS_LABEL, "localhost:9090@evil.example:80")]),
+            label_set(&[(ADDRESS_LABEL, ":pw@evil.example:80")]),
+            label_set(&[(ADDRESS_LABEL, "@evil.example:80")]),
             label_set(&[(ADDRESS_LABEL, "localhost:9090\\extra")]),
             label_set(&[(ADDRESS_LABEL, "localhost:9090?injected=1")]),
             label_set(&[(ADDRESS_LABEL, "localhost:9090#frag")]),
