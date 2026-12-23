@@ -40,15 +40,10 @@ mise run otap-lint
 mise run otap-test
 ```
 
-The Arrow crates accept `>=59, <61`, and `Cargo.lock` stays on Arrow 59. If you touch Arrow code,
-also check Arrow 60, then restore the lockfile with `git checkout Cargo.lock`:
-
-```sh
-mise run arrow-pin 60.2.0
-mise run arrow-check 60.2.0
-mise run lint
-mise run test
-```
+The workspace pins Arrow to a single major version (`59`, matching `otel-arrow-dfe-pdata`), and
+`mise run arrow-check 59` enforces that `Cargo.lock` resolves only Arrow 59. Do not widen Arrow
+to a multi-major range (`>=59, <61`); Cargo resolves the newest major on fresh lockfiles and
+`cargo publish`, breaking `RecordBatch` type identity for Arrow 59 consumers.
 
 Do not use Rust language or std features newer than `rust-version` in `Cargo.toml`. The pinned
 toolchain is far newer than the MSRV, so a feature that compiles locally can still break the
