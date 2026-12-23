@@ -8,20 +8,20 @@ members = [
 exclude = ["tests/otap-compat"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
 repository = "https://github.com/prometheus/scrape.rs"
 
 [workspace.dependencies]
-prometheus-expfmt = { version = "0.2.1", path = "crates/expfmt", default-features = false }
-prometheus-relabel = { version = "0.2.1", path = "crates/relabel" }
+prometheus-expfmt = { version = "0.3.0", path = "crates/expfmt", default-features = false }
+prometheus-relabel = { version = "0.3.0", path = "crates/relabel" }
 
 # NOTE: Pin Arrow to a single major version per release line. A multi-major range such as
 # `>=59, <61` causes Cargo to resolve the newer major alongside Arrow 59 on fresh lockfiles,
 # `cargo update`, or `cargo publish`, breaking `RecordBatch` type identity in Arrow 59 consumers.
-# Bumping the Arrow major changes the public API and requires a minor release while crates are 0.x.
+# Changing the Arrow major alters the public API and requires a minor release while crates are 0.x.
 arrow-array = { version = "59", default-features = false }
 arrow-buffer = { version = "59", default-features = false }
 arrow-schema = { version = "59", default-features = false }
