@@ -63,6 +63,11 @@ pub enum TargetBuildErrorKind {
 /// any matching key in `cfg.params`), and whose label set contains only public (non-`__`) labels.
 /// Invalid targets are collected in the returned error list rather than aborting the rest of the
 /// group.
+///
+/// # Differences from Go
+///
+/// - `reqwest::Url` (`url::Url`) rejects IPv6 zone identifiers (for example `[fe80::1%eth0]:9100`),
+///   returning [`TargetBuildErrorKind::InvalidUrl`] instead of keeping the zone in `URL.Host`.
 #[must_use]
 pub fn targets_from_group(
     group: &TargetGroup,
@@ -373,6 +378,8 @@ mod tests {
             label_set(&[(ADDRESS_LABEL, "localhost:9090?injected=1")]),
             label_set(&[(ADDRESS_LABEL, "localhost:9090#frag")]),
             label_set(&[(ADDRESS_LABEL, "not a host:9090")]),
+            label_set(&[(ADDRESS_LABEL, "[fe80::1%eth0]:9100")]),
+            label_set(&[(ADDRESS_LABEL, "[fe80::1%25eth0]:9100")]),
         ];
         let group = TargetGroup {
             targets: cases.to_vec(),
