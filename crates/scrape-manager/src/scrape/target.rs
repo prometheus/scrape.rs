@@ -64,6 +64,11 @@ pub enum TargetBuildErrorKind {
 /// Invalid targets are collected in the returned error list rather than aborting the rest of the
 /// group.
 ///
+/// `relabel_configs` are applied as given and not validated here. Call
+/// [`RelabelConfig::validate`] on each rule first, as Prometheus does when it loads the config:
+/// an unvalidated rule misbehaves instead of failing, for example a `hashmod` with modulus 0
+/// does nothing.
+///
 /// # Differences from Go
 ///
 /// - `reqwest::Url` (`url::Url`) rejects IPv6 zone identifiers (for example `[fe80::1%eth0]:9100`),

@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use prometheus_relabel::{Config as RelabelConfig, TargetPopulateConfig};
 
@@ -41,6 +42,37 @@ pub trait TargetObserver {
 
 impl TargetObserver for () {}
 
+/// Lets a caller keep the observer and hand the router a borrow of it.
+impl<O: TargetObserver + ?Sized> TargetObserver for &O {
+    fn on_target_error(&self, job: &str, err: &TargetBuildError) {
+        (**self).on_target_error(job, err);
+    }
+
+    fn on_refresh_error(&self, provider: &str, err: &DiscoveryError) {
+        (**self).on_refresh_error(provider, err);
+    }
+}
+
+impl<O: TargetObserver + ?Sized> TargetObserver for Box<O> {
+    fn on_target_error(&self, job: &str, err: &TargetBuildError) {
+        (**self).on_target_error(job, err);
+    }
+
+    fn on_refresh_error(&self, provider: &str, err: &DiscoveryError) {
+        (**self).on_refresh_error(provider, err);
+    }
+}
+
+impl<O: TargetObserver + ?Sized> TargetObserver for Arc<O> {
+    fn on_target_error(&self, job: &str, err: &TargetBuildError) {
+        (**self).on_target_error(job, err);
+    }
+
+    fn on_refresh_error(&self, provider: &str, err: &DiscoveryError) {
+        (**self).on_refresh_error(provider, err);
+    }
+}
+
 struct RoutedJob {
     populate: TargetPopulateConfig,
     relabel_configs: Vec<RelabelConfig>,
@@ -52,17 +84,33 @@ struct RoutedJob {
 ///
 /// Mirrors what Prometheus [`scrape.Manager.reload`](https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/manager.go#L283-L317)
 /// and [`scrapePool.Sync`](https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/scrape.go#L436-L478)
-/// do with the target sets from `discovery.Manager`: on every update, each registered job runs
-/// [`targets_from_group`] over all of its groups with its own [`TargetPopulateConfig`] and
-/// `relabel_configs`, drops duplicate targets, and replaces the job's target set through
-/// [`ScrapeControl::update_targets`]. A job whose groups are all gone receives an empty set, so
-/// its stale targets stop being scraped.
+/// do with the target sets from `discovery.Manager`: on every update, each registered job
+/// present in the update runs [`targets_from_group`] over all of its groups with its own
+/// [`TargetPopulateConfig`] and `relabel_configs`, drops duplicate targets, and replaces the
+/// job's target set through [`ScrapeControl::update_targets`]. A job present with no groups
+/// receives an empty set, so its stale targets stop being scraped. [`DiscoveryManager`] lists
+/// every job that has a provider in every update, even with no groups; a registered job left out
+/// of an update is not touched.
 ///
 /// Jobs in the update that were never registered with [`add_job`](Self::add_job) are ignored,
 /// like the `invalid config id` case in Go. Errors go to the [`TargetObserver`].
 ///
-/// [`run`](crate::discovery::DiscoveryManager::run) returns once every registered job's
-/// [`ScrapeManager`](crate::scrape::ScrapeManager) loop has exited, checked on each update.
+/// [`DiscoveryManager::run`] returns once every registered job's
+/// [`ScrapeManager`](crate::scrape::ScrapeManager) loop has exited. That is checked only when
+/// an update arrives, and [`DiscoveryManager`] sends one only after a successful refresh. If
+/// discovery stops refreshing or keeps failing, `run` does not return after the scrape loops
+/// exit, so do not wait for both to finish. The example below runs them under `tokio::select!`.
+///
+/// # Backpressure
+///
+/// [`ScrapeControl::update_targets`] queues on an unbounded channel and does not wait for the
+/// [`ScrapeManager`](crate::scrape::ScrapeManager) to read it. A manager that lags, or has not
+/// started reading yet, therefore builds up one full target set per update, and this router
+/// never holds back [`DiscoveryManager`] the way an awaiting sink would. The manager applies
+/// every queued set in turn, though only the last one matters.
+///
+/// [`DiscoveryManager`]: crate::discovery::DiscoveryManager
+/// [`DiscoveryManager::run`]: crate::discovery::DiscoveryManager::run
 ///
 /// # Threading
 ///
@@ -82,7 +130,7 @@ struct RoutedJob {
 /// # Example
 ///
 /// ```no_run
-/// # use prometheus_scrape_manager::discovery::{DiscoveryManager, StaticConfig};
+/// # use prometheus_scrape_manager::discovery::DiscoveryManager;
 /// # use prometheus_scrape_manager::relabel::TargetPopulateConfig;
 /// # use prometheus_scrape_manager::scrape::{
 /// #     RawScrapeSink, ScrapeConfig, ScrapeControl, ScrapeManager, TargetRouter,
@@ -96,13 +144,19 @@ struct RoutedJob {
 ///     job_name: "node".to_owned(),
 ///     ..TargetPopulateConfig::default()
 /// };
-/// router.add_job(populate, Vec::new(), control);
+/// // Keep a clone to call `control.shutdown()` later.
+/// router.add_job(populate, Vec::new(), control.clone());
 ///
 /// // `discovery` has providers registered for the `node` job.
-/// tokio::join!(
-///     discovery.run(&router),
-///     manager.run_raw(Vec::new(), ctrl_rx, &sink),
-/// );
+/// tokio::select! {
+///     // `run` returns at once with no providers, and may stop sending updates. Waiting after it
+///     // returns keeps scraping going until the manager exits.
+///     () = async {
+///         discovery.run(&router).await;
+///         std::future::pending::<()>().await;
+///     } => {}
+///     () = manager.run_raw(Vec::new(), ctrl_rx, &sink) => {}
+/// }
 /// # }
 /// ```
 pub struct TargetRouter<O = ()> {
@@ -139,8 +193,10 @@ impl<O> TargetRouter<O> {
 
     /// Routes the groups discovered for the scrape job `populate.job_name` to `control`.
     ///
-    /// `populate` and `relabel_configs` are passed to [`targets_from_group`] for every group, so
-    /// `relabel_configs` must already be validated, as [`targets_from_group`] requires.
+    /// `populate` and `relabel_configs` are passed to [`targets_from_group`] for every group.
+    /// This does not validate `relabel_configs`: call [`RelabelConfig::validate`] on each rule
+    /// first, as Prometheus does when it loads the config. An unvalidated rule misbehaves instead
+    /// of failing, for example a `hashmod` with modulus 0 does nothing.
     /// Registering a job name again replaces the earlier registration.
     pub fn add_job(
         &mut self,
@@ -199,6 +255,7 @@ impl<O: TargetObserver> DiscoverySink for TargetRouter<O> {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use prometheus_relabel::{ADDRESS_LABEL, Action, LabelSet, Regexp, ValidationScheme};
     use tokio::sync::mpsc;
@@ -231,6 +288,33 @@ mod tests {
             }
             ScrapeCommand::Shutdown => panic!("unexpected shutdown"),
         }
+    }
+
+    /// Returns each target of the next update as its URL and labels, in order.
+    fn update_with_labels(
+        rx: &mut mpsc::UnboundedReceiver<ScrapeCommand>,
+    ) -> Vec<(String, Vec<(String, String)>)> {
+        match rx.try_recv().expect("an update") {
+            ScrapeCommand::UpdateTargets(targets) => targets
+                .iter()
+                .map(|t| {
+                    let labels = t
+                        .labels()
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    (t.url().to_string(), labels)
+                })
+                .collect(),
+            ScrapeCommand::Shutdown => panic!("unexpected shutdown"),
+        }
+    }
+
+    fn labels(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
     }
 
     #[derive(Default)]
@@ -346,17 +430,39 @@ mod tests {
         let mut router = TargetRouter::new();
         router.add_job(populate("node"), Vec::new(), ctl);
 
-        let g1 = group("static/0", &["a:9100", "a:9100"]);
-        let g2 = group("dns/0", &["a:9100"]);
+        // `g1` and `g2` differ only in a `__`-prefixed label, which is stripped, so they are one
+        // target here. Go would keep both.
+        let mut g1 = group("static/0", &["a:9100", "a:9100"]);
+        g1.labels.insert("__tmp_id".to_owned(), "1".to_owned());
+        let mut g2 = group("dns/0", &["a:9100"]);
+        g2.labels.insert("__tmp_id".to_owned(), "2".to_owned());
+        // Same URL but different public labels: a separate target, as in Go. Listed between the
+        // duplicates so that dropping them needs the sort.
         let mut g3 = group("dns/1", &["a:9100"]);
-        // Same URL but different public labels: a separate target, as in Go.
         g3.labels.insert("zone".to_owned(), "eu".to_owned());
-        let sets = BTreeMap::from([("node".to_owned(), vec![&g1, &g2, &g3])]);
+        // Labels that sort before every other target's, on a URL that sorts after: targets are
+        // ordered by URL first.
+        let mut g4 = group("dns/2", &["b:9100"]);
+        g4.labels.insert("aaa".to_owned(), "x".to_owned());
+        let sets = BTreeMap::from([("node".to_owned(), vec![&g4, &g1, &g3, &g2])]);
         let _ = router.on_targets(&sets).await;
 
         assert_eq!(
-            update(&mut rx),
-            ["http://a:9100/metrics", "http://a:9100/metrics"]
+            update_with_labels(&mut rx),
+            [
+                (
+                    "http://a:9100/metrics".to_owned(),
+                    labels(&[("instance", "a:9100"), ("job", "node")]),
+                ),
+                (
+                    "http://a:9100/metrics".to_owned(),
+                    labels(&[("instance", "a:9100"), ("job", "node"), ("zone", "eu")]),
+                ),
+                (
+                    "http://b:9100/metrics".to_owned(),
+                    labels(&[("aaa", "x"), ("instance", "b:9100"), ("job", "node")]),
+                ),
+            ]
         );
     }
 
@@ -428,21 +534,46 @@ mod tests {
 
     #[tokio::test]
     async fn stops_once_every_job_has_exited() {
-        let (node_ctl, node_rx) = ScrapeControl::channel();
-        let (api_ctl, mut api_rx) = ScrapeControl::channel();
-        let mut router = TargetRouter::new();
+        let (node_ctl, mut node_rx) = ScrapeControl::channel();
+        let (api_ctl, api_rx) = ScrapeControl::channel();
+        let mut router = TargetRouter::new().with_observer(Recorder::default());
         router.add_job(populate("node"), Vec::new(), node_ctl);
         router.add_job(populate("api"), Vec::new(), api_ctl);
 
-        let g = group("static/0", &["a:9100"]);
-        let sets = BTreeMap::from([("node".to_owned(), vec![&g]), ("api".to_owned(), vec![&g])]);
-
-        drop(node_rx);
-        assert_eq!(router.on_targets(&sets).await, ControlFlow::Continue(()));
-        assert_eq!(update(&mut api_rx), ["http://a:9100/metrics"]);
+        // `api` sorts before `node`, so a router that stopped at the first exited job would
+        // never reach `node`.
+        let mut bad = group("static/0", &["a:9100"]);
+        bad.targets.push(LabelSet::new());
+        let good = group("static/1", &["b:9100"]);
+        let sets = BTreeMap::from([
+            ("api".to_owned(), vec![&bad]),
+            ("node".to_owned(), vec![&good]),
+        ]);
 
         drop(api_rx);
+        assert_eq!(router.on_targets(&sets).await, ControlFlow::Continue(()));
+        assert_eq!(update(&mut node_rx), ["http://b:9100/metrics"]);
+        assert!(
+            router.observer.target_errors.borrow().is_empty(),
+            "an exited job is not converted, so its bad target is not reported"
+        );
+
+        drop(node_rx);
         assert_eq!(router.on_targets(&sets).await, ControlFlow::Break(()));
+    }
+
+    #[tokio::test]
+    async fn reports_the_bad_target_of_a_running_job() {
+        // Control for `stops_once_every_job_has_exited`: the same group reports an error while
+        // the job runs.
+        let (ctl, _rx) = ScrapeControl::channel();
+        let mut router = TargetRouter::new().with_observer(Recorder::default());
+        router.add_job(populate("api"), Vec::new(), ctl);
+        let mut bad = group("static/0", &["a:9100"]);
+        bad.targets.push(LabelSet::new());
+        let sets = BTreeMap::from([("api".to_owned(), vec![&bad])]);
+        let _ = router.on_targets(&sets).await;
+        assert_eq!(router.observer.target_errors.borrow().len(), 1);
     }
 
     #[tokio::test]
@@ -467,9 +598,57 @@ mod tests {
         assert_eq!(update(&mut rx).len(), N / 2);
     }
 
+    #[tokio::test]
+    async fn forwards_through_references_boxes_and_arcs() {
+        async fn route<O: TargetObserver>(observer: O) {
+            let (ctl, _rx) = ScrapeControl::channel();
+            let mut router = TargetRouter::new().with_observer(observer);
+            router.add_job(populate("node"), Vec::new(), ctl);
+            let mut g = group("static/0", &[]);
+            g.targets.push(LabelSet::new());
+            let sets = BTreeMap::from([("node".to_owned(), vec![&g])]);
+            let _ = router.on_targets(&sets).await;
+            let err = DiscoveryError::InvalidConfig("boom".to_owned());
+            DiscoverySink::on_refresh_error(&router, "dns/0", &err);
+        }
+
+        /// `Sync`, unlike `Recorder`, so it can sit in an `Arc`.
+        #[derive(Default)]
+        struct Counter {
+            target_errors: AtomicUsize,
+            refresh_errors: AtomicUsize,
+        }
+        impl TargetObserver for Counter {
+            fn on_target_error(&self, _job: &str, _err: &TargetBuildError) {
+                self.target_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            fn on_refresh_error(&self, _provider: &str, _err: &DiscoveryError) {
+                self.refresh_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        // Each wrapper forwards to the same counter; the `dyn` ones cover `?Sized`.
+        let counter = Arc::new(Counter::default());
+        route(&*counter).await;
+        route(Box::new(&*counter) as Box<dyn TargetObserver + '_>).await;
+        route(Arc::clone(&counter) as Arc<dyn TargetObserver>).await;
+        assert_eq!(counter.target_errors.load(Ordering::Relaxed), 3);
+        assert_eq!(counter.refresh_errors.load(Ordering::Relaxed), 3);
+    }
+
     #[test]
     fn router_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<TargetRouter>();
+    }
+
+    /// Fails to compile if routing discovery through a `TargetRouter` stops being `Send`, which
+    /// would keep a coordinator task from running it on a multi-threaded runtime.
+    #[allow(dead_code)]
+    fn discovery_run_is_send<'a, O: TargetObserver + Sync>(
+        discovery: &'a mut crate::discovery::DiscoveryManager,
+        router: &'a TargetRouter<O>,
+    ) -> impl Future<Output = ()> + Send + 'a {
+        discovery.run(router)
     }
 }
