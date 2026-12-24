@@ -41,9 +41,15 @@ async fn serve() -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<String>) {
             };
             let tx = tx.clone();
             tokio::spawn(async move {
-                let mut req = [0u8; 2048];
-                let n = sock.read(&mut req).await.unwrap_or(0);
-                let head = String::from_utf8_lossy(&req[..n]);
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head);
                 if let Some(path) = head.split_whitespace().nth(1) {
                     let _ = tx.send(path.to_owned());
                 }
@@ -155,10 +161,11 @@ scrape_configs:
             ("job".to_owned(), "api".to_owned()),
         ]
     );
-    assert_eq!(a_paths.recv().await.as_deref(), Some("/metrics"));
+    // NOTE: `serve` records a path before it responds, so every scrape the sink saw has one.
+    assert_eq!(a_paths.try_recv().as_deref(), Ok("/metrics"));
     assert_eq!(
-        b_paths.recv().await.as_deref(),
-        Some("/api/metrics?format=text")
+        b_paths.try_recv().as_deref(),
+        Ok("/api/metrics?format=text")
     );
 }
 
@@ -178,14 +185,24 @@ async fn returns_at_once_without_scrape_jobs() {
 
 #[tokio::test]
 async fn returns_when_the_sink_stops_every_job() {
-    struct StopAll;
+    /// Stops `one` on its first scrape and `two` on its second, counting scrapes per job.
+    #[derive(Default)]
+    struct StopAll(Mutex<BTreeMap<String, usize>>);
     impl RawScrapeSink for StopAll {
         async fn on_raw_scrape(
             &self,
-            _target: &ScrapeTarget,
+            target: &ScrapeTarget,
             _result: Result<FetchedScrape, ScrapeError>,
         ) -> ControlFlow<()> {
-            ControlFlow::Break(())
+            let job = target.labels()["job"].clone();
+            let mut calls = self.0.lock().expect("lock");
+            let n = calls.entry(job.clone()).or_default();
+            *n += 1;
+            if job == "one" || *n == 2 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
         }
     }
 
@@ -206,9 +223,14 @@ scrape_configs:
     )
     .expect("valid config");
     let scraper = Scraper::from_config(&config).expect("builds");
-    tokio::time::timeout(Duration::from_secs(10), scraper.run_raw(&StopAll))
+    let sink = StopAll::default();
+    tokio::time::timeout(Duration::from_secs(10), scraper.run_raw(&sink))
         .await
         .expect("both jobs stop");
+    assert_eq!(
+        sink.0.into_inner().expect("lock"),
+        BTreeMap::from([("one".to_owned(), 1), ("two".to_owned(), 2)])
+    );
 }
 
 #[tokio::test]

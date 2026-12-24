@@ -34,6 +34,6 @@ The scrape loop drives concurrent futures with `FuturesUnordered` rather than `t
 prometheus-scrape-manager = { git = "https://github.com/prometheus/scrape.rs", default-features = false, features = ["arrow"] }
 ```
 
-When `rustls-aws-lc-rs` is disabled, install a process-wide `rustls::crypto::CryptoProvider` before any `reqwest::Client` is built. That includes `HttpClientConfig::build_client`, `HttpClientConfig::client_builder().build()`, `ReqwestFetcher::new`, `ScrapeManager::with_reqwest`, and `KubernetesPodDiscovery` (for in-cluster discovery, the client is built on the first `refresh()`).
+When `rustls-aws-lc-rs` is disabled, install a process-wide `rustls::crypto::CryptoProvider` before any `reqwest::Client` is built. That includes `HttpClientConfig::build_client`, `HttpClientConfig::client_builder().build()`, `ReqwestFetcher::new`, `ScrapeManager::with_reqwest`, `Scraper::from_config` (for a config with at least one scrape job), and `KubernetesPodDiscovery` (for in-cluster discovery, the client is built on the first `refresh()`).
 
 Part of the [`prometheus/scrape.rs`](https://github.com/prometheus/scrape.rs) workspace.

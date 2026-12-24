@@ -1095,11 +1095,15 @@ impl ScrapeConfig {
     /// [`crate::scrape::targets_from_group`] and [`crate::scrape::TargetRouter`] populate
     /// discovered targets with.
     ///
-    /// Matches the fields Prometheus [`PopulateLabels`](https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/target.go#L639-L667)
+    /// Matches the fields Prometheus [`PopulateDiscoveredLabels`](https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/target.go#L599-L634)
     /// reads from `config.ScrapeConfig`: the job name, the scrape interval and timeout formatted
     /// like `model.Duration.String`, the metrics path, the scheme, and the query parameters.
     /// Call it on a config returned by [`load`] or [`load_file`], which fill the interval and
     /// timeout from `global`.
+    ///
+    /// Unlike Go, it leaves out the three histogram settings that Go turns into the
+    /// `__convert_classic_histograms_to_nhcb__`, `__always_scrape_classic_histograms__`, and
+    /// `__scrape_native_histograms__` labels, because scrapes do not apply them yet.
     #[must_use]
     pub fn to_target_populate_config(&self) -> TargetPopulateConfig {
         TargetPopulateConfig {

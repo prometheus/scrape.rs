@@ -13,7 +13,9 @@
 
 //! Config-driven default that runs discovery and every scrape job from one future.
 
+use std::collections::HashMap;
 use std::future::pending;
+use std::hash::{BuildHasher, RandomState};
 use std::pin::pin;
 use std::time::Duration;
 
@@ -26,11 +28,12 @@ use crate::discovery::{
     DiscoveryConfigs, DiscoveryError, DiscoveryManager, DnsDiscovery, DnsSdConfig,
     KubernetesPodDiscovery, KubernetesRole, KubernetesSdConfig, RefreshFuture, TargetGroup,
 };
+use crate::http_config::{HttpClientConfig, HttpConfigError};
 #[cfg(feature = "arrow")]
 use crate::scrape::ArrowScrapeSink;
 use crate::scrape::{
-    RawScrapeSink, ScrapeCommand, ScrapeControl, ScrapeError, ScrapeManager, TargetObserver,
-    TargetRouter,
+    RawScrapeSink, ReqwestFetcher, ScrapeCommand, ScrapeControl, ScrapeError, ScrapeManager,
+    TargetObserver, TargetRouter,
 };
 
 /// How often [`Scraper`] polls a `kubernetes_sd_configs` provider.
@@ -74,6 +77,9 @@ pub enum ScraperBuildError {
         #[source]
         source: DiscoveryError,
     },
+    /// The HTTP client shared by every scrape job could not be built.
+    #[error("building the scrape HTTP client: {0}")]
+    HttpClient(#[source] HttpConfigError),
     /// The job's [`ScrapeManager`] could not be built.
     #[error("scrape job {job:?}: {source}")]
     Scrape {
@@ -92,9 +98,9 @@ pub enum ScraperBuildError {
 /// `scrape.Manager`. [`from_config`](Self::from_config) builds a [`DiscoveryManager`] with one
 /// provider per service discovery config, one [`ScrapeManager`] per scrape job, and a
 /// [`TargetRouter`] between them; [`run_raw`](Self::run_raw), or `run_arrow` with the `arrow`
-/// feature, drives all of them on the calling task until
-/// [`ShutdownHandle::shutdown`] or until the sink returns
-/// [`ControlFlow::Break`](std::ops::ControlFlow::Break) from every job.
+/// feature, drives all of them on the calling task until [`ShutdownHandle::shutdown`] or until
+/// every job has stopped after its sink returned
+/// [`ControlFlow::Break`](std::ops::ControlFlow::Break).
 ///
 /// Callers that need a different layout, such as discovery on a coordinator thread and scrape
 /// managers on per-core workers, build those pieces themselves and connect them with
@@ -108,8 +114,9 @@ pub enum ScraperBuildError {
 /// - `kubernetes_sd_configs` with `role: pod` use [`KubernetesPodDiscovery`], polled every 30s.
 /// - Equal `dns_sd_configs` or `kubernetes_sd_configs` in several jobs share one provider, so
 ///   they are polled once, like Go's `registerProviders`.
-/// - Providers are named `<mechanism>/<n>`, numbered in creation order across jobs, as in Go.
-///   The name reaches [`TargetObserver::on_refresh_error`].
+/// - Providers are named `<mechanism>/<n>` like in Go, numbered in creation order across jobs in
+///   the order of [`Config::get_scrape_configs`]. Go walks the jobs in map order, so its numbers
+///   can differ between runs. The name reaches [`TargetObserver::on_refresh_error`].
 /// - A job with no discovery config gets an empty static provider, so it has no targets.
 ///
 /// Any other mechanism, or another Kubernetes role, fails with
@@ -125,11 +132,15 @@ pub enum ScraperBuildError {
 ///
 /// Every target's labels include `job`, so one sink can tell jobs apart.
 ///
+/// All jobs share one HTTP client built from [`HttpClientConfig::default`], which uses `rustls`
+/// and ignores proxy environment variables, like Go with `proxy_from_environment: false`.
+///
 /// # Threading
 ///
-/// No task is spawned. The `run_*` futures are `Send` when the sink is `Sync` and its futures
-/// are `Send`, and otherwise run on a `tokio::task::LocalSet` or the task that owns them, like
-/// [`ScrapeManager`]'s own `run_*` futures.
+/// No task is spawned. `Scraper<O>` is `Send` when `O` is. The `run_*` futures are `Send` when
+/// `O` is `Send + Sync`, the sink is `Sync`, and the sink's futures are `Send`. Otherwise they run
+/// on a `tokio::task::LocalSet` or the task that owns them, like [`ScrapeManager`]'s own `run_*`
+/// futures.
 ///
 /// # Example
 ///
@@ -184,7 +195,8 @@ impl Scraper {
     /// # Errors
     ///
     /// Returns [`ScraperBuildError`] if `scrape_config_files` cannot be loaded, a job uses a
-    /// setting this crate cannot run yet, or a discoverer or HTTP client cannot be built.
+    /// setting this crate cannot run yet, or a discoverer, the HTTP client, or a scrape job cannot
+    /// be built.
     ///
     /// # Panics
     ///
@@ -235,13 +247,24 @@ impl Scraper {
         let mut managers = Vec::with_capacity(scrape_configs.len());
         let mut receivers = Vec::with_capacity(scrape_configs.len());
         let mut controls = Vec::with_capacity(scrape_configs.len());
+        // NOTE: built on the first job, so a config without jobs needs no crypto provider.
+        let mut client: Option<reqwest::Client> = None;
         for scfg in scrape_configs {
-            let manager =
-                ScrapeManager::with_reqwest(scfg.to_runtime_scrape_config()).map_err(|source| {
-                    ScraperBuildError::Scrape {
-                        job: scfg.job_name.clone(),
-                        source,
-                    }
+            let client = if let Some(client) = &client {
+                client.clone()
+            } else {
+                // TODO(#75): build each job's client from its `http_client_config`.
+                let built = HttpClientConfig::default()
+                    .build_client()
+                    .map_err(ScraperBuildError::HttpClient)?;
+                client.insert(built).clone()
+            };
+            let config = scfg.to_runtime_scrape_config();
+            let manager = ReqwestFetcher::with_client(client, &config)
+                .and_then(|fetcher| ScrapeManager::new(config, fetcher))
+                .map_err(|source| ScraperBuildError::Scrape {
+                    job: scfg.job_name.clone(),
+                    source,
                 })?;
             let (control, rx) = ScrapeControl::channel();
             router.add_job(
@@ -290,6 +313,10 @@ impl<O: TargetObserver> Scraper<O> {
     /// Returns once every job has stopped, through [`ShutdownHandle::shutdown`] or a
     /// [`ControlFlow::Break`](std::ops::ControlFlow::Break) from `sink` in each job, and
     /// immediately when the configuration has no scrape jobs.
+    ///
+    /// A job with no targets, for example because relabeling dropped them all, never calls
+    /// `sink`, so it never stops on a `Break`. To stop the whole scraper from `sink`, call
+    /// [`ShutdownHandle::shutdown`] there.
     pub async fn run_raw<S: RawScrapeSink>(self, sink: &S) {
         let Self {
             mut discovery,
@@ -375,57 +402,104 @@ struct PlannedProvider {
 fn plan_providers(
     scrape_configs: &[YamlScrapeConfig],
 ) -> Result<Vec<PlannedProvider>, ScraperBuildError> {
-    let mut planned: Vec<PlannedProvider> = Vec::new();
+    let mut planner = Planner::default();
     for scfg in scrape_configs {
         let job = &scfg.job_name;
         let sd = &scfg.service_discovery_configs;
         check_supported(job, sd)?;
 
-        let mut added = false;
-        let mut add = |planned: &mut Vec<PlannedProvider>, mechanism: &str, config| {
-            added = true;
-            // NOTE: only DNS and Kubernetes configs are shared, and a configuration has few of
-            // them, so a linear scan stays cheap. Static configs are per job.
-            if !matches!(config, ProviderConfig::Static(_))
-                && let Some(existing) = planned.iter_mut().find(|p| p.config == config)
-            {
-                if !existing.jobs.contains(job) {
-                    existing.jobs.push(job.clone());
-                }
-                return;
-            }
-            let name = format!("{mechanism}/{}", planned.len());
-            planned.push(PlannedProvider {
-                name,
-                jobs: vec![job.clone()],
-                config,
-            });
-        };
-
         for cfg in &sd.dns_sd_configs {
-            add(&mut planned, "dns", ProviderConfig::Dns(cfg.clone()));
+            planner.add_dns(job, cfg);
         }
         for cfg in &sd.kubernetes_sd_configs {
-            add(
-                &mut planned,
-                "kubernetes",
-                ProviderConfig::Kubernetes(Box::new(cfg.clone())),
-            );
+            planner.add_kubernetes(job, cfg);
         }
         // Go appends the coalesced static configs after every other mechanism of the job.
         if !sd.static_configs.is_empty() {
             let groups = resolve_static_configs(&sd.static_configs);
-            add(&mut planned, "static", ProviderConfig::Static(groups));
+            planner.push(job, "static", ProviderConfig::Static(groups));
         }
-        if !added {
-            planned.push(PlannedProvider {
-                name: format!("static/{}", planned.len()),
-                jobs: vec![job.clone()],
-                config: ProviderConfig::Static(Vec::new()),
-            });
+        // NOTE: `check_supported` rejects every other mechanism, so these are all a job can have.
+        if sd.dns_sd_configs.is_empty()
+            && sd.kubernetes_sd_configs.is_empty()
+            && sd.static_configs.is_empty()
+        {
+            planner.push(job, "static", ProviderConfig::Static(Vec::new()));
         }
     }
-    Ok(planned)
+    Ok(planner.planned)
+}
+
+/// Builds the providers for [`plan_providers`].
+#[derive(Default)]
+struct Planner {
+    planned: Vec<PlannedProvider>,
+    /// Indexes into `planned` of the DNS and Kubernetes providers, keyed by a hash of their config,
+    /// so finding an equal config does not scan every provider.
+    shared: HashMap<u64, Vec<usize>>,
+    hasher: RandomState,
+}
+
+impl Planner {
+    fn add_dns(&mut self, job: &str, cfg: &DnsSdConfig) {
+        // Destructured without `..` so that the key covers every field `==` compares.
+        let DnsSdConfig {
+            names,
+            refresh_interval,
+            record_type,
+            port,
+        } = cfg;
+        let key = self
+            .hasher
+            .hash_one(("dns", names, refresh_interval, record_type, port));
+        self.share(job, "dns", key, ProviderConfig::Dns(cfg.clone()));
+    }
+
+    fn add_kubernetes(&mut self, job: &str, cfg: &KubernetesSdConfig) {
+        // NOTE: the key hashes only some of the fields `==` compares, which is enough because
+        // equal configs still get equal keys. It leaves out `http_client_config`, `selectors`,
+        // and `attach_metadata`. Hashing their serialized form would not work, because
+        // serializing redacts secrets.
+        let key = self.hasher.hash_one((
+            "kubernetes",
+            &cfg.api_server,
+            cfg.role,
+            &cfg.kubeconfig_file,
+            cfg.namespaces.own_namespace,
+            &cfg.namespaces.names,
+        ));
+        self.share(
+            job,
+            "kubernetes",
+            key,
+            ProviderConfig::Kubernetes(Box::new(cfg.clone())),
+        );
+    }
+
+    /// Subscribes `job` to the provider with an equal `config`, or adds a new provider.
+    fn share(&mut self, job: &str, mechanism: &str, key: u64, config: ProviderConfig) {
+        let bucket = self.shared.entry(key).or_default();
+        if let Some(&i) = bucket.iter().find(|&&i| self.planned[i].config == config) {
+            let jobs = &mut self.planned[i].jobs;
+            // NOTE: job names are unique and jobs are planned in order, so a job that already
+            // subscribed is the last subscriber.
+            if jobs.last().map(String::as_str) != Some(job) {
+                jobs.push(job.to_owned());
+            }
+            return;
+        }
+        bucket.push(self.planned.len());
+        self.push(job, mechanism, config);
+    }
+
+    fn push(&mut self, job: &str, mechanism: &str, config: ProviderConfig) {
+        let name = format!("{mechanism}/{}", self.planned.len());
+        self.planned.push(PlannedProvider {
+            name,
+            jobs: vec![job.to_owned()],
+            config,
+        });
+    }
 }
 
 /// Fails on the first mechanism of `job` that [`Scraper`] cannot run.
@@ -575,13 +649,18 @@ scrape_configs:
     type: A
     port: 9100
 - job_name: c
+- job_name: d
+  dns_sd_configs:
+  - names: [nodes.example.com]
+    type: A
+    port: 9100
 ",
         );
         let planned = plan_providers(&configs).expect("supported");
         assert_eq!(
             summary(&planned),
             [
-                ("dns/0", vec!["a", "b"]),
+                ("dns/0", vec!["a", "b", "d"]),
                 ("static/1", vec!["a"]),
                 ("dns/2", vec!["b"]),
                 ("static/3", vec!["c"]),
@@ -629,16 +708,47 @@ scrape_configs:
   kubernetes_sd_configs:
   - {role: pod, api_server: 'https://k8s.example:6443'}
   - {role: pod, api_server: 'https://k8s.example:6443', namespaces: {names: [prod]}}
+- job_name: c
+  kubernetes_sd_configs: [{role: pod, api_server: 'https://k8s.example:6443'}]
 ",
         );
         let planned = plan_providers(&configs).expect("supported");
         assert_eq!(
             summary(&planned),
             [
-                ("kubernetes/0", vec!["a", "b"]),
+                ("kubernetes/0", vec!["a", "b", "c"]),
                 ("kubernetes/1", vec!["b"])
             ]
         );
+    }
+
+    #[test]
+    fn plans_many_jobs_sharing_one_provider() {
+        const JOBS: usize = 40_000;
+        let base = scrape_configs(
+            r"
+scrape_configs:
+- job_name: base
+  kubernetes_sd_configs: [{role: pod, api_server: 'https://k8s.example:6443'}]
+  dns_sd_configs: [{names: [base.example.com], type: A, port: 9100}]
+",
+        )
+        .remove(0);
+        let configs: Vec<YamlScrapeConfig> = (0..JOBS)
+            .map(|i| {
+                let mut scfg = base.clone();
+                scfg.job_name = format!("job-{i}");
+                scfg.service_discovery_configs.dns_sd_configs[0].names =
+                    vec![format!("n{i}.example.com")];
+                scfg
+            })
+            .collect();
+        let planned = plan_providers(&configs).expect("supported");
+        assert_eq!(planned.len(), JOBS + 1);
+        assert_eq!(planned[0].name, "dns/0");
+        assert_eq!(planned[1].name, "kubernetes/1");
+        assert_eq!(planned[1].jobs.len(), JOBS);
+        assert_eq!(planned[JOBS].name, format!("dns/{JOBS}"));
     }
 
     #[test]
@@ -744,13 +854,119 @@ scrape_configs:
     }
 
     #[test]
+    fn builds_dns_and_kubernetes_providers() {
+        crate::install_test_crypto_provider();
+        let configs = scrape_configs(
+            r"
+scrape_configs:
+- job_name: dns
+  dns_sd_configs: [{names: [nodes.example.com], type: A, port: 9100}]
+- job_name: pods
+  kubernetes_sd_configs: [{role: pod, api_server: 'https://k8s.example:6443'}]
+",
+        );
+        let scraper = Scraper::from_scrape_configs(&configs).expect("builds");
+        assert_eq!(scraper.managers.len(), 2);
+    }
+
+    #[test]
+    fn reports_discovery_errors_against_the_first_job() {
+        crate::install_test_crypto_provider();
+        let configs = scrape_configs(
+            r"
+scrape_configs:
+- job_name: a
+  kubernetes_sd_configs: [{role: pod, kubeconfig_file: /etc/kubeconfig}]
+- job_name: b
+  kubernetes_sd_configs: [{role: pod, kubeconfig_file: /etc/kubeconfig}]
+",
+        );
+        let err = Scraper::from_scrape_configs(&configs)
+            .err()
+            .expect("kubeconfig_file is rejected");
+        assert!(
+            matches!(
+                &err,
+                ScraperBuildError::Discovery { job, source }
+                    if job == "a" && source.to_string().contains("kubeconfig_file")
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn reports_scrape_errors_against_their_job() {
+        crate::install_test_crypto_provider();
+        let configs = scrape_configs(
+            r"
+scrape_configs:
+- job_name: ok
+- job_name: yearly
+  scrape_interval: 2y
+",
+        );
+        let err = Scraper::from_scrape_configs(&configs)
+            .err()
+            .expect("interval too long");
+        assert!(
+            matches!(
+                &err,
+                ScraperBuildError::Scrape { job, source: ScrapeError::InvalidConfig(msg) }
+                    if job == "yearly" && msg.contains("scrape_interval")
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn scraper_and_run_futures_are_send() {
+        struct SyncSink;
+        impl RawScrapeSink for SyncSink {
+            async fn on_raw_scrape(
+                &self,
+                _target: &crate::scrape::ScrapeTarget,
+                _result: Result<crate::scrape::FetchedScrape, ScrapeError>,
+            ) -> std::ops::ControlFlow<()> {
+                std::ops::ControlFlow::Continue(())
+            }
+        }
+        fn assert_send<T: Send>(_: &T) {}
+
+        let scraper = Scraper::from_scrape_configs(&[]).expect("builds");
+        assert_send(&scraper);
+        let sink = SyncSink;
+        assert_send(&scraper.run_raw(&sink));
+    }
+
+    /// A temporary directory that is removed on drop, even when an assertion fails.
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("scrape-rs-scraper-{}-{id}", std::process::id()));
+            // NOTE: a reused PID can leave a stale directory behind, so start from an empty one.
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
     fn from_config_loads_and_reports_scrape_config_files() {
         crate::install_test_crypto_provider();
-        let dir = std::env::temp_dir().join(format!("scraper-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let file = dir.join("jobs.yml");
+        let dir = TempDir::new();
+        let file = dir.0.join("jobs.yml");
         std::fs::write(&file, "scrape_configs:\n- job_name: from-file\n").expect("write");
-        let pattern = dir.join("*.yml").to_string_lossy().into_owned();
+        let pattern = dir.0.join("*.yml").to_string_lossy().into_owned();
 
         let mut config = load("scrape_configs: [{job_name: main}]\n", false).expect("valid");
         config.scrape_config_files = vec![pattern.clone()];
@@ -765,7 +981,6 @@ scrape_configs:
         let mut config = load("scrape_configs: [{job_name: from-file}]\n", false).expect("valid");
         config.scrape_config_files = vec![pattern];
         let err = Scraper::from_config(&config).err().expect("duplicate job");
-        std::fs::remove_dir_all(&dir).expect("cleanup");
         assert!(
             matches!(&err, ScraperBuildError::Config(msg) if msg.contains("multiple scrape configs")),
             "{err:?}"
