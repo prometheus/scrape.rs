@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+
 use std::path::Path;
 
 use base64::Engine as _;
@@ -1091,7 +1092,42 @@ impl ScrapeConfig {
         Ok(())
     }
 
+    /// Returns a warning for each classic histogram option that is set to a value that the
+    /// runtime does not support, because classic histograms are always converted to NHCB.
+    ///
+    /// Settings that the runtime config has no field for yet, such as the sample and label limits
+    /// or relabeling, are not reported. An empty list does not mean that the conversion preserves
+    /// every configured behavior.
+    #[must_use]
+    pub fn runtime_config_warnings(&self) -> Vec<RuntimeConfigWarning> {
+        let job_name = &self.job_name;
+        let mut warnings = Vec::new();
+        if self.always_scrape_classic_histograms == Some(true) {
+            warnings.push(RuntimeConfigWarning::AlwaysScrapeClassicHistograms {
+                job_name: job_name.clone(),
+            });
+        }
+        if self.convert_classic_histograms_to_nhcb == Some(false) {
+            warnings.push(
+                RuntimeConfigWarning::ConvertClassicHistogramsToNhcbDisabled {
+                    job_name: job_name.clone(),
+                },
+            );
+        }
+        warnings
+    }
+
     /// Converts this parsed [`ScrapeConfig`] into a runtime [`crate::scrape::ScrapeConfig`] for [`crate::scrape::ScrapeManager`].
+    ///
+    /// A `body_size_limit` of `0`, which is also what an unset `body_size_limit` becomes, means
+    /// unlimited, like in Prometheus, so neither the body nor the gunzipped body is bounded.
+    ///
+    /// Only settings that the runtime config applies are carried over: the intervals, compression,
+    /// `body_size_limit`, `track_timestamps_staleness`, the HTTP client config, the escaping scheme,
+    /// and whether `scrape_protocols` include OpenMetrics. Everything else, such as the sample and
+    /// label limits, `honor_labels`, `honor_timestamps`, and relabeling, is not carried over until
+    /// it is enforced. [`Self::runtime_config_warnings`] reports only the classic histogram
+    /// options.
     pub fn to_runtime_scrape_config(&self) -> crate::scrape::ScrapeConfig {
         let mut cfg = crate::scrape::ScrapeConfig::new(self.job_name.clone());
         if !self.scrape_interval.is_zero() {
@@ -1101,9 +1137,9 @@ impl ScrapeConfig {
             cfg.scrape_timeout = self.scrape_timeout.0;
         }
         cfg.enable_compression = self.enable_compression;
-        if !self.body_size_limit.is_zero() {
-            cfg.max_body_bytes = usize::try_from(self.body_size_limit.0).unwrap_or(usize::MAX);
-        }
+        cfg.max_body_bytes = usize::try_from(self.body_size_limit.0).unwrap_or(usize::MAX);
+        cfg.track_timestamps_staleness = self.track_timestamps_staleness;
+        cfg.http_client_config = self.http_client_config.clone();
         if let Some(ref protos) = self.scrape_protocols {
             cfg.enable_open_metrics = protos.iter().any(|p| {
                 matches!(
@@ -1121,6 +1157,40 @@ impl ScrapeConfig {
             _ => prometheus_expfmt::format::EscapingScheme::AllowUtf8,
         };
         cfg
+    }
+}
+
+/// A classic histogram setting that [`ScrapeConfig::to_runtime_scrape_config`] does not support,
+/// returned by [`ScrapeConfig::runtime_config_warnings`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RuntimeConfigWarning {
+    /// `always_scrape_classic_histograms: true` is not supported, so classic series are never
+    /// ingested next to native histograms.
+    AlwaysScrapeClassicHistograms {
+        /// Job the setting belongs to.
+        job_name: String,
+    },
+    /// `convert_classic_histograms_to_nhcb: false` is not supported, because classic histograms
+    /// are always converted to NHCB.
+    ConvertClassicHistogramsToNhcbDisabled {
+        /// Job the setting belongs to.
+        job_name: String,
+    },
+}
+
+impl fmt::Display for RuntimeConfigWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlwaysScrapeClassicHistograms { job_name } => write!(
+                f,
+                "scrape config {job_name:?}: always_scrape_classic_histograms is not supported, ignoring"
+            ),
+            Self::ConvertClassicHistogramsToNhcbDisabled { job_name } => write!(
+                f,
+                "scrape config {job_name:?}: convert_classic_histograms_to_nhcb cannot be disabled, ignoring"
+            ),
+        }
     }
 }
 

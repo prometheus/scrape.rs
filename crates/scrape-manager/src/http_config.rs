@@ -590,20 +590,31 @@ impl BasicAuth {
         self.username_file = join_dir(dir, &self.username_file);
     }
 
-    fn resolve_username(&self) -> Result<String, HttpConfigError> {
+    fn resolve_username(&self) -> Result<Vec<u8>, HttpConfigError> {
         if !self.username_file.is_empty() {
-            Ok(fs::read_to_string(&self.username_file)?.trim().to_owned())
+            read_secret_file(&self.username_file)
         } else {
-            Ok(self.username.clone())
+            Ok(self.username.as_bytes().to_vec())
         }
     }
 
-    fn resolve_password(&self) -> Result<String, HttpConfigError> {
+    fn resolve_password(&self) -> Result<Vec<u8>, HttpConfigError> {
         if !self.password_file.is_empty() {
-            Ok(fs::read_to_string(&self.password_file)?.trim().to_owned())
+            read_secret_file(&self.password_file)
         } else {
-            Ok(self.password.as_str().to_owned())
+            Ok(self.password.as_str().as_bytes().to_vec())
         }
+    }
+
+    /// The `Authorization` header value for these credentials, as Go's `SetBasicAuth` builds it.
+    fn header_value(&self) -> Result<HeaderValue, HttpConfigError> {
+        use base64::Engine as _;
+
+        let mut userpass = self.resolve_username()?;
+        userpass.push(b':');
+        userpass.extend_from_slice(&self.resolve_password()?);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(userpass);
+        sensitive_header_value(format!("Basic {encoded}").as_bytes())
     }
 }
 
@@ -641,20 +652,24 @@ impl Authorization {
         self.credentials_file = join_dir(dir, &self.credentials_file);
     }
 
-    fn resolve_header_value(&self) -> Result<String, HttpConfigError> {
-        let creds = if !self.credentials_file.is_empty() {
-            fs::read_to_string(&self.credentials_file)?
-                .trim()
-                .to_owned()
-        } else {
-            self.credentials.as_str().to_owned()
-        };
-        let scheme = if self.auth_type.trim().is_empty() {
+    fn scheme(&self) -> &str {
+        if self.auth_type.trim().is_empty() {
             "Bearer"
         } else {
             self.auth_type.trim()
+        }
+    }
+
+    fn resolve_header_value(&self) -> Result<Vec<u8>, HttpConfigError> {
+        let creds = if !self.credentials_file.is_empty() {
+            read_secret_file(&self.credentials_file)?
+        } else {
+            self.credentials.as_str().as_bytes().to_vec()
         };
-        Ok(format!("{scheme} {creds}"))
+        let mut value = self.scheme().as_bytes().to_vec();
+        value.push(b' ');
+        value.extend_from_slice(&creds);
+        Ok(value)
     }
 }
 
@@ -1291,6 +1306,89 @@ impl HttpClientConfig {
         Ok(self.client_builder()?.build()?)
     }
 
+    /// Validates the static settings that [`Self::apply_to_request`] relies on, without touching
+    /// the filesystem or the network.
+    ///
+    /// Besides the field checks of [`Self::validate`], this rejects options that are parsed but
+    /// unsupported at runtime (`oauth2` and `*_ref` secrets) and inline header names, header
+    /// values, `bearer_token` and `authorization` credentials that are not valid HTTP header
+    /// bytes, for example a YAML block scalar with a trailing newline. Credentials and header
+    /// values that come from files are only checked when they are read.
+    ///
+    /// This is not a check of everything that [`Self::build_client`] rejects. Building the client
+    /// still fails for settings that need the TLS and proxy code, such as
+    /// `tls_config.server_name`, unreadable or invalid TLS files, and `proxy_connect_header` with
+    /// `proxy_from_environment`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpConfigError::InvalidConfig`] describing the first problem found.
+    pub fn validate_runtime(&self) -> Result<(), HttpConfigError> {
+        self.validate_fields()
+            .map_err(HttpConfigError::InvalidConfig)?;
+        self.check_unsupported_runtime_auth()?;
+
+        if let Some(auth) = &self.authorization {
+            if auth.credentials_file.is_empty() {
+                sensitive_header_value(&auth.resolve_header_value()?)?;
+            } else {
+                // Only the scheme is known before the credentials file is read.
+                sensitive_header_value(format!("{} ", auth.scheme()).as_bytes())?;
+            }
+        } else if !self.bearer_token.is_empty() {
+            sensitive_header_value(format!("Bearer {}", self.bearer_token.as_str()).as_bytes())?;
+        }
+        if let Some(headers) = &self.http_headers {
+            for (name, header) in &headers.headers {
+                HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
+                    HttpConfigError::InvalidConfig(format!(
+                        "invalid HTTP header name {name:?}: {e}"
+                    ))
+                })?;
+                for v in &header.values {
+                    HeaderValue::from_bytes(v.as_bytes()).map_err(|e| {
+                        HttpConfigError::InvalidConfig(format!(
+                            "invalid HTTP header value for {name:?}: {e}"
+                        ))
+                    })?;
+                }
+                for v in &header.secrets {
+                    sensitive_header_value(v.as_str().as_bytes())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reports whether [`Self::apply_to_request`] would add any header.
+    pub(crate) fn has_request_options(&self) -> bool {
+        self.basic_auth.is_some()
+            || self.authorization.is_some()
+            || !self.bearer_token.is_empty()
+            || !self.bearer_token_file.is_empty()
+            || self
+                .http_headers
+                .as_ref()
+                .is_some_and(|h| !h.headers.is_empty())
+    }
+
+    /// Reports whether [`Self::apply_to_request`] reads a file on every call.
+    pub(crate) fn reads_files_per_request(&self) -> bool {
+        !self.bearer_token_file.is_empty()
+            || self
+                .basic_auth
+                .as_ref()
+                .is_some_and(|b| !b.username_file.is_empty() || !b.password_file.is_empty())
+            || self
+                .authorization
+                .as_ref()
+                .is_some_and(|a| !a.credentials_file.is_empty())
+            || self
+                .http_headers
+                .as_ref()
+                .is_some_and(|h| h.headers.values().any(|h| !h.files.is_empty()))
+    }
+
     /// Applies authentication (`basic_auth`, `authorization`, `bearer_token`, `bearer_token_file`)
     /// and custom `http_headers` to an outgoing [`reqwest::RequestBuilder`].
     ///
@@ -1308,7 +1406,14 @@ impl HttpClientConfig {
         if let Some(headers) = &self.http_headers {
             headers.validate().map_err(HttpConfigError::InvalidConfig)?;
         }
+        self.apply_to_request_validated(req)
+    }
 
+    /// [`Self::apply_to_request`] for callers that already ran [`Self::validate_runtime`].
+    pub(crate) fn apply_to_request_validated(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder, HttpConfigError> {
         let (client, built_res) = req.build_split();
         let built = built_res?;
         let has_authorization = built.headers().contains_key(AUTHORIZATION);
@@ -1318,25 +1423,16 @@ impl HttpClientConfig {
         // already carries one (for example from caller headers or URL userinfo).
         if !has_authorization {
             if let Some(basic_auth) = &self.basic_auth {
-                let username = basic_auth.resolve_username()?;
-                let password = basic_auth.resolve_password()?;
-                req = req.basic_auth(
-                    username,
-                    if password.is_empty() {
-                        None
-                    } else {
-                        Some(password)
-                    },
-                );
+                req = req.header(AUTHORIZATION, basic_auth.header_value()?);
             } else if let Some(auth) = &self.authorization {
                 let header_val = auth.resolve_header_value()?;
                 req = req.header(AUTHORIZATION, sensitive_header_value(&header_val)?);
             } else if !self.bearer_token.is_empty() {
                 let val = format!("Bearer {}", self.bearer_token.as_str());
-                req = req.header(AUTHORIZATION, sensitive_header_value(&val)?);
+                req = req.header(AUTHORIZATION, sensitive_header_value(val.as_bytes())?);
             } else if !self.bearer_token_file.is_empty() {
-                let token = fs::read_to_string(&self.bearer_token_file)?;
-                let val = format!("Bearer {}", token.trim());
+                let mut val = b"Bearer ".to_vec();
+                val.extend_from_slice(&read_secret_file(&self.bearer_token_file)?);
                 req = req.header(AUTHORIZATION, sensitive_header_value(&val)?);
             }
         }
@@ -1349,7 +1445,7 @@ impl HttpClientConfig {
                     ))
                 })?;
                 for v in &header.values {
-                    let hdr_val = HeaderValue::from_str(v).map_err(|e| {
+                    let hdr_val = HeaderValue::from_bytes(v.as_bytes()).map_err(|e| {
                         HttpConfigError::InvalidConfig(format!(
                             "invalid HTTP header value for {name:?}: {e}"
                         ))
@@ -1357,16 +1453,17 @@ impl HttpClientConfig {
                     req = req.header(&hdr_name, hdr_val);
                 }
                 for v in &header.secrets {
-                    req = req.header(&hdr_name, sensitive_header_value(v.as_str())?);
+                    req = req.header(&hdr_name, sensitive_header_value(v.as_str().as_bytes())?);
                 }
                 for file in &header.files {
-                    let content = fs::read_to_string(file).map_err(|e| {
-                        HttpConfigError::Io(std::io::Error::new(
+                    let content = read_secret_file(file).map_err(|e| match e {
+                        HttpConfigError::Io(e) => HttpConfigError::Io(std::io::Error::new(
                             e.kind(),
                             format!("unable to read headers file {file}: {e}"),
-                        ))
+                        )),
+                        other => other,
                     })?;
-                    req = req.header(&hdr_name, sensitive_header_value(content.trim())?);
+                    req = req.header(&hdr_name, sensitive_header_value(&content)?);
                 }
             }
         }
@@ -1409,7 +1506,7 @@ fn build_proxy_header_map(
             ))
         })?;
         for value in values {
-            let mut hdr_val = HeaderValue::from_str(value.as_str()).map_err(|e| {
+            let mut hdr_val = HeaderValue::from_bytes(value.as_str().as_bytes()).map_err(|e| {
                 HttpConfigError::InvalidConfig(format!(
                     "invalid proxy_connect_header value for {name:?}: {e}"
                 ))
@@ -1421,11 +1518,37 @@ fn build_proxy_header_map(
     Ok(map)
 }
 
-fn sensitive_header_value(value: &str) -> Result<HeaderValue, HttpConfigError> {
-    let mut hdr_val = HeaderValue::from_str(value)
+/// Builds a sensitive header value from raw bytes. Like Go, this accepts bytes of `0x80` and
+/// above, so non-ASCII credentials and header values are not rejected.
+fn sensitive_header_value(value: &[u8]) -> Result<HeaderValue, HttpConfigError> {
+    let mut hdr_val = HeaderValue::from_bytes(value)
         .map_err(|e| HttpConfigError::InvalidConfig(format!("invalid HTTP header value: {e}")))?;
     hdr_val.set_sensitive(true);
     Ok(hdr_val)
+}
+
+/// Reads a credentials or header file as raw bytes and trims surrounding whitespace, like
+/// Go's `FileSecret.Fetch` (`strings.TrimSpace(string(os.ReadFile(...)))`).
+fn read_secret_file(path: &str) -> Result<Vec<u8>, HttpConfigError> {
+    Ok(trim_space(&fs::read(path)?).to_vec())
+}
+
+/// `strings.TrimSpace` for bytes. Valid UTF-8 is trimmed of Unicode white space like Go does.
+/// Input that is not valid UTF-8 is only trimmed of ASCII white space (including `\v`).
+fn trim_space(bytes: &[u8]) -> &[u8] {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.trim().as_bytes();
+    }
+    let is_space = |b: &u8| matches!(*b, b' ' | b'\t'..=b'\r');
+    let start = bytes
+        .iter()
+        .position(|b| !is_space(b))
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !is_space(b))
+        .map_or(start, |i| i + 1);
+    &bytes[start..end]
 }
 
 fn extract_pem_blocks(
@@ -1979,5 +2102,119 @@ impl<'de> Deserialize<'de> for ByteSize {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let s = deserialize_string_or_scalar(deserializer)?;
         Self::parse(&s).map_err(de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+
+    fn parse(yaml: &str) -> HttpClientConfig {
+        serde_yaml::from_str(yaml).expect("parse http client config")
+    }
+
+    #[test]
+    fn request_options_report_each_source() {
+        let none = HttpClientConfig::default();
+        assert!(!none.has_request_options());
+        assert!(!none.reads_files_per_request());
+
+        let empty_headers = parse("http_headers: {}\n");
+        assert!(!empty_headers.has_request_options());
+
+        // (yaml, reads a file on every request)
+        let cases = [
+            ("basic_auth: {username: u, password: p}\n", false),
+            ("basic_auth: {username_file: /u, password: p}\n", true),
+            ("basic_auth: {username: u, password_file: /p}\n", true),
+            ("authorization: {credentials: c}\n", false),
+            ("authorization: {credentials_file: /c}\n", true),
+            ("bearer_token: t\n", false),
+            ("bearer_token_file: /t\n", true),
+            ("http_headers: {X-A: {values: [v]}}\n", false),
+            ("http_headers: {X-A: {secrets: [v]}}\n", false),
+            ("http_headers: {X-A: {files: [/h]}}\n", true),
+        ];
+        for (yaml, reads_files) in cases {
+            let cfg = parse(yaml);
+            assert!(cfg.has_request_options(), "{yaml}");
+            assert_eq!(cfg.reads_files_per_request(), reads_files, "{yaml}");
+        }
+    }
+
+    #[test]
+    fn trim_space_matches_go_trim_space() {
+        // Valid UTF-8: Unicode white space, as `strings.TrimSpace` does.
+        assert_eq!(
+            trim_space("\u{a0}\u{3000} t\u{e9}\u{2003}\n".as_bytes()),
+            "t\u{e9}".as_bytes()
+        );
+        assert_eq!(trim_space(b"\x0b\x0ctoken\r\n"), b"token");
+        assert_eq!(trim_space(b"  \n\t"), b"");
+        assert_eq!(trim_space(b""), b"");
+        // Not valid UTF-8: only ASCII white space is trimmed, and the bytes are kept.
+        assert_eq!(trim_space(b" \xff\xfe \n"), b"\xff\xfe");
+        assert_eq!(trim_space(b"a\xff b "), b"a\xff b");
+        assert_eq!(trim_space(b"\xff"), b"\xff");
+    }
+
+    #[test]
+    fn validate_runtime_accepts_non_ascii_values_but_not_control_bytes() {
+        for valid in [
+            "authorization: {credentials: \"t\u{f6}k\u{e9}n\"}\n",
+            "authorization: {type: \"B\u{e9}arer\", credentials: c}\n",
+            "bearer_token: \"t\u{f6}ken\"\n",
+            "http_headers: {X-A: {values: [\"caf\u{e9}\"]}}\n",
+            "http_headers: {X-A: {secrets: [\"caf\u{e9}\"]}}\n",
+            "basic_auth: {username: \"us\u{e9}r\", password: \"p\u{e4}ss\"}\n",
+        ] {
+            parse(valid)
+                .validate_runtime()
+                .unwrap_or_else(|e| panic!("{valid}: {e}"));
+        }
+        // Control bytes stay invalid, and DEL as well.
+        for invalid in [
+            "http_headers: {X-A: {values: [\"a\\u007fb\"]}}\n",
+            "authorization: {credentials: \"a\\u0001b\"}\n",
+        ] {
+            assert!(parse(invalid).validate_runtime().is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn validate_runtime_rejects_unusable_runtime_options() {
+        assert!(HttpClientConfig::default().validate_runtime().is_ok());
+        assert!(
+            parse("authorization: {credentials: c}\nhttp_headers: {X-A: {values: [v], secrets: [s]}}\n")
+                .validate_runtime()
+                .is_ok()
+        );
+        assert!(
+            parse("authorization: {credentials_file: /not/read/at/validation}\n")
+                .validate_runtime()
+                .is_ok()
+        );
+
+        let invalid = [
+            "oauth2: {client_id: id, client_secret: s, token_url: 'http://localhost/token'}\n",
+            "basic_auth: {username: u, password_ref: r}\n",
+            "authorization: {credentials_ref: r}\n",
+            "bearer_token: t\nbearer_token_file: /t\n",
+            "authorization: {credentials: \"c\\n\"}\n",
+            "authorization: {type: \"Bad\\nType\", credentials_file: /tmp/token}\n",
+            "authorization: {type: \"Bad\\nType\", credentials: c}\n",
+            "bearer_token: \"t\\n\"\n",
+            "http_headers: {\"bad name\": {values: [v]}}\n",
+            "http_headers: {X-A: {values: [\"a\\nb\"]}}\n",
+            "http_headers: {X-A: {secrets: [\"a\\nb\"]}}\n",
+            "http_headers: {Authorization: {values: [v]}}\n",
+        ];
+        for yaml in invalid {
+            let err = parse(yaml).validate_runtime().expect_err(yaml);
+            assert!(
+                matches!(err, HttpConfigError::InvalidConfig(_)),
+                "{yaml}: {err:?}"
+            );
+        }
     }
 }

@@ -13,7 +13,10 @@
 
 use std::future::Future;
 use std::io::{self, BufRead, Read};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::Semaphore;
 
 use flate2::bufread::GzDecoder;
 #[cfg(feature = "arrow")]
@@ -24,6 +27,7 @@ use reqwest::header::{
 };
 use tokio::time::Instant;
 
+use crate::http_config::{HttpClientConfig, HttpConfigError};
 use crate::scrape::{BodyBufferPool, PooledBodyBuffer, ScrapeConfig, ScrapeTarget};
 
 const SCRAPE_TIMEOUT_HEADER: &str = "X-Prometheus-Scrape-Timeout-Seconds";
@@ -38,6 +42,9 @@ pub enum ScrapeError {
     /// Transport or request construction failure from `reqwest` (with any URL password stripped).
     #[error("HTTP scrape request failed: {0}")]
     Http(#[source] reqwest::Error),
+    /// Reading a credentials or header file referenced by the HTTP client config failed.
+    #[error("failed to read HTTP client config file: {0}")]
+    Io(#[source] io::Error),
     /// Target returned a non-200 HTTP status code.
     #[error("target returned non-200 HTTP status {status}")]
     UnexpectedStatus {
@@ -69,6 +76,16 @@ pub enum ScrapeError {
     #[cfg(feature = "arrow")]
     #[error("failed to decode exposition payload: {0}")]
     Decode(#[from] DecodeError),
+}
+
+impl From<HttpConfigError> for ScrapeError {
+    fn from(err: HttpConfigError) -> Self {
+        match err {
+            HttpConfigError::Http(err) => Self::from(err),
+            HttpConfigError::Io(err) => Self::Io(err),
+            HttpConfigError::InvalidConfig(msg) => Self::InvalidConfig(msg),
+        }
+    }
 }
 
 impl From<reqwest::Error> for ScrapeError {
@@ -199,10 +216,26 @@ pub struct ReqwestFetcher {
     scrape_timeout: Duration,
     enable_compression: bool,
     max_body_bytes: usize,
+    request_options: Option<RequestOptions>,
+}
+
+/// Authentication and custom headers from [`ScrapeConfig::http_client_config`], validated once
+/// at construction and applied to every request.
+#[derive(Clone, Debug)]
+struct RequestOptions {
+    config: Arc<HttpClientConfig>,
+    /// Present when the config reads a file on every request. A started read cannot be
+    /// cancelled, so its permit is released only when the blocking job ends, which bounds the
+    /// jobs that a stalled filesystem can leave behind.
+    file_reads: Option<Arc<Semaphore>>,
 }
 
 impl ReqwestFetcher {
-    /// Builds a new [`ReqwestFetcher`] with a default `reqwest::Client` configured from `config`.
+    /// Builds a new [`ReqwestFetcher`] whose `reqwest::Client` comes from
+    /// [`ScrapeConfig::http_client_config`].
+    ///
+    /// The client ignores the `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` environment variables
+    /// unless `proxy_from_environment` is enabled on `http_client_config`, like Prometheus.
     ///
     /// # Errors
     ///
@@ -214,15 +247,9 @@ impl ReqwestFetcher {
     /// `reqwest/rustls`) and no process-wide `rustls::crypto::CryptoProvider` has been installed.
     pub fn new(config: &ScrapeConfig) -> Result<Self, ScrapeError> {
         config.validate()?;
-        // Disable automatic `reqwest` response decompression even if downstream crates enable
-        // `reqwest` compression features via Cargo unification, keeping `wire_bytes` and
+        // `build_client` disables automatic response decompression, keeping `wire_bytes` and
         // `max_body_bytes` enforcement exact.
-        let client = reqwest::Client::builder()
-            .no_gzip()
-            .no_brotli()
-            .no_zstd()
-            .no_deflate()
-            .build()?;
+        let client = config.http_client_config.build_client()?;
         Self::with_client(client, config)
     }
 
@@ -233,9 +260,14 @@ impl ReqwestFetcher {
     /// `.no_brotli()`, `.no_zstd()`, `.no_deflate()`) so [`ReqwestFetcher`] can enforce
     /// [`ScrapeConfig::max_body_bytes`] and measure [`FetchedScrape::wire_bytes`] directly.
     ///
+    /// Authentication and custom headers from [`ScrapeConfig::http_client_config`] are still
+    /// applied to every request. Its TLS, proxy, redirect and HTTP/2 settings are ignored, because
+    /// they belong to the client, so configure them on `client`.
+    ///
     /// # Errors
     ///
-    /// Returns [`ScrapeError::InvalidConfig`] if `config` fails validation.
+    /// Returns [`ScrapeError::InvalidConfig`] if `config` fails validation, including when its
+    /// `http_client_config` uses an option that is unsupported at runtime (such as `oauth2`).
     pub fn with_client(
         client: reqwest::Client,
         config: &ScrapeConfig,
@@ -258,8 +290,63 @@ impl ReqwestFetcher {
             scrape_timeout: config.scrape_timeout,
             enable_compression: config.enable_compression,
             max_body_bytes: config.effective_max_body_bytes(),
+            request_options: config.http_client_config.has_request_options().then(|| {
+                RequestOptions {
+                    file_reads: config
+                        .http_client_config
+                        .reads_files_per_request()
+                        .then(|| Arc::new(Semaphore::new(config.scheduling.max_in_flight().get()))),
+                    config: Arc::new(config.http_client_config.clone()),
+                }
+            }),
         })
     }
+
+    /// Adds authentication and custom headers to `req`, reading credential and header files on
+    /// the blocking pool so a slow filesystem cannot stall the single task that polls all scrapes.
+    ///
+    /// A blocking read that has started cannot be cancelled, so it keeps running after its scrape
+    /// times out. At most [`SchedulingMode::max_in_flight`](crate::scrape::SchedulingMode::max_in_flight)
+    /// such reads run at a time. When they are all stuck, a scrape waits for a free slot until its
+    /// `scrape_timeout` and then fails with [`ScrapeError::TimedOut`] without starting another read.
+    /// Dropping a Tokio runtime waits for the blocking reads that are still running.
+    async fn apply_http_config(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder, ScrapeError> {
+        let Some(options) = &self.request_options else {
+            return Ok(req);
+        };
+        let Some(file_reads) = &options.file_reads else {
+            return Ok(options.config.apply_to_request_validated(req)?);
+        };
+        let config = Arc::clone(&options.config);
+        run_blocking_bounded(file_reads, move || config.apply_to_request_validated(req))
+            .await?
+            .map_err(ScrapeError::from)
+    }
+}
+
+/// Runs `job` on the blocking pool while holding one of `permits`.
+///
+/// The permit is released when `job` ends, not when the returned future is dropped, because a
+/// started blocking job cannot be cancelled. The wait for a permit is cancel-safe, so a caller
+/// that gives up while all permits are taken does not start `job`.
+async fn run_blocking_bounded<T, F>(permits: &Arc<Semaphore>, job: F) -> Result<T, ScrapeError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let permit = Arc::clone(permits)
+        .acquire_owned()
+        .await
+        .map_err(|err| ScrapeError::Io(io::Error::other(err)))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    })
+    .await
+    .map_err(|err| ScrapeError::Io(io::Error::other(err)))
 }
 
 impl TargetFetcher for ReqwestFetcher {
@@ -287,10 +374,14 @@ impl TargetFetcher for ReqwestFetcher {
 
         // NOTE: Do not lease a `PooledBodyBuffer` while awaiting response headers. Slow targets
         // that stall on TCP connect or server-side metric collection hold zero payload memory.
-        let mut response = tokio::time::timeout(timeout, req.send())
-            .await
-            .map_err(|_| ScrapeError::TimedOut { timeout })?
-            .map_err(|err| map_reqwest_error(err, timeout))?;
+        let mut response = tokio::time::timeout_at(started + timeout, async {
+            let req = self.apply_http_config(req).await?;
+            req.send()
+                .await
+                .map_err(|err| map_reqwest_error(err, timeout))
+        })
+        .await
+        .map_err(|_| ScrapeError::TimedOut { timeout })??;
 
         let status = response.status();
         if status != reqwest::StatusCode::OK {
@@ -606,6 +697,98 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+    use crate::scrape::SchedulingMode;
+
+    #[tokio::test]
+    async fn stalled_blocking_jobs_stay_bounded_across_repeated_timeouts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Condvar, Mutex};
+
+        const PERMITS: usize = 2;
+        const ATTEMPTS: usize = 8;
+
+        let permits = Arc::new(Semaphore::new(PERMITS));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let started = Arc::new(AtomicUsize::new(0));
+
+        for _ in 0..ATTEMPTS {
+            let (gate, started) = (Arc::clone(&gate), Arc::clone(&started));
+            let attempt = tokio::time::timeout(
+                Duration::from_millis(50),
+                run_blocking_bounded(&permits, move || {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    let (open, opened) = &*gate;
+                    let mut open = open.lock().expect("lock");
+                    while !*open {
+                        open = opened.wait(open).expect("wait");
+                    }
+                }),
+            )
+            .await;
+            assert!(attempt.is_err(), "a stalled job makes its attempt time out");
+        }
+        // Give a job that was wrongly started time to run.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started_while_stalled = started.load(Ordering::SeqCst);
+
+        // Release the stalled jobs before asserting, so a failure does not leave threads behind.
+        *gate.0.lock().expect("lock") = true;
+        gate.1.notify_all();
+        for _ in 0..100 {
+            if permits.available_permits() == PERMITS {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert_eq!(
+            started_while_stalled, PERMITS,
+            "timed-out attempts must not start more jobs than there are permits"
+        );
+        assert_eq!(
+            permits.available_permits(),
+            PERMITS,
+            "permits return when the stalled jobs end"
+        );
+    }
+
+    #[test]
+    fn file_reads_are_bounded_by_max_in_flight_only_when_files_are_read() {
+        let fetcher_for = |yaml: &str| {
+            let http: HttpClientConfig = serde_yaml::from_str(yaml).expect("parse");
+            let cfg = ScrapeConfig::new("job")
+                .with_scheduling(SchedulingMode::concurrent(NonZeroUsize::new(3).unwrap()))
+                .with_http_client_config(http);
+            ReqwestFetcher::new(&cfg).expect("fetcher")
+        };
+
+        let files = fetcher_for("bearer_token_file: /token\n");
+        let permits = files.request_options.expect("options").file_reads;
+        assert_eq!(permits.expect("file reads").available_permits(), 3);
+
+        let inline = fetcher_for("authorization: {credentials: c}\n");
+        assert!(
+            inline
+                .request_options
+                .expect("options")
+                .file_reads
+                .is_none()
+        );
+        assert!(fetcher_for("").request_options.is_none());
+    }
+
+    #[test]
+    fn http_config_errors_keep_their_kind() {
+        let io_err = io::Error::from(io::ErrorKind::NotFound);
+        assert!(matches!(
+            ScrapeError::from(HttpConfigError::Io(io_err)),
+            ScrapeError::Io(err) if err.kind() == io::ErrorKind::NotFound
+        ));
+        assert!(matches!(
+            ScrapeError::from(HttpConfigError::InvalidConfig("bad".to_owned())),
+            ScrapeError::InvalidConfig(msg) if msg == "bad"
+        ));
+    }
 
     #[test]
     fn timeout_header_formatting_matches_prometheus() {

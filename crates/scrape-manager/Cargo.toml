@@ -57,5 +57,9 @@ required-features = ["arrow"]
 name = "schedule"
 harness = false
 
+[[bench]]
+name = "http_config"
+harness = false
+
 [lints]
 workspace = true
