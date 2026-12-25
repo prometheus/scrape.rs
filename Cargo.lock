@@ -1117,6 +1117,7 @@ dependencies = [
 name = "prometheus-expfmt"
 version = "0.3.0"
 dependencies = [
+ "ahash",
  "arrow-array",
  "arrow-buffer",
  "arrow-schema",
