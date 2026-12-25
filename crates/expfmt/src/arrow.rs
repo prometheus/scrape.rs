@@ -34,6 +34,8 @@ mod tests;
 mod tests_om2;
 #[cfg(all(test, feature = "dto"))]
 mod tests_proto;
+#[cfg(test)]
+mod tests_samples;
 
 use std::future::Future;
 use std::iter::FusedIterator;
@@ -179,6 +181,7 @@ pub struct DecodeCursor {
     pending_series: bool,
     tracker_started: bool,
     done: bool,
+    samples_scraped: u64,
 }
 
 impl std::fmt::Debug for DecodeCursor {
@@ -204,6 +207,25 @@ impl DecodeCursor {
     #[must_use]
     pub const fn is_done(&self) -> bool {
         self.done
+    }
+
+    /// Returns the number of samples decoded so far, counted like Go's scrape loop counts
+    /// `scrape_samples_scraped`: one per series and native histogram, and `_count`, `_sum` and
+    /// one per quantile or bucket for a summary or classic histogram, even though each of
+    /// those becomes one OTAP data point.
+    ///
+    /// The count matches Go with native histogram scraping and start timestamp ingestion on, so
+    /// OpenMetrics `_created` lines are not samples. A failed decode keeps the samples counted
+    /// before the error. A protobuf summary or classic histogram, or an OpenMetrics 2.0 composite
+    /// value, that fails after it was parsed, for example on a duplicate label, counts in full,
+    /// where Go stops at its first rejected series.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the scrape manager will report it, see #57")
+    )]
+    #[must_use]
+    pub(crate) const fn samples_scraped(&self) -> u64 {
+        self.samples_scraped
     }
 }
 
@@ -239,6 +261,14 @@ impl<'input> ActiveParser<'input> {
                 true
             }
             _ => false,
+        }
+    }
+
+    #[inline]
+    fn composite_samples(&self) -> u64 {
+        match self {
+            Self::OpenMetrics2(p) => p.composite_len() as u64,
+            _ => 0,
         }
     }
 
@@ -408,6 +438,7 @@ pub struct ArrowDecoder {
     exp_hist_dp: ExpHistogramDpTable,
     temp_attrs: Vec<(u32, u32)>,
     scratch: ScratchBuffers,
+    samples_scraped: u64,
 }
 
 impl Default for ArrowDecoder {
@@ -455,6 +486,7 @@ impl ArrowDecoder {
             exp_hist_dp: ExpHistogramDpTable::default(),
             temp_attrs: Vec::new(),
             scratch: ScratchBuffers::with_capacity(metrics, data_points, attrs),
+            samples_scraped: 0,
         }
     }
 
@@ -779,6 +811,7 @@ impl ArrowDecoder {
             )
         };
         cursor.pos = parser.pos();
+        cursor.samples_scraped = self.samples_scraped;
         match res {
             Ok(step) => {
                 if cursor.done {
@@ -1053,6 +1086,7 @@ impl ArrowDecoder {
                         pending_series: false,
                         tracker_started: false,
                         done: false,
+                        samples_scraped: 0,
                     },
                     tracker,
                     init_err: Some(err),
@@ -1087,6 +1121,7 @@ impl ArrowDecoder {
             pending_series: false,
             tracker_started: false,
             done: false,
+            samples_scraped: 0,
         })
     }
 
@@ -1130,6 +1165,7 @@ impl ArrowDecoder {
 
     fn reset_scrape(&mut self) {
         self.scrape_id = next_scrape_id();
+        self.samples_scraped = 0;
         self.current_family.clear();
         self.assembly.clear();
         self.reset_batch();
@@ -1411,6 +1447,7 @@ impl ArrowDecoder {
             match entry {
                 Entry::Comment => {}
                 Entry::Histogram => {
+                    self.samples_scraped += 1;
                     if let Some(batch) = self.ingest_native_histogram::<CHUNKED, TRACKED>(
                         parser,
                         tracker,
@@ -1431,6 +1468,9 @@ impl ArrowDecoder {
                     self.ingest_unit_entry::<TRACKED>(parser, tracker, opts, default_ts_ns)?
                 }
                 Entry::Series if parser.begin_composite() => {
+                    // TODO(#57): Count only up to the first field Go rejects, here and in
+                    // `ingest_proto_entries`.
+                    self.samples_scraped += parser.composite_samples();
                     if let Some(batch) = self.ingest_composite::<CHUNKED, TRACKED>(
                         parser,
                         tracker,
@@ -1511,6 +1551,7 @@ impl ArrowDecoder {
                         }
                     }
 
+                    self.samples_scraped += 1;
                     self.ingest_series_entry::<TRACKED>(
                         parser,
                         role,

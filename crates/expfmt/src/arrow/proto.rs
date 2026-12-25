@@ -178,6 +178,7 @@ impl ArrowDecoder {
                         self.reset_batch_for_mode::<TRACKED>(tracker);
                         return Ok(DecodeStep::Batch(batch));
                     }
+                    self.samples_scraped += parser.go_sample_count();
                     let point = if entry == Entry::Histogram {
                         self.append_proto_histogram(parser, opts, default_ts_ns)?
                     } else if self.current_family.metric_type == MetricType::Summary {

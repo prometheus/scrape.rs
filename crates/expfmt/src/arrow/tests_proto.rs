@@ -24,7 +24,7 @@ use super::tests_om2::strings;
 use super::*;
 use crate::dto;
 
-fn encode(families: &[dto::MetricFamily]) -> Vec<u8> {
+pub(super) fn encode(families: &[dto::MetricFamily]) -> Vec<u8> {
     let mut buf = Vec::new();
     for family in families {
         family.encode_length_delimited(&mut buf).unwrap();
@@ -32,7 +32,7 @@ fn encode(families: &[dto::MetricFamily]) -> Vec<u8> {
     buf
 }
 
-fn family(
+pub(super) fn family(
     name: &str,
     help: &str,
     metric_type: dto::MetricType,
@@ -47,7 +47,7 @@ fn family(
     }
 }
 
-fn labels(pairs: &[(&str, &str)]) -> Vec<dto::LabelPair> {
+pub(super) fn labels(pairs: &[(&str, &str)]) -> Vec<dto::LabelPair> {
     pairs
         .iter()
         .map(|&(name, value)| dto::LabelPair {
@@ -76,7 +76,7 @@ fn counter(pairs: &[(&str, &str)], value: f64, timestamp_ms: i64) -> dto::Metric
     }
 }
 
-fn gauge(pairs: &[(&str, &str)], value: f64) -> dto::Metric {
+pub(super) fn gauge(pairs: &[(&str, &str)], value: f64) -> dto::Metric {
     dto::Metric {
         label: labels(pairs),
         gauge: Some(dto::Gauge { value }),
@@ -86,7 +86,7 @@ fn gauge(pairs: &[(&str, &str)], value: f64) -> dto::Metric {
 
 /// Classic histogram with `(upper_bound, cumulative_count)` buckets, which the protobuf parser
 /// converts to NHCB.
-fn classic_histogram(
+pub(super) fn classic_histogram(
     pairs: &[(&str, &str)],
     buckets: &[(f64, u64)],
     count: u64,
@@ -511,12 +511,12 @@ fn label_errors_match_the_text_decoder() {
     ));
 }
 
-fn span(offset: i32, length: u32) -> dto::BucketSpan {
+pub(super) fn span(offset: i32, length: u32) -> dto::BucketSpan {
     dto::BucketSpan { offset, length }
 }
 
 /// Integer exponential native histogram with positive buckets only.
-fn native(schema: i32, spans: Vec<dto::BucketSpan>, deltas: Vec<i64>) -> dto::Histogram {
+pub(super) fn native(schema: i32, spans: Vec<dto::BucketSpan>, deltas: Vec<i64>) -> dto::Histogram {
     let mut current = 0i64;
     let buckets: u64 = deltas
         .iter()
@@ -538,7 +538,7 @@ fn native(schema: i32, spans: Vec<dto::BucketSpan>, deltas: Vec<i64>) -> dto::Hi
     }
 }
 
-fn histogram_metric(pairs: &[(&str, &str)], histogram: dto::Histogram) -> dto::Metric {
+pub(super) fn histogram_metric(pairs: &[(&str, &str)], histogram: dto::Histogram) -> dto::Metric {
     dto::Metric {
         label: labels(pairs),
         histogram: Some(histogram),
