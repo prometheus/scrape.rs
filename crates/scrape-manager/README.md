@@ -2,6 +2,21 @@
 
 Prometheus target scrape pool management (`scrape`), HTTP/TLS client configuration (`http_config`), and service discovery (`discovery`) in Rust, built on [`prometheus-expfmt`](../expfmt) and [`prometheus-relabel`](../relabel).
 
+## Quick start
+
+`Scraper` runs service discovery and every scrape job of a Prometheus configuration as one future, without spawning tasks:
+
+```rust
+use prometheus_scrape_manager::{Scraper, config};
+
+let config = config::load_file("prometheus.yml", false, false)?;
+let scraper = Scraper::from_config(&config)?;
+let shutdown = scraper.shutdown_handle(); // call shutdown.shutdown() to stop
+scraper.run_arrow(&sink).await;           // or run_raw
+```
+
+It supports `static_configs`, `dns_sd_configs`, and `kubernetes_sd_configs` with `role: pod`, and fails to build on any other mechanism. Jobs that set HTTP client settings (authentication, TLS, proxy) are rejected until scrapes apply them. To lay the pieces out yourself, for example discovery on a coordinator thread and scrape managers on per-core workers, connect `discovery::DiscoveryManager` to one `scrape::ScrapeManager` per job with `scrape::TargetRouter`.
+
 ## Scrape scheduling modes
 
 `scrape::ScrapeManager` supports two scheduling strategies configured via `SchedulingMode`:
@@ -19,6 +34,6 @@ The scrape loop drives concurrent futures with `FuturesUnordered` rather than `t
 prometheus-scrape-manager = { git = "https://github.com/prometheus/scrape.rs", default-features = false, features = ["arrow"] }
 ```
 
-When `rustls-aws-lc-rs` is disabled, install a process-wide `rustls::crypto::CryptoProvider` before any `reqwest::Client` is built. That includes `HttpClientConfig::build_client`, `HttpClientConfig::client_builder().build()`, `ReqwestFetcher::new`, `ScrapeManager::with_reqwest`, and `KubernetesPodDiscovery` (for in-cluster discovery, the client is built on the first `refresh()`).
+When `rustls-aws-lc-rs` is disabled, install a process-wide `rustls::crypto::CryptoProvider` before any `reqwest::Client` is built. That includes `HttpClientConfig::build_client`, `HttpClientConfig::client_builder().build()`, `ReqwestFetcher::new`, `ScrapeManager::with_reqwest`, `Scraper::from_config` (for a config with at least one scrape job), and `KubernetesPodDiscovery` (for in-cluster discovery, the client is built on the first `refresh()`).
 
 Part of the [`prometheus/scrape.rs`](https://github.com/prometheus/scrape.rs) workspace.

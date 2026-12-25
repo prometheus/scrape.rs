@@ -16,17 +16,23 @@
 //! Re-exports [`prometheus_expfmt`] and [`prometheus_relabel`] and hosts the async runtime I/O
 //! layers for [`prometheus/scrape.rs`](https://github.com/prometheus/scrape.rs).
 //!
+//! Start with [`Scraper`], which builds discovery and one scrape manager per job from a
+//! Prometheus configuration and runs them as one future. [`scrape::TargetRouter`] connects the
+//! same pieces for callers who arrange them differently.
+//!
 //! # Features
 //!
 //! - `arrow` (enabled by default): enables streaming Arrow/OTAP decoding via
-//!   `prometheus-expfmt/arrow` (`ArrowScrapeSink`, `DecoderPool`, and `ScrapeManager::run_arrow`).
+//!   `prometheus-expfmt/arrow` (`ArrowScrapeSink`, `DecoderPool`, `ScrapeManager::run_arrow`, and
+//!   `Scraper::run_arrow`).
 //! - `rustls-aws-lc-rs` (enabled by default): enables `reqwest`'s `aws-lc-rs` crypto provider for
 //!   `rustls`. Disable default features to stay crypto-provider neutral; TLS remains enabled via
 //!   `reqwest/rustls-no-provider`, so callers must install a process-wide
 //!   `rustls::crypto::CryptoProvider` before any `reqwest::Client` is built (including
 //!   [`http_config::HttpClientConfig::build_client`],
 //!   [`http_config::HttpClientConfig::client_builder`] followed by `.build()`,
-//!   [`scrape::ReqwestFetcher::new`], [`scrape::ScrapeManager::with_reqwest`], and
+//!   [`scrape::ReqwestFetcher::new`], [`scrape::ScrapeManager::with_reqwest`],
+//!   [`Scraper::from_config`] for a config with at least one scrape job, and
 //!   [`discovery::KubernetesPodDiscovery`], which builds its in-cluster client on the first
 //!   [`refresh`](discovery::KubernetesPodDiscovery::refresh)).
 
@@ -37,6 +43,9 @@ pub mod config;
 pub mod discovery;
 pub mod http_config;
 pub mod scrape;
+mod scraper;
+
+pub use scraper::{Scraper, ScraperBuildError, ShutdownHandle};
 
 #[cfg(test)]
 pub(crate) fn install_test_crypto_provider() {
