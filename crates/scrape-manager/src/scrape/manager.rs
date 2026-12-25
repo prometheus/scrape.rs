@@ -76,6 +76,11 @@ impl ScrapeControl {
     pub fn shutdown(&self) -> bool {
         self.tx.send(ScrapeCommand::Shutdown).is_ok()
     }
+
+    /// Returns `true` once the [`ScrapeManager`] loop reading this channel has exited.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
 }
 
 /// Per-target outcome summary emitted at the end of every scrape attempt.
