@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::future::pending;
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::pin::pin;
 use std::time::Duration;
 
@@ -26,7 +26,8 @@ use crate::config::{Config, ScrapeConfig as YamlScrapeConfig};
 use crate::discovery::{Discoverer, resolve_static_configs};
 use crate::discovery::{
     DiscoveryConfigs, DiscoveryError, DiscoveryManager, DnsDiscovery, DnsSdConfig,
-    KubernetesPodDiscovery, KubernetesRole, KubernetesSdConfig, RefreshFuture, TargetGroup,
+    KubernetesAttachMetadataConfig, KubernetesNamespaceDiscovery, KubernetesPodDiscovery,
+    KubernetesRole, KubernetesSdConfig, KubernetesSelectorConfig, RefreshFuture, TargetGroup,
 };
 use crate::http_config::{HttpClientConfig, HttpConfigError};
 #[cfg(feature = "arrow")]
@@ -456,18 +457,46 @@ impl Planner {
     }
 
     fn add_kubernetes(&mut self, job: &str, cfg: &KubernetesSdConfig) {
-        // NOTE: the key hashes only some of the fields `==` compares, which is enough because
-        // equal configs still get equal keys. It leaves out `http_client_config`, `selectors`,
-        // and `attach_metadata`. Hashing their serialized form would not work, because
-        // serializing redacts secrets.
-        let key = self.hasher.hash_one((
+        // Destructured without `..` so that a new field must be hashed or explicitly left out.
+        let KubernetesSdConfig {
+            api_server,
+            role,
+            kubeconfig_file,
+            // NOTE: left out of the key, which is enough because equal configs still get equal
+            // keys; `share` compares it with `==`. Its serialized form redacts secrets, so it
+            // cannot stand in for the value.
+            http_client_config: _,
+            namespaces:
+                KubernetesNamespaceDiscovery {
+                    own_namespace,
+                    names,
+                },
+            selectors,
+            attach_metadata:
+                KubernetesAttachMetadataConfig {
+                    node,
+                    namespace,
+                    deployment,
+                    job: attach_job,
+                    cronjob,
+                },
+        } = cfg;
+        let mut hasher = self.hasher.build_hasher();
+        (
             "kubernetes",
-            &cfg.api_server,
-            cfg.role,
-            &cfg.kubeconfig_file,
-            cfg.namespaces.own_namespace,
-            &cfg.namespaces.names,
-        ));
+            api_server,
+            role,
+            kubeconfig_file,
+            own_namespace,
+            names,
+            (node, namespace, deployment, attach_job, cronjob),
+        )
+            .hash(&mut hasher);
+        hasher.write_usize(selectors.len());
+        for KubernetesSelectorConfig { role, label, field } in selectors {
+            (role, label, field).hash(&mut hasher);
+        }
+        let key = hasher.finish();
         self.share(
             job,
             "kubernetes",
@@ -722,6 +751,81 @@ scrape_configs:
         );
     }
 
+    /// Plans only the `kubernetes_sd_configs` of `configs`, keeping the [`Planner`]'s buckets.
+    fn plan_kubernetes(configs: &[YamlScrapeConfig]) -> Planner {
+        let mut planner = Planner::default();
+        for scfg in configs {
+            for cfg in &scfg.service_discovery_configs.kubernetes_sd_configs {
+                planner.add_kubernetes(&scfg.job_name, cfg);
+            }
+        }
+        planner
+    }
+
+    #[test]
+    fn keeps_kubernetes_configs_with_distinct_secrets_apart() {
+        // NOTE: `http_client_config` is not hashed, so all three land in one bucket and only `==`
+        // tells `a` from `b`. `==` must compare the unredacted passwords.
+        let configs = scrape_configs(
+            r"
+scrape_configs:
+- job_name: a
+  kubernetes_sd_configs:
+  - {role: pod, api_server: 'https://k8s.example:6443', basic_auth: {username: u, password: one}}
+- job_name: b
+  kubernetes_sd_configs:
+  - {role: pod, api_server: 'https://k8s.example:6443', basic_auth: {username: u, password: twö}}
+- job_name: c
+  kubernetes_sd_configs:
+  - {role: pod, api_server: 'https://k8s.example:6443', basic_auth: {username: u, password: twö}}
+",
+        );
+        let planner = plan_kubernetes(&configs);
+        assert_eq!(
+            summary(&planner.planned),
+            [
+                ("kubernetes/0", vec!["a"]),
+                ("kubernetes/1", vec!["b", "c"])
+            ]
+        );
+        assert_eq!(planner.shared.len(), 1, "one bucket: {:?}", planner.shared);
+    }
+
+    #[test]
+    fn hashes_kubernetes_selectors_and_attach_metadata() {
+        let configs = scrape_configs(
+            r"
+scrape_configs:
+- job_name: plain
+  kubernetes_sd_configs: [{role: pod}]
+- job_name: label
+  kubernetes_sd_configs: [{role: pod, selectors: [{role: pod, label: app=svc}]}]
+- job_name: label-ü
+  kubernetes_sd_configs: [{role: pod, selectors: [{role: pod, label: app=svc-2}]}]
+- job_name: field
+  kubernetes_sd_configs: [{role: pod, selectors: [{role: pod, field: app=svc}]}]
+- job_name: node
+  kubernetes_sd_configs: [{role: pod, attach_metadata: {node: true}}]
+- job_name: namespace
+  kubernetes_sd_configs: [{role: pod, attach_metadata: {namespace: true}}]
+- job_name: deployment
+  kubernetes_sd_configs: [{role: pod, attach_metadata: {deployment: true}}]
+- job_name: job
+  kubernetes_sd_configs: [{role: pod, attach_metadata: {job: true}}]
+- job_name: cronjob
+  kubernetes_sd_configs: [{role: pod, attach_metadata: {cronjob: true}}]
+",
+        );
+        let planner = plan_kubernetes(&configs);
+        assert_eq!(planner.planned.len(), configs.len());
+        assert_eq!(
+            planner.shared.len(),
+            configs.len(),
+            "each config gets its own bucket: {:?}",
+            planner.shared
+        );
+    }
+
     #[test]
     fn plans_many_jobs_sharing_one_provider() {
         const JOBS: usize = 40_000;
@@ -930,12 +1034,34 @@ scrape_configs:
                 std::ops::ControlFlow::Continue(())
             }
         }
+        #[cfg(feature = "arrow")]
+        impl ArrowScrapeSink for SyncSink {
+            async fn on_batch(
+                &self,
+                _target: &crate::scrape::ScrapeTarget,
+                _scrape_timestamp_ms: i64,
+                _records: prometheus_expfmt::arrow::OtapMetricRecords,
+            ) -> std::ops::ControlFlow<()> {
+                std::ops::ControlFlow::Continue(())
+            }
+        }
         fn assert_send<T: Send>(_: &T) {}
+        /// `Scraper<O>` is `Send` for any `O: Send`.
+        fn assert_scraper_send<O: Send>(scraper: &Scraper<O>) {
+            assert_send(scraper);
+        }
+        /// The `run_*` futures are `Send` for any `O: TargetObserver + Send + Sync`.
+        fn assert_runs_send<O: TargetObserver + Send + Sync>(build: impl Fn() -> Scraper<O>) {
+            let sink = SyncSink;
+            assert_send(&build().run_raw(&sink));
+            #[cfg(feature = "arrow")]
+            assert_send(&build().run_arrow(&sink));
+        }
 
         let scraper = Scraper::from_scrape_configs(&[]).expect("builds");
-        assert_send(&scraper);
-        let sink = SyncSink;
-        assert_send(&scraper.run_raw(&sink));
+        assert_scraper_send(&scraper);
+        assert_send(&scraper.shutdown_handle());
+        assert_runs_send(|| Scraper::from_scrape_configs(&[]).expect("builds"));
     }
 
     /// A temporary directory that is removed on drop, even when an assertion fails.

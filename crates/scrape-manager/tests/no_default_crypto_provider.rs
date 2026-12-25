@@ -16,8 +16,10 @@
 
 #![cfg(not(feature = "rustls-aws-lc-rs"))]
 
-use std::panic;
+use std::panic::{self, AssertUnwindSafe};
 
+use prometheus_scrape_manager::Scraper;
+use prometheus_scrape_manager::config::load;
 use prometheus_scrape_manager::http_config::HttpClientConfig;
 use prometheus_scrape_manager::scrape::{ReqwestFetcher, ScrapeConfig};
 
@@ -31,10 +33,24 @@ fn requires_installed_crypto_provider_without_default_feature() {
         "expected build_client() to panic when rustls-aws-lc-rs is disabled and no provider is installed"
     );
 
+    // `Scraper` builds its HTTP client only for the first job, so a config without jobs needs no
+    // provider.
+    let no_jobs = load("", false).expect("valid config");
+    assert!(Scraper::from_config(&no_jobs).is_ok());
+    let one_job = load("scrape_configs: [{job_name: j}]\n", false).expect("valid config");
+    let before_install = panic::catch_unwind(AssertUnwindSafe(|| {
+        let _ = Scraper::from_config(&one_job);
+    }));
+    assert!(
+        before_install.is_err(),
+        "expected Scraper::from_config to panic on a job when no provider is installed"
+    );
+
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("install aws-lc-rs provider");
 
     assert!(HttpClientConfig::default().build_client().is_ok());
     assert!(ReqwestFetcher::new(&ScrapeConfig::default()).is_ok());
+    assert!(Scraper::from_config(&one_job).is_ok());
 }
