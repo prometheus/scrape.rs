@@ -31,7 +31,7 @@ use crate::discovery::{
 use crate::http_config::{
     ByteSize, Duration, HTTP_CLIENT_CONFIG_FIELDS, HttpClientConfig, TlsConfig,
     check_allowed_fields, check_http_client_config_fields, clean_path,
-    deserialize_string_or_scalar, join_dir, validate_go_url,
+    deserialize_string_or_scalar, join_dir, split_volume, validate_go_url,
 };
 
 /// Default scrape protocols in preference order when native histograms are disabled.
@@ -341,7 +341,6 @@ impl Config {
                             scfg.job_name
                         ));
                     }
-                    // Format filename with forward slashes matching Go filepath on Unix.
                     let clean_filename = clean_path(&filename);
                     job_names.insert(
                         scfg.job_name.clone(),
@@ -2988,68 +2987,111 @@ where
     out
 }
 
-/// Expands a file pattern whose last path component may contain `*` (matching Go `filepath.Glob`
-/// for patterns validated by `patRuleFilePath` / `patScrapeConfigFilePath`).
+/// Expands a file pattern in Go `filepath.Glob` order (lexical within each directory).
 pub fn expand_single_dir_glob(pattern: &str) -> Result<Vec<String>, String> {
-    let cleaned = clean_path(pattern);
-    if !cleaned.contains('*') {
-        if Path::new(&cleaned).exists() {
-            return Ok(vec![cleaned]);
+    let (volume, tail) = split_volume(pattern);
+    let Some(meta) = tail.find(|c| matches!(c, '*' | '?' | '[') || (!cfg!(windows) && c == '\\'))
+    else {
+        // Check the path itself so a dangling symlink still counts as a match.
+        if std::fs::symlink_metadata(pattern).is_ok() {
+            return Ok(vec![pattern.to_owned()]);
         }
         return Ok(Vec::new());
-    }
-    let path = Path::new(&cleaned);
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let dir_str = dir.to_str().unwrap_or(".");
-    let file_pat = path.file_name().and_then(|n| n.to_str()).unwrap_or("*");
-
-    let read_dir = match std::fs::read_dir(if dir_str.is_empty() { "." } else { dir_str }) {
-        Ok(rd) => rd,
-        Err(_) => return Ok(Vec::new()),
     };
 
-    let mut matches = Vec::new();
-    for entry in read_dir.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if wildcard_match(file_pat, name_str) {
-            let joined = if dir_str.is_empty() || dir_str == "." {
-                name_str.to_owned()
+    // Open the literal prefix directly. From the first globbed component on,
+    // even "" and "." must match directory entries (read_dir returns neither).
+    let start = volume.len()
+        + tail[..meta]
+            .rfind(std::path::is_separator)
+            .map_or(0, |i| i + 1);
+    let prefix: std::path::PathBuf = Path::new(&pattern[..start]).iter().collect();
+    let mut paths = vec![prefix];
+    for part in pattern[start..].split(std::path::is_separator) {
+        let matcher = glob_component(part)?;
+        let mut next = Vec::new();
+        for parent in paths {
+            let dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
             } else {
-                format!("{}/{}", dir_str.trim_end_matches('/'), name_str)
+                &parent
             };
-            matches.push(joined);
+            // Like Go filepath.Glob, ignore directory read errors, not pattern errors.
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            let first = next.len();
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_str().is_some_and(|s| matcher.is_match(s)) {
+                    next.push(parent.join(name));
+                }
+            }
+            next[first..].sort_unstable();
         }
+        paths = next;
     }
-    matches.sort();
-    Ok(matches)
+
+    Ok(paths
+        .iter()
+        .map(|p| clean_path(p.to_str().unwrap()))
+        .collect())
 }
 
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() == 1 {
-        return pattern == text;
+/// Translate one path component into a regex.
+/// For example, "node-?.json" becomes `(?s)\Anode-.\.json\z`.
+/// 'node-[1,2]' becomes `(?s)\Anode-[12]\z`.
+fn glob_component(pattern: &str) -> Result<Regex, String> {
+    const BAD_PATTERN: &str = "syntax error in pattern";
+    let mut chars = pattern.chars().peekable();
+    let mut re = String::from(r"(?s)\A");
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => re.push_str(".*"),
+            '?' => re.push('.'),
+            '\\' if !cfg!(windows) => {
+                let literal = chars.next().ok_or(BAD_PATTERN)?;
+                re.push_str(&regex::escape(&literal.to_string()));
+            }
+            '[' => {
+                re.push('[');
+                if chars.next_if_eq(&'^').is_some() {
+                    re.push('^');
+                }
+                loop {
+                    let lo = glob_class_char(&mut chars).ok_or(BAD_PATTERN)?;
+                    if chars.next_if_eq(&'-').is_some() {
+                        let hi = glob_class_char(&mut chars).ok_or(BAD_PATTERN)?;
+                        if lo <= hi {
+                            re.push_str(&regex::escape(&lo.to_string()));
+                            re.push('-');
+                            re.push_str(&regex::escape(&hi.to_string()));
+                        } else {
+                            // A reversed range matches nothing in filepath.Match.
+                            re.push_str(r"[^\s\S]");
+                        }
+                    } else {
+                        re.push_str(&regex::escape(&lo.to_string()));
+                    }
+                    if chars.next_if_eq(&']').is_some() {
+                        break;
+                    }
+                }
+                re.push(']');
+            }
+            literal => re.push_str(&regex::escape(&literal.to_string())),
+        }
     }
-    if !text.starts_with(parts[0]) {
-        return false;
+    re.push_str(r"\z");
+    Regex::new(&re).map_err(|e| e.to_string())
+}
+
+fn glob_class_char(chars: &mut impl Iterator<Item = char>) -> Option<char> {
+    match chars.next()? {
+        ']' | '-' => None,
+        '\\' if !cfg!(windows) => chars.next(),
+        literal => Some(literal),
     }
-    let last = parts[parts.len() - 1];
-    if !text.ends_with(last) {
-        return false;
-    }
-    if text.len() < parts[0].len() + last.len() {
-        return false;
-    }
-    let mut rem = &text[parts[0].len()..text.len() - last.len()];
-    for mid in &parts[1..parts.len() - 1] {
-        let Some(pos) = rem.find(mid) else {
-            return false;
-        };
-        rem = &rem[pos + mid.len()..];
-    }
-    true
 }
 
 /// Computes the SHA-256 hex checksum of a Prometheus YAML config file and all referenced

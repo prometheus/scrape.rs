@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 
 use prometheus_relabel::ValidationScheme;
 use prometheus_scrape_manager::config::{
-    Config, GlobalConfig, ScrapeProtocol, generate_checksum, load, load_file, load_file_with_env,
+    Config, GlobalConfig, ScrapeProtocol, expand_single_dir_glob, generate_checksum, load,
+    load_file, load_file_with_env,
 };
 use prometheus_scrape_manager::discovery::TargetGroup;
 use prometheus_scrape_manager::http_config::{
@@ -627,6 +628,69 @@ fn test_prometheus_empty_and_global_and_runtime_and_tsdb() {
         ce_xor2.storage.tsdb.unwrap().chunk_encoding.unwrap().floats,
         "xor2"
     );
+}
+
+#[test]
+fn glob_matches_raw_components_in_directory_order() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a-", "a"] {
+        let subdir = dir.path().join(name);
+        std::fs::create_dir(&subdir).unwrap();
+        std::fs::write(subdir.join("targets.json"), "[]").unwrap();
+    }
+
+    let expand =
+        |pattern: &str| expand_single_dir_glob(dir.path().join(pattern).to_str().unwrap()).unwrap();
+    // filepath.Glob orders the parent names first: "a" precedes "a-".
+    let expected = ["a", "a-"].map(|name| {
+        dir.path()
+            .join(name)
+            .join("targets.json")
+            .display()
+            .to_string()
+    });
+    assert_eq!(expand("a*/*.json"), expected);
+    for pattern in ["a*/", "a*//*.json", "a*/./*.json", "a*/../a/*.json"] {
+        assert!(expand(pattern).is_empty(), "{pattern}");
+    }
+    // A literal directory prefix, unlike a globbed directory, is opened directly.
+    assert_eq!(expand("a//./*.json"), [expected[0].clone()]);
+}
+
+#[test]
+fn glob_character_classes_and_missing_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["-", "]", "a", "z", "zz"] {
+        std::fs::write(dir.path().join(name), "").unwrap();
+    }
+    let expand = |pattern: &str| expand_single_dir_glob(dir.path().join(pattern).to_str().unwrap());
+    let check = |pattern, names: &[&str]| {
+        let expected: Vec<_> = names
+            .iter()
+            .map(|n| dir.path().join(n).display().to_string())
+            .collect();
+        assert_eq!(expand(pattern).unwrap(), expected, "{pattern}");
+    };
+
+    check("[z-a]", &[]);
+    check("[^z-a]", &["-", "]", "a", "z"]);
+    for pattern in ["[]", "[a-]"] {
+        assert_eq!(
+            expand(pattern).unwrap_err(),
+            "syntax error in pattern",
+            "{pattern}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        check(r"[\]]", &["]"]);
+        check(r"[\-]", &["-"]);
+        assert_eq!(expand(r"trailing\").unwrap_err(), "syntax error in pattern");
+    }
+
+    std::fs::create_dir(dir.path().join("rack1")).unwrap();
+    check("missing/*.json", &[]);
+    check("rack?/missing/*.json", &[]);
 }
 
 #[test]
