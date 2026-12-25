@@ -47,7 +47,7 @@ mise run test
 
 The tasks in [`mise.toml`](mise.toml) compile through [mbx](https://mr-boxington.jdx.dev/), which caches compiler outputs across checkouts. Plain Cargo remains supported, but does not use mbx's shared cache.
 
-Use `mise tasks` to list tasks. `mise run lint`, `mise run lint-no-default`, `mise run test-no-default`, and `mise run fmt-check` run the corresponding CI checks, and `mise run ci` runs all of them in CI order; `mise run fmt` formats in place. Extra arguments are forwarded to Cargo, and mise consumes the first `--`, so test-binary flags need two separators:
+Use `mise tasks` to list tasks. `mise run lint`, `mise run lint-no-default`, `mise run doc`, `mise run doc-no-default`, `mise run test-no-default`, and `mise run fmt-check` run the corresponding CI checks, and `mise run ci` runs all of them in CI order; `mise run fmt` formats in place. Extra arguments are forwarded to Cargo, and mise consumes the first `--`, so test-binary flags need two separators:
 
 ```sh
 mise run test -p prometheus-expfmt

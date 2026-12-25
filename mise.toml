@@ -138,13 +138,20 @@ run = "mbx build --locked --all-features --benches"
 description = "Run benchmarks; extra arguments go to cargo, so -p and --bench can narrow the run"
 run = "mbx bench --locked --all-features"
 
+# The doc tasks use plain cargo because `mbx doc` was slower in CI: it compiled
+# aws-lc-sys again, and mbx does not cache rustdoc for a package that contains a
+# symlink, which every crate's LICENSE is. Before switching to mbx, update it to
+# 2.3.0 or later: older versions store environment variable values in plain text
+# in the rustdoc cache.
 [tasks.doc]
-description = "Check workspace rustdoc builds with warnings denied (all features and no default features)"
+description = "Check rustdoc with all features and warnings denied; extra arguments go to cargo"
 env = { RUSTDOCFLAGS = "--deny warnings" }
-run = [
-    "cargo doc --workspace --locked --no-deps --all-features",
-    "cargo doc --workspace --locked --no-deps --no-default-features",
-]
+run = "cargo doc --locked --no-deps --all-features"
+
+[tasks.doc-no-default]
+description = "Check rustdoc without default features and warnings denied; extra arguments go to cargo"
+env = { RUSTDOCFLAGS = "--deny warnings" }
+run = "cargo doc --locked --no-deps --no-default-features"
 
 [tasks.fmt]
 description = "Format the workspace in place, including the OTAP compatibility suite"
@@ -175,6 +182,7 @@ run = [
     "mise run build",
     "mise run crypto-neutral-check",
     "mise run doc",
+    "mise run doc-no-default",
     "mise run test",
     "mise run test-no-default",
     "mise run otap-lint",

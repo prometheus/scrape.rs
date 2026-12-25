@@ -66,8 +66,8 @@ jobs:
         run: mise run lint-no-default
       - name: Run clippy (arrow without dto)
         run: mise run lint-arrow-no-dto
-      # Every other step passes --all-targets or builds test harnesses, which
-      # unifies [dev-dependencies] features. A plain build is the only step
+      # The clippy and test steps pass --all-targets or build test harnesses,
+      # which unifies [dev-dependencies] features. A plain build is the only step
       # that catches a crate relying on a feature only a dev-dependency turns
       # on.
       - name: Build (all features)
@@ -78,8 +78,10 @@ jobs:
       # provider crate when rustls-aws-lc-rs is disabled.
       - name: Check crypto-provider neutrality (scrape-manager)
         run: mise run crypto-neutral-check
-      - name: Check rustdoc
+      - name: Check rustdoc (all features)
         run: mise run doc
+      - name: Check rustdoc (no default features)
+        run: mise run doc-no-default
       - name: Run tests (all features)
         run: mise run test
       - name: Run tests (no default features)
