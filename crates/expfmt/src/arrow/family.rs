@@ -470,6 +470,7 @@ pub(super) struct FamilyAssembly {
     pub(super) exemplar_attrs: Vec<(u32, u32)>,
     pub(super) group_points: Vec<(f64, f64)>,
     pub(super) last_group_idx: Option<usize>,
+    series_count: usize,
 }
 
 impl FamilyAssembly {
@@ -484,6 +485,7 @@ impl FamilyAssembly {
         self.exemplar_attrs.clear();
         self.group_points.clear();
         self.last_group_idx = None;
+        self.series_count = 0;
     }
 
     pub(super) fn retained_memory_bytes(&self) -> usize {
@@ -501,55 +503,59 @@ impl FamilyAssembly {
         self.groups.is_empty()
     }
 
-    #[inline]
-    pub(super) fn contains_group(&mut self, attrs: &[(u32, u32)]) -> bool {
-        if let Some(last_idx) = self.last_group_idx
-            && last_idx < self.groups.len()
-        {
-            let g = self.groups[last_idx];
-            let start = g.attr_start as usize;
-            let end = start + g.attr_len as usize;
-            if self.group_attrs[start..end] == attrs[..] {
-                return true;
-            }
+    pub(super) fn staged_group(&mut self, attrs: &[(u32, u32)]) -> Option<usize> {
+        if self.groups.is_empty() {
+            return None;
         }
-        if self.groups.is_empty() || self.group_buckets.is_empty() {
-            return false;
-        }
-
-        let hash = hash_attrs(attrs);
-        let mask = self.group_buckets.len() - 1;
-        let mut slot = (hash as usize) & mask;
-        loop {
-            let bucket = self.group_buckets[slot];
-            if bucket.group_idx == NONE_IDX {
-                return false;
-            }
-            if bucket.hash == hash {
-                let idx = bucket.group_idx as usize;
-                let g = self.groups[idx];
-                let start = g.attr_start as usize;
-                let end = start + g.attr_len as usize;
-                if self.group_attrs[start..end] == attrs[..] {
-                    self.last_group_idx = Some(idx);
-                    return true;
-                }
-            }
-            slot = (slot + 1) & mask;
-        }
+        self.lookup_group(attrs).ok()
     }
 
     #[inline]
     pub(super) fn find_or_create_group(&mut self, attrs: &[(u32, u32)]) -> usize {
+        match self.lookup_group(attrs) {
+            Ok(idx) => idx,
+            Err((hash, slot)) => self.insert_group(attrs, hash, slot),
+        }
+    }
+
+    /// Returns the group a whole point of the series `attrs` goes into, or `None` when the line
+    /// repeats the series' latest point and must be dropped.
+    ///
+    /// Go's scrape loop drops a line without a timestamp when it already stored a sample of the
+    /// series, at any timestamp ([scrape_append_v2.go#L250-L251]), and its TSDB keeps the first
+    /// sample at a timestamp. A new timestamp starts a new group, which later lines of the series
+    /// find first.
+    ///
+    /// [scrape_append_v2.go#L250-L251]: https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/scrape_append_v2.go#L250-L251
+    pub(super) fn claim_point(
+        &mut self,
+        attrs: &[(u32, u32)],
+        ts_ns: Option<i64>,
+        default_ts_ns: Option<i64>,
+    ) -> Option<usize> {
+        match self.lookup_group(attrs) {
+            Err((hash, slot)) => Some(self.insert_group(attrs, hash, slot)),
+            Ok(idx) if self.repeats_point(idx, ts_ns, default_ts_ns) => None,
+            Ok(idx) => Some(self.start_next_point(attrs, idx)),
+        }
+    }
+
+    pub(super) fn repeats_point(
+        &self,
+        idx: usize,
+        ts_ns: Option<i64>,
+        default_ts_ns: Option<i64>,
+    ) -> bool {
+        ts_ns.is_none() || self.groups[idx].ts_ns.or(default_ts_ns) == ts_ns
+    }
+
+    /// `Err` holds the hash and the vacant slot for a new group.
+    fn lookup_group(&mut self, attrs: &[(u32, u32)]) -> Result<usize, (u64, usize)> {
         if let Some(last_idx) = self.last_group_idx
             && last_idx < self.groups.len()
+            && self.group_attrs_of(last_idx) == attrs
         {
-            let g = self.groups[last_idx];
-            let start = g.attr_start as usize;
-            let end = start + g.attr_len as usize;
-            if self.group_attrs[start..end] == attrs[..] {
-                return last_idx;
-            }
+            return Ok(last_idx);
         }
 
         if self.group_buckets.is_empty() {
@@ -562,21 +568,24 @@ impl FamilyAssembly {
         loop {
             let bucket = self.group_buckets[slot];
             if bucket.group_idx == NONE_IDX {
-                break;
+                return Err((hash, slot));
             }
-            if bucket.hash == hash {
-                let idx = bucket.group_idx as usize;
-                let g = self.groups[idx];
-                let start = g.attr_start as usize;
-                let end = start + g.attr_len as usize;
-                if self.group_attrs[start..end] == attrs[..] {
-                    self.last_group_idx = Some(idx);
-                    return idx;
-                }
+            let idx = bucket.group_idx as usize;
+            if bucket.hash == hash && self.group_attrs_of(idx) == attrs {
+                self.last_group_idx = Some(idx);
+                return Ok(idx);
             }
             slot = (slot + 1) & mask;
         }
+    }
 
+    fn group_attrs_of(&self, idx: usize) -> &[(u32, u32)] {
+        let g = self.groups[idx];
+        let start = g.attr_start as usize;
+        &self.group_attrs[start..start + g.attr_len as usize]
+    }
+
+    fn insert_group(&mut self, attrs: &[(u32, u32)], hash: u64, slot: usize) -> usize {
         let attr_start = self.group_attrs.len() as u32;
         let attr_len = attrs.len() as u32;
         self.group_attrs.extend_from_slice(attrs);
@@ -586,9 +595,30 @@ impl FamilyAssembly {
             hash,
             group_idx: idx as u32,
         };
-        if self.groups.len() * 10 >= self.group_buckets.len() * 7 {
+        self.series_count += 1;
+        if self.series_count * 10 >= self.group_buckets.len() * 7 {
             self.rehash_groups();
         }
+        self.last_group_idx = Some(idx);
+        idx
+    }
+
+    /// The new group takes over the table slot of `prev`, so the table grows per series, not per
+    /// point.
+    fn start_next_point(&mut self, attrs: &[(u32, u32)], prev: usize) -> usize {
+        let idx = self.groups.len();
+        let PendingDpGroup {
+            attr_start,
+            attr_len,
+            ..
+        } = self.groups[prev];
+        self.groups.push(PendingDpGroup::new(attr_start, attr_len));
+        let mask = self.group_buckets.len() - 1;
+        let mut slot = (hash_attrs(attrs) as usize) & mask;
+        while self.group_buckets[slot].group_idx as usize != prev {
+            slot = (slot + 1) & mask;
+        }
+        self.group_buckets[slot].group_idx = idx as u32;
         self.last_group_idx = Some(idx);
         idx
     }
@@ -883,5 +913,71 @@ impl FamilyAssembly {
 
         self.clear();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T1: Option<i64> = Some(1_000);
+    const T2: Option<i64> = Some(2_000);
+
+    fn claim(asm: &mut FamilyAssembly, attrs: &[(u32, u32)], ts_ns: Option<i64>) -> Option<usize> {
+        let idx = asm.claim_point(attrs, ts_ns, T1)?;
+        asm.groups[idx].ts_ns = ts_ns;
+        Some(idx)
+    }
+
+    #[test]
+    fn claim_point_keeps_the_first_point_at_each_timestamp() {
+        let mut asm = FamilyAssembly::default();
+        let a = [(0, 0)];
+        let b = [(0, 1)];
+        assert_eq!(claim(&mut asm, &a, T1), Some(0));
+        assert_eq!(claim(&mut asm, &b, None), Some(1));
+        // The same timestamp, and no timestamp against the default one, are repeats.
+        assert_eq!(claim(&mut asm, &a, T1), None);
+        assert_eq!(claim(&mut asm, &a, None), None);
+        assert_eq!(claim(&mut asm, &b, T1), None);
+        // A new timestamp starts a new point that shares the series' attributes, and later
+        // lines are compared with it.
+        assert_eq!(claim(&mut asm, &a, T2), Some(2));
+        assert_eq!(asm.group_attrs.len(), 2);
+        assert_eq!(asm.staged_group(&a), Some(2));
+        assert_eq!(claim(&mut asm, &b, T2), Some(3));
+        assert_eq!(claim(&mut asm, &a, T2), None);
+        assert_eq!(asm.staged_group(&b), Some(3));
+        // A line without a timestamp repeats any point of the series, like in Go, even when the
+        // point is not at the default timestamp.
+        assert_eq!(claim(&mut asm, &a, None), None);
+        assert_eq!(asm.groups.len(), 4);
+    }
+
+    #[test]
+    fn claim_point_finds_the_latest_point_after_rehashing() {
+        let mut asm = FamilyAssembly::default();
+        let series: Vec<[(u32, u32); 1]> = (0..64).map(|v| [(0, v)]).collect();
+        for attrs in &series {
+            claim(&mut asm, attrs, T1).unwrap();
+        }
+        let buckets = asm.group_buckets.len();
+        let next: Vec<usize> = series
+            .iter()
+            .map(|attrs| claim(&mut asm, attrs, T2).unwrap())
+            .collect();
+        assert_eq!(asm.group_buckets.len(), buckets);
+        let buckets = asm.group_buckets.len();
+        for v in 64..128 {
+            claim(&mut asm, &[(0, v)], T1).unwrap();
+        }
+        assert!(asm.group_buckets.len() > buckets);
+        // The table grows past 70% load counting series, not points: 128 series and 64 extra
+        // points need 256 slots, not 512.
+        assert_eq!(asm.group_buckets.len(), 256);
+        for (attrs, idx) in series.iter().zip(next) {
+            assert_eq!(asm.staged_group(attrs), Some(idx));
+            assert_eq!(claim(&mut asm, attrs, T2), None);
+        }
     }
 }

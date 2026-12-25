@@ -34,6 +34,8 @@ mod tests;
 mod tests_om2;
 #[cfg(all(test, feature = "dto"))]
 mod tests_proto;
+#[cfg(test)]
+mod tests_repeated;
 
 use std::future::Future;
 use std::iter::FusedIterator;
@@ -1495,7 +1497,7 @@ impl ArrowDecoder {
                     if CHUNKED {
                         let split_assembled = !self.assembly.is_empty()
                             && self.batch_data_points() >= max_data_points
-                            && !self.series_matches_staged_group(parser, role);
+                            && self.staged_group_of_series(parser, role).is_none();
                         let split_scalar = self.assembly.is_empty()
                             && (self.total_data_points() >= max_data_points
                                 || (self.current_family.batch_id.is_none()
@@ -1881,7 +1883,8 @@ impl ArrowDecoder {
     /// Ingests the classic histogram or summary value of an OpenMetrics 2.0 line as one data-point
     /// group. Go explodes the value into `_count`, `_sum`, and `_bucket` or quantile series,
     /// which `append_assembled_series` would group back into the same point, so this reads the
-    /// labels of the line once instead of once per series.
+    /// labels of the line once instead of once per series. A line that repeats a staged point is
+    /// dropped, see [`FamilyAssembly::claim_point`].
     ///
     /// When the line does not fit the batch, the batch is finished first and returned after the
     /// line is staged into the next one, so the parser never has to replay the line.
@@ -1902,8 +1905,10 @@ impl ArrowDecoder {
                     || (self.current_family.batch_id.is_none()
                         && self.metrics.len() >= MAX_METRICS_PER_BATCH)
             } else {
+                // A repeated line adds no point, and must stay in the batch that holds the point
+                // it repeats to be dropped.
                 self.batch_data_points() >= max_data_points
-                    && !self.series_matches_staged_group(parser, SeriesRole::HistogramCount)
+                    && !self.composite_repeats_staged_point(parser, default_ts_ns)
             };
         let start_ts_ns = parser
             .start_timestamp()
@@ -1949,10 +1954,15 @@ impl ArrowDecoder {
         self.extract_series_labels_into_temp(label_spans, full_input, None)?;
 
         // The parser stores Go's normal NaN bits, so a composite value is never a stale marker.
-        let group_idx = self.assembly.find_or_create_group(&self.temp_attrs);
+        let Some(group_idx) =
+            self.assembly
+                .claim_point(&self.temp_attrs, sample_ts_ns, default_ts_ns)
+        else {
+            return Ok(batch);
+        };
         let group = &mut self.assembly.groups[group_idx];
-        group.ts_ns = group.ts_ns.or(sample_ts_ns);
-        group.start_ts_ns = group.start_ts_ns.or(start_ts_ns);
+        group.ts_ns = sample_ts_ns;
+        group.start_ts_ns = start_ts_ns;
         group.count = Some(f64_to_u64_count(count));
         group.sum = Some(sum);
         for (bound, value) in bounds {
@@ -2077,9 +2087,26 @@ impl ArrowDecoder {
         Ok(batch)
     }
 
-    /// Checks whether the current assembled series line belongs to a data-point group already
-    /// staged in `self.assembly` without interning new keys or values into the active batch.
-    fn series_matches_staged_group(&mut self, parser: &ActiveParser<'_>, role: SeriesRole) -> bool {
+    fn composite_repeats_staged_point(
+        &mut self,
+        parser: &ActiveParser<'_>,
+        default_ts_ns: Option<i64>,
+    ) -> bool {
+        let ts_ns = parser
+            .raw_series_parts()
+            .3
+            .and_then(|ms| ms.checked_mul(1_000_000));
+        self.staged_group_of_series(parser, SeriesRole::HistogramCount)
+            .is_some_and(|idx| self.assembly.repeats_point(idx, ts_ns, default_ts_ns))
+    }
+
+    /// Returns the data-point group already staged in `self.assembly` for the current assembled
+    /// series line, without interning new keys or values into the active batch.
+    fn staged_group_of_series(
+        &mut self,
+        parser: &ActiveParser<'_>,
+        role: SeriesRole,
+    ) -> Option<usize> {
         let special_label = match role {
             SeriesRole::HistogramBucket => Some(b"le" as &[u8]),
             SeriesRole::SummaryQuantile => Some(b"quantile" as &[u8]),
@@ -2106,13 +2133,9 @@ impl ArrowDecoder {
             }
 
             let key_bytes = unescape_bytes_into(raw_key, true, &mut self.unescape_buf);
-            let Some(key_id) = self.key_interner.lookup(key_bytes) else {
-                return false;
-            };
+            let key_id = self.key_interner.lookup(key_bytes)?;
             let val_bytes = unescape_bytes_into(raw_val, true, &mut self.unescape_buf);
-            let Some(val_id) = self.val_interner.lookup(val_bytes) else {
-                return false;
-            };
+            let val_id = self.val_interner.lookup(val_bytes)?;
 
             if let Some(prev) = prev_key_id
                 && key_id <= prev
@@ -2126,7 +2149,7 @@ impl ArrowDecoder {
         if !sorted_by_key_id {
             self.temp_attrs.sort_unstable_by_key(|&(k, _)| k);
         }
-        self.assembly.contains_group(&self.temp_attrs)
+        self.assembly.staged_group(&self.temp_attrs)
     }
 
     #[inline]

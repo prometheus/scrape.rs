@@ -1,0 +1,4 @@
+# TYPE s summary
+s {count:3,sum:2,quantile:[0.5:1,0.9:2]} 1700000000
+s {count:5,sum:6,quantile:[0.5:3,0.9:4]} 1700000000
+# EOF

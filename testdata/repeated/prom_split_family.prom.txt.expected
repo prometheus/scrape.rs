@@ -1,0 +1,2 @@
+requests_total{code="200"} default 5
+temp default 21

@@ -1,0 +1,4 @@
+# TYPE h histogram
+h {count:3,sum:2,bucket:[1:1,+Inf:3]} 1700000000
+h {count:5,sum:6,bucket:[1:2,+Inf:4]} 1700000000
+# EOF

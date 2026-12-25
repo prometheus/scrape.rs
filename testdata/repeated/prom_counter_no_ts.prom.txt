@@ -1,0 +1,4 @@
+# TYPE c_total counter
+c_total{a="1"} 5
+c_total{a="2"} 1
+c_total{a="1"} 7

@@ -1,0 +1,10 @@
+# TYPE h histogram
+h_bucket{le="1"} 1 1700000000
+h_bucket{le="+Inf"} 3 1700000000
+h_count 3 1700000000
+h_sum 2 1700000000
+h_bucket{le="1"} 2 1700000000
+h_bucket{le="+Inf"} 4 1700000000
+h_count 4 1700000000
+h_sum 6 1700000000
+# EOF

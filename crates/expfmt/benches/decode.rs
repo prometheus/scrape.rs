@@ -107,7 +107,7 @@ fn filter_counter_gauge_families(raw: &str) -> Vec<u8> {
 }
 
 /// OpenMetrics 2.0 payloads with the classic and native histograms of [`protobuf_cases`] as
-/// composite values.
+/// composite values, and the classic ones with repeated series.
 fn openmetrics2_cases() -> Vec<(&'static str, Vec<u8>)> {
     let families = |value: &dyn Fn(i32) -> String| {
         let mut out = String::new();
@@ -139,15 +139,23 @@ fn openmetrics2_cases() -> Vec<(&'static str, Vec<u8>)> {
         .map(i64::to_string)
         .collect::<Vec<_>>()
         .join(",");
+    let classic = families(&|_| {
+        "{count:40,sum:1234.5,bucket:[0.005:0,0.01:0,0.025:7,0.05:7,0.1:14,0.25:14,\
+         0.5:21,1:21,2.5:28,5:28,10:35,+Inf:40]}"
+            .to_owned()
+    });
+    let mut repeated = String::new();
+    for line in String::from_utf8(classic.clone()).unwrap().lines() {
+        if line.starts_with('#') {
+            repeated.push_str(&format!("{line}\n"));
+        } else {
+            // The first line has no timestamp, so `decode_staleness` tracks every series.
+            repeated.push_str(&format!("{line}\n{line} 1700000001\n{line} 1700000001\n"));
+        }
+    }
     vec![
-        (
-            "om2.histograms.200mfs.classic",
-            families(&|_| {
-                "{count:40,sum:1234.5,bucket:[0.005:0,0.01:0,0.025:7,0.05:7,0.1:14,0.25:14,\
-                 0.5:21,1:21,2.5:28,5:28,10:35,+Inf:40]}"
-                    .to_owned()
-            }),
-        ),
+        ("om2.histograms.200mfs.classic", classic),
+        ("om2.histograms.200mfs.repeated", repeated.into_bytes()),
         (
             "om2.histograms.200mfs.native",
             families(&|series| {

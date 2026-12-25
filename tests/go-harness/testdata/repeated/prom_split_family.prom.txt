@@ -1,0 +1,5 @@
+# TYPE requests_total counter
+requests_total{code="200"} 5
+# TYPE temp gauge
+temp 21
+requests_total{code="200"} 7

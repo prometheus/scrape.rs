@@ -1,0 +1,5 @@
+# TYPE g gaugehistogram
+g {gcount:3,gsum:2,bucket:[1:1,+Inf:3]} 1700000000
+g {gcount:5,gsum:6,bucket:[1:2,+Inf:5]} 1700000000
+g {gcount:4,gsum:5,bucket:[1:2,+Inf:4]} 1700000001
+# EOF
