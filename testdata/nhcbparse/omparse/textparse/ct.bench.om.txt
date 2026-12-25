@@ -1,0 +1,83 @@
+help "http_requests" "Total HTTP requests."
+type "http_requests" counter
+unit "http_requests" "requests"
+series "http_requests_total{method=\"GET\"}" 40c7810000000000 1710000000000 "__name__"="http_requests_total" "method"="GET"
+st 1709900000000
+series "http_requests_total{method=\"POST\"}" 40b1a90000000000 1710000000000 "__name__"="http_requests_total" "method"="POST"
+st 1709900000000
+series "http_requests_total{method=\"PUT\"}" 4073800000000000 1710000000000 "__name__"="http_requests_total" "method"="PUT"
+st 1709900000000
+help "grpc_calls" "Total gRPC calls."
+type "grpc_calls" counter
+series "grpc_calls_total{service=\"catalog\"}" 40d2c88000000000 1710000000000 "__name__"="grpc_calls_total" "service"="catalog"
+st 1709800000000
+series "grpc_calls_total{service=\"orders\"}" 40c0138000000000 1710000000000 "__name__"="grpc_calls_total" "service"="orders"
+st 1709800000000
+help "db_queries" "Total database queries."
+type "db_queries" counter
+series "db_queries_total" 411d797800000000 1710000000000 "__name__"="db_queries_total"
+st 1709700000000
+help "cache_evictions" "Total cache evictions."
+type "cache_evictions" counter
+series "cache_evictions_total{cache=\"lru\"}" 409cc80000000000 1710000000000 "__name__"="cache_evictions_total" "cache"="lru"
+st 1709600000000
+series "cache_evictions_total{cache=\"arc\"}" 408cc80000000000 1710000000000 "__name__"="cache_evictions_total" "cache"="arc"
+st 1709600000000
+help "errors" "Total errors by code."
+type "errors" counter
+series "errors_total{code=\"EINVAL\"}" 4037000000000000 1710000000000 "__name__"="errors_total" "code"="EINVAL"
+st 1709500000000
+series "errors_total{code=\"ETIMEDOUT\"}" 401c000000000000 1710000000000 "__name__"="errors_total" "code"="ETIMEDOUT"
+st 1709500000000
+series "errors_total{code=\"ECONNRESET\"}" 402c000000000000 1710000000000 "__name__"="errors_total" "code"="ECONNRESET"
+st 1709500000000
+help "request_duration_seconds" "Request duration."
+type "request_duration_seconds" histogram
+unit "request_duration_seconds" "seconds"
+histogram "request_duration_seconds{handler=\"/api/query\"}" 1710000000000 int schema=-53 count=8421 sum=40934a0000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:10] pos=[120,320,1100,1670,-1320,-990,-650,-190,-50,-9] neg_spans=[] neg=[] custom=[3f747ae147ae147b,3f847ae147ae147b,3f9999999999999a,3fa999999999999a,3fb999999999999a,3fd0000000000000,3fe0000000000000,3ff0000000000000,4004000000000000,4014000000000000] "__name__"="request_duration_seconds" "handler"="/api/query"
+st 1709400000000
+histogram "request_duration_seconds{handler=\"/api/write\"}" 1710000000000 int schema=-53 count=4210 sum=4080026666666666 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:9] pos=[80,152,556,512,100,-1100,-220,-55,-20] neg_spans=[] neg=[] custom=[3f747ae147ae147b,3f847ae147ae147b,3f9999999999999a,3fa999999999999a,3fb999999999999a,3fd0000000000000,3fe0000000000000,3ff0000000000000,4004000000000000,4014000000000000] "__name__"="request_duration_seconds" "handler"="/api/write"
+st 1709400000000
+help "db_query_duration_seconds" "Database query duration."
+type "db_query_duration_seconds" histogram
+unit "db_query_duration_seconds" "seconds"
+histogram "db_query_duration_seconds" 1710000000000 int schema=-53 count=482910 sum=40a860cccccccccd zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:7] pos=[120000,140000,-195000,-32000,-29000,-3200,-690] neg_spans=[] neg=[] custom=[3f50624dd2f1a9fc,3f747ae147ae147b,3f847ae147ae147b,3fa999999999999a,3fb999999999999a,3fe0000000000000,3ff0000000000000] "__name__"="db_query_duration_seconds"
+st 1709300000000
+help "gc_duration_seconds" "GC duration summary."
+type "gc_duration_seconds" summary
+unit "gc_duration_seconds" "seconds"
+series "gc_duration_seconds{quantile=\"0.5\"}" 3f62d77318fc5048 1710000000000 "__name__"="gc_duration_seconds" "quantile"="0.5"
+st 1709200000000
+series "gc_duration_seconds{quantile=\"0.9\"}" 3f8096bb98c7e282 1710000000000 "__name__"="gc_duration_seconds" "quantile"="0.9"
+st 1709200000000
+series "gc_duration_seconds{quantile=\"0.99\"}" 3f8db22d0e560419 1710000000000 "__name__"="gc_duration_seconds" "quantile"="0.99"
+st 1709200000000
+series "gc_duration_seconds{quantile=\"1.0\"}" 3f9ff2e48e8a71de 1710000000000 "__name__"="gc_duration_seconds" "quantile"="1.0"
+st 1709200000000
+series "gc_duration_seconds_sum" 4028cccccccccccd 1710000000000 "__name__"="gc_duration_seconds_sum"
+st 1709200000000
+series "gc_duration_seconds_count" 40b2d50000000000 1710000000000 "__name__"="gc_duration_seconds_count"
+st 1709200000000
+help "allocation_duration_seconds" "Allocation duration summary."
+type "allocation_duration_seconds" summary
+unit "allocation_duration_seconds" "seconds"
+series "allocation_duration_seconds{pool=\"small\",quantile=\"0.5\"}" 3f1f75104d551d69 1710000000000 "__name__"="allocation_duration_seconds" "pool"="small" "quantile"="0.5"
+st 1709100000000
+series "allocation_duration_seconds{pool=\"small\",quantile=\"0.9\"}" 3f364840e1719f80 1710000000000 "__name__"="allocation_duration_seconds" "pool"="small" "quantile"="0.9"
+st 1709100000000
+series "allocation_duration_seconds{pool=\"small\",quantile=\"0.99\"}" 3f4dd1a21ea35936 1710000000000 "__name__"="allocation_duration_seconds" "pool"="small" "quantile"="0.99"
+st 1709100000000
+series "allocation_duration_seconds_sum{pool=\"small\"}" 4061c9999999999a 1710000000000 "__name__"="allocation_duration_seconds_sum" "pool"="small"
+st 1709100000000
+series "allocation_duration_seconds_count{pool=\"small\"}" 41cbbef760000000 1710000000000 "__name__"="allocation_duration_seconds_count" "pool"="small"
+st 1709100000000
+series "allocation_duration_seconds{pool=\"medium\",quantile=\"0.5\"}" 3f3adea897635e74 1710000000000 "__name__"="allocation_duration_seconds" "pool"="medium" "quantile"="0.5"
+st 1709100000000
+series "allocation_duration_seconds{pool=\"medium\",quantile=\"0.9\"}" 3f53a92a30553261 1710000000000 "__name__"="allocation_duration_seconds" "pool"="medium" "quantile"="0.9"
+st 1709100000000
+series "allocation_duration_seconds{pool=\"medium\",quantile=\"0.99\"}" 3f6bda5119ce075f 1710000000000 "__name__"="allocation_duration_seconds" "pool"="medium" "quantile"="0.99"
+st 1709100000000
+series "allocation_duration_seconds_sum{pool=\"medium\"}" 4055066666666666 1710000000000 "__name__"="allocation_duration_seconds_sum" "pool"="medium"
+st 1709100000000
+series "allocation_duration_seconds_count{pool=\"medium\"}" 416b159800000000 1710000000000 "__name__"="allocation_duration_seconds_count" "pool"="medium"
+st 1709100000000

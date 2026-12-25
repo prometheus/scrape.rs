@@ -1,0 +1,3 @@
+type "req.duration" histogram
+histogram "req.duration{job=\"api\"}" - int schema=-53 count=3 sum=4018000000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:2] pos=[1,1] neg_spans=[] neg=[] custom=[3fb999999999999a] "__name__"="req.duration" "job"="api"
+st 0

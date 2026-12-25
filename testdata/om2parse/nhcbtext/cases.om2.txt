@@ -1,0 +1,38 @@
+type "foo" histogram
+histogram "foo{a=\"1\"}" - int schema=0 count=1 sum=3ff0000000000000 zero_threshold=3f50624dd2f1a9fc zero_count=0 hint=0 pos_spans=[0:1] pos=[1] neg_spans=[] neg=[] custom=[] "__name__"="foo" "a"="1"
+st 0
+series "foo_countÿaÿ1" 4000000000000000 - "__name__"="foo_count" "a"="1"
+st 0
+series "foo_sumÿaÿ1" 4000000000000000 - "__name__"="foo_sum" "a"="1"
+st 0
+series "foo_bucketÿaÿ1ÿleÿ1.0" 3ff0000000000000 - "__name__"="foo_bucket" "a"="1" "le"="1.0"
+st 0
+series "foo_bucketÿaÿ1ÿleÿ+Inf" 4000000000000000 - "__name__"="foo_bucket" "a"="1" "le"="+Inf"
+st 0
+series "foo_countÿaÿ2" 4000000000000000 - "__name__"="foo_count" "a"="2"
+st 0
+series "foo_sumÿaÿ2" 4000000000000000 - "__name__"="foo_sum" "a"="2"
+st 0
+series "foo_bucketÿaÿ2ÿleÿ1.0" 3ff0000000000000 - "__name__"="foo_bucket" "a"="2" "le"="1.0"
+st 0
+series "foo_bucketÿaÿ2ÿleÿ+Inf" 4000000000000000 - "__name__"="foo_bucket" "a"="2" "le"="+Inf"
+st 0
+type "bar" histogram
+series "bar_countÿaÿ1" 4000000000000000 - "__name__"="bar_count" "a"="1"
+st 0
+series "bar_sumÿaÿ1" 4000000000000000 - "__name__"="bar_sum" "a"="1"
+st 0
+series "bar_bucketÿaÿ1ÿleÿ1.0" 3ff0000000000000 - "__name__"="bar_bucket" "a"="1" "le"="1.0"
+st 0
+series "bar_bucketÿaÿ1ÿleÿ+Inf" 4000000000000000 - "__name__"="bar_bucket" "a"="1" "le"="+Inf"
+st 0
+histogram "bar{a=\"2\"}" - int schema=0 count=1 sum=3ff0000000000000 zero_threshold=3f50624dd2f1a9fc zero_count=0 hint=0 pos_spans=[0:1] pos=[1] neg_spans=[] neg=[] custom=[] "__name__"="bar" "a"="2"
+st 0
+series "bar_countÿaÿ3" 4014000000000000 - "__name__"="bar_count" "a"="3"
+st 0
+series "bar_sumÿaÿ3" 4014000000000000 - "__name__"="bar_sum" "a"="3"
+st 0
+series "bar_bucketÿaÿ3ÿleÿ2.0" 4014000000000000 - "__name__"="bar_bucket" "a"="3" "le"="2.0"
+st 0
+series "bar_bucketÿaÿ3ÿleÿ+Inf" 4014000000000000 - "__name__"="bar_bucket" "a"="3" "le"="+Inf"
+st 0

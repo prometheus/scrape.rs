@@ -882,6 +882,27 @@ fn convert_to_nhcb(
 ) -> Result<bool, ParseError> {
     let count = float_or_int(source.sample_count_float, source.sample_count);
     collect_nhcb_buckets(source, count, buckets)?;
+    Ok(fill_converted_nhcb(
+        count,
+        source.sample_sum,
+        buckets,
+        int_target,
+        float_target,
+        counter_reset_hint,
+    ))
+}
+
+/// The end of Go's `TempHistogram.Convert`: fills `int_target`, or `float_target` when a count
+/// is not a whole number, with an NHCB over the sorted `(upper_bound, cumulative_count)`
+/// `buckets`, which end with `+Inf`. Returns `true` for a float histogram.
+pub(super) fn fill_converted_nhcb(
+    count: f64,
+    sum: f64,
+    buckets: &[(f64, f64)],
+    int_target: &mut Histogram<u64, i64>,
+    float_target: &mut Histogram<f64, f64>,
+    counter_reset_hint: CounterResetHint,
+) -> bool {
     let cumulative_counts = buckets
         .iter()
         .map(|&(_, cumulative_count)| cumulative_count);
@@ -890,25 +911,25 @@ fn convert_to_nhcb(
         fill_nhcb(
             int_target,
             count as u64,
-            source.sample_sum,
+            sum,
             buckets,
             deltas,
             counter_reset_hint,
             2,
         );
-        return Ok(false);
+        return false;
     }
     let bucket_counts = differences(cumulative_counts);
     fill_nhcb(
         float_target,
         count,
-        source.sample_sum,
+        sum,
         buckets,
         bucket_counts,
         counter_reset_hint,
         0,
     );
-    Ok(true)
+    true
 }
 
 /// Go reads the float field of a count unless it is 0.
@@ -1005,7 +1026,7 @@ fn fill_nhcb<C: Default, B: Bucket>(
 
 /// Go's `TempHistogram.SetBucketCount`: keeps `buckets` sorted by upper bound and cumulative,
 /// and ignores a repeated upper bound.
-fn insert_nhcb_bucket(
+pub(super) fn insert_nhcb_bucket(
     buckets: &mut Vec<(f64, f64)>,
     upper_bound: f64,
     cumulative_count: f64,

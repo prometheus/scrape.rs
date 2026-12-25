@@ -19,6 +19,7 @@ use std::borrow::Cow;
 mod float;
 #[cfg(test)]
 mod go_diff_tests;
+mod nhcbparse;
 mod om2parse;
 mod omlex;
 mod omparse;
@@ -28,6 +29,7 @@ mod protobufparse;
 pub(crate) mod protowire;
 
 pub(crate) use float::parse_go_float;
+pub use nhcbparse::NhcbParser;
 pub use om2parse::OpenMetrics2Parser;
 pub(crate) use om2parse::OpenMetrics2ParserState;
 pub use omparse::OpenMetricsParser;

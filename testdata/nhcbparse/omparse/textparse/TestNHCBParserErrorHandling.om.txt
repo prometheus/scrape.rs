@@ -1,0 +1,4 @@
+help "something" "Histogram with non cumulative buckets"
+type "something" histogram
+histogram "something{a=\"b\"}" - int schema=-53 count=9 sum=40e4916000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:2] pos=[1,7] neg_spans=[] neg=[] custom=[0000000000000000] "__name__"="something" "a"="b"
+st 1520430002000

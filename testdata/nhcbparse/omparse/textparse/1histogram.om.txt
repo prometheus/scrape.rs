@@ -1,0 +1,8 @@
+help "golang_manual_histogram_seconds" "This is a histogram with manually selected parameters"
+type "golang_manual_histogram_seconds" histogram
+histogram "golang_manual_histogram_seconds{address=\"0.0.0.0\",generation=\"20\",port=\"5001\"}" - int schema=-53 count=1 sum=4024000000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[10:1] pos=[1] neg_spans=[] neg=[] custom=[3f747ae147ae147b,3f847ae147ae147b,3f9999999999999a,3fa999999999999a,3fb999999999999a,3fd0000000000000,3fe0000000000000,3ff0000000000000,4004000000000000,4014000000000000,4024000000000000] "__name__"="golang_manual_histogram_seconds" "address"="0.0.0.0" "generation"="20" "port"="5001"
+st 0
+histogram "golang_manual_histogram_seconds{address=\"0.0.0.0\",generation=\"20\",port=\"5002\"}" - int schema=-53 count=1 sum=4024000000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[10:1] pos=[1] neg_spans=[] neg=[] custom=[3f747ae147ae147b,3f847ae147ae147b,3f9999999999999a,3fa999999999999a,3fb999999999999a,3fd0000000000000,3fe0000000000000,3ff0000000000000,4004000000000000,4014000000000000,4024000000000000] "__name__"="golang_manual_histogram_seconds" "address"="0.0.0.0" "generation"="20" "port"="5002"
+st 0
+histogram "golang_manual_histogram_seconds{address=\"0.0.0.0\",generation=\"20\",port=\"5003\"}" - int schema=-53 count=1 sum=4024000000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[10:1] pos=[1] neg_spans=[] neg=[] custom=[3f747ae147ae147b,3f847ae147ae147b,3f9999999999999a,3fa999999999999a,3fb999999999999a,3fd0000000000000,3fe0000000000000,3ff0000000000000,4004000000000000,4014000000000000,4024000000000000] "__name__"="golang_manual_histogram_seconds" "address"="0.0.0.0" "generation"="20" "port"="5003"
+st 0
