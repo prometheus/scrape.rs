@@ -190,6 +190,12 @@ func run() error {
 	}
 	synced = append(synced, protobufParseFiles...)
 
+	sampleCountFiles, err := writeSampleCountExpected(outRoot, nhcbInputs)
+	if err != nil {
+		return err
+	}
+	synced = append(synced, sampleCountFiles...)
+
 	configFiles, err := copyDirFilesRecursive(
 		filepath.Join(promMod.Dir, "config", "testdata"),
 		filepath.Join(outRoot, "config"),

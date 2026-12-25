@@ -65,6 +65,12 @@ pub enum ScrapeError {
         /// Configured per-scrape timeout.
         timeout: Duration,
     },
+    /// Scrape had more samples than [`ScrapeConfig::sample_limit`].
+    ///
+    /// The message is Go's `errSampleLimit` text.
+    #[cfg(feature = "arrow")]
+    #[error("sample limit exceeded")]
+    SampleLimitExceeded,
     /// Exposition payload failed syntax or Arrow decoding.
     #[cfg(feature = "arrow")]
     #[error("failed to decode exposition payload: {0}")]

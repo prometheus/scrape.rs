@@ -795,3 +795,27 @@ fn test_common_http_and_tls_config_compliance() {
         );
     }
 }
+
+#[cfg(feature = "arrow")]
+#[test]
+fn sample_limit_reaches_the_runtime_scrape_config() {
+    let cfg = load(
+        "global:\n  sample_limit: 7\n\
+         scrape_configs:\n\
+         - job_name: inherits\n\
+         - job_name: own\n  sample_limit: 3\n",
+        false,
+    )
+    .expect("config");
+    let limits: Vec<_> = cfg
+        .get_scrape_configs()
+        .expect("scrape configs")
+        .iter()
+        .map(|s| s.to_runtime_scrape_config().sample_limit.map(|l| l.get()))
+        .collect();
+    assert_eq!(limits, [Some(7), Some(3)]);
+
+    let cfg = load("scrape_configs:\n- job_name: unlimited\n", false).expect("config");
+    let scfg = &cfg.get_scrape_configs().expect("scrape configs")[0];
+    assert_eq!(scfg.to_runtime_scrape_config().sample_limit, None);
+}

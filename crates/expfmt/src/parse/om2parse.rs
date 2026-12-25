@@ -508,6 +508,10 @@ impl<'a> OpenMetrics2Parser<'a> {
         Some((count.value, sum.value, bounds))
     }
 
+    pub(crate) fn composite_len(&self) -> usize {
+        self.pending.entries.len()
+    }
+
     /// Skips the remaining flat series of a classic composite value, which
     /// [`Self::raw_composite`] still returns until the next entry.
     pub(crate) fn skip_composite(&mut self) {
