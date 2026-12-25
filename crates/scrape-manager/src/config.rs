@@ -1078,10 +1078,9 @@ impl ScrapeConfig {
             }
         }
 
+        // NOTE: Go keeps `metrics_path` as written; `Target.URL` escapes it when building the URL.
         if self.metrics_path.is_empty() {
             self.metrics_path = "/metrics".to_owned();
-        } else {
-            self.metrics_path = escape_metrics_path(&self.metrics_path)?;
         }
 
         if self.scheme.is_empty() {
@@ -1149,18 +1148,6 @@ fn validate_relabel_config(rc: &mut RelabelConfig, scheme: ValidationScheme) -> 
         }
     }
     rc.validate(scheme).map_err(|e| e.to_string())
-}
-
-fn escape_metrics_path(path: &str) -> Result<String, String> {
-    validate_go_url(path)?;
-    // Parse and re-emit escaped path identically to Go `url.Parse(path).EscapedPath()`.
-    let dummy = format!("http://localhost/{}", path.trim_start_matches('/'));
-    let parsed = url::Url::parse(&dummy).map_err(|e| e.to_string())?;
-    let mut escaped = parsed.path().to_owned();
-    if !path.starts_with('/') {
-        escaped = escaped.trim_start_matches('/').to_owned();
-    }
-    Ok(escaped)
 }
 
 /// Top-level alerting configuration (`config.AlertingConfig`).

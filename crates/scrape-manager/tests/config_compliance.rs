@@ -795,3 +795,42 @@ fn test_common_http_and_tls_config_compliance() {
         );
     }
 }
+
+// Expected values come from Go `config.Load` and `scrape.TargetsFromGroup` at v0.315.1.
+#[test]
+fn metrics_path_is_kept_as_written_and_escaped_only_in_the_url() {
+    for (path, url) in [
+        ("/my path", "http://h:1/my%20path"),
+        ("/prøbe", "http://h:1/pr%C3%B8be"),
+        ("/a%2Fb", "http://h:1/a%252Fb"),
+        ("/%zz", "http://h:1/%25zz"),
+        ("/x?y", "http://h:1/x%3Fy"),
+    ] {
+        let cfg = prometheus_scrape_manager::config::load(
+            &format!(
+                "scrape_configs:\n- job_name: j\n  metrics_path: '{path}'\n  static_configs: [{{targets: ['h:1']}}]\n"
+            ),
+            false,
+        )
+        .unwrap_or_else(|err| panic!("{path:?}: {err}"));
+        let scfg = &cfg.scrape_configs[0];
+        assert_eq!(scfg.metrics_path, path);
+
+        let populate = prometheus_relabel::TargetPopulateConfig {
+            job_name: scfg.job_name.clone(),
+            metrics_path: scfg.metrics_path.clone(),
+            ..prometheus_relabel::TargetPopulateConfig::default()
+        };
+        let group = TargetGroup {
+            targets: vec![prometheus_relabel::LabelSet::from([(
+                prometheus_relabel::ADDRESS_LABEL.to_owned(),
+                "h:1".to_owned(),
+            )])],
+            ..TargetGroup::default()
+        };
+        let (targets, failures) =
+            prometheus_scrape_manager::scrape::targets_from_group(&group, &populate, &[]);
+        assert!(failures.is_empty(), "{path:?}: {failures:?}");
+        assert_eq!(targets[0].url().as_str(), url, "{path:?}");
+    }
+}
