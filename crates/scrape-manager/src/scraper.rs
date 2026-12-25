@@ -804,6 +804,10 @@ scrape_configs:
   kubernetes_sd_configs: [{role: pod, selectors: [{role: pod, label: app=svc-2}]}]
 - job_name: field
   kubernetes_sd_configs: [{role: pod, selectors: [{role: pod, field: app=svc}]}]
+- job_name: field-ü
+  kubernetes_sd_configs: [{role: pod, selectors: [{role: pod, field: app=svc-ü}]}]
+- job_name: selector-role
+  kubernetes_sd_configs: [{role: pod, selectors: [{role: node, label: app=svc}]}]
 - job_name: node
   kubernetes_sd_configs: [{role: pod, attach_metadata: {node: true}}]
 - job_name: namespace
