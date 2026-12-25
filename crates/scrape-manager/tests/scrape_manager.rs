@@ -1024,3 +1024,69 @@ async fn sample_limit_matches_go_scrape_loop_tests() {
     .await;
     assert_eq!(got, [None, exceeded]);
 }
+
+#[cfg(feature = "arrow")]
+#[tokio::test(start_paused = true)]
+async fn label_limits_fail_the_scrape() {
+    use std::num::NonZeroUsize;
+
+    use prometheus_expfmt::arrow::{DecodeOptions, LabelLimits, OtapMetricRecords};
+    use prometheus_scrape_manager::scrape::ArrowScrapeSink;
+
+    struct BodyFetcher(&'static str);
+
+    impl TargetFetcher for BodyFetcher {
+        async fn fetch(
+            &self,
+            _target: &ScrapeTarget,
+            pool: &BodyBufferPool,
+        ) -> Result<FetchedScrape, ScrapeError> {
+            let mut body = pool.acquire(self.0.len()).await;
+            body.extend_from_slice(self.0.as_bytes());
+            Ok(FetchedScrape {
+                body,
+                format: Format::TEXT,
+                scrape_timestamp_ms: 1_700_000_000_000,
+                fetch_duration: Duration::from_millis(1),
+                wire_bytes: self.0.len(),
+            })
+        }
+    }
+
+    struct NullSink;
+
+    impl ArrowScrapeSink for NullSink {
+        async fn on_batch(
+            &self,
+            _target: &ScrapeTarget,
+            _ts_ms: i64,
+            _records: OtapMetricRecords,
+        ) -> ControlFlow<()> {
+            ControlFlow::Continue(())
+        }
+    }
+
+    let target = ScrapeTarget::parse("http://10.0.0.1:9100/metrics").unwrap();
+    for (limit, want) in [
+        (3, None),
+        (
+            2,
+            Some(
+                "failed to decode exposition payload: label_limit exceeded (metric: metric, number of labels: 3, limit: 2)",
+            ),
+        ),
+    ] {
+        let limits = LabelLimits::new().with_label_limit(NonZeroUsize::new(limit));
+        let cfg = ScrapeConfig::new("limits")
+            .with_scheduling(SchedulingMode::sequential())
+            .with_decode_options(DecodeOptions::new().with_label_limits(limits));
+        let manager =
+            ScrapeManager::new(cfg, BodyFetcher("metric{a=\"1\",b=\"2\"} 1\n")).expect("cfg");
+        let ControlFlow::Continue(report) = manager.scrape_once_arrow(&target, &NullSink).await
+        else {
+            panic!("unexpected break");
+        };
+        assert_eq!(report.up, want.is_none(), "{limit}");
+        assert_eq!(report.error.as_deref(), want, "{limit}");
+    }
+}

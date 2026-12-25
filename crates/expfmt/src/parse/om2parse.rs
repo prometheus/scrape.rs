@@ -512,6 +512,30 @@ impl<'a> OpenMetrics2Parser<'a> {
         self.pending.entries.len()
     }
 
+    /// The unescaped labels of the current composite line other than the metric name, which
+    /// every one of its flat series carries.
+    #[cfg(feature = "arrow")]
+    pub(crate) fn composite_line_labels(&self) -> impl Iterator<Item = (&str, &str)> + Clone {
+        self.pending
+            .line_labels
+            .iter()
+            .map(|(label, value)| (label.as_ref(), value.as_ref()))
+    }
+
+    /// The name and the `le` or `quantile` label of each flat series of the current composite
+    /// line, in Go's order.
+    #[cfg(feature = "arrow")]
+    pub(crate) fn composite_series(&self) -> impl Iterator<Item = (&str, Option<(&str, &str)>)> {
+        let text = self.pending.text.as_str();
+        self.pending.entries.iter().map(move |series| {
+            let injected = series
+                .injected
+                .as_ref()
+                .map(|(label, value)| (*label, value.resolve(text)));
+            (series.name.resolve(text), injected)
+        })
+    }
+
     /// Skips the remaining flat series of a classic composite value, which
     /// [`Self::raw_composite`] still returns until the next entry.
     pub(crate) fn skip_composite(&mut self) {
