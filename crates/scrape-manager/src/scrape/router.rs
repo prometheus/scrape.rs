@@ -33,7 +33,7 @@ pub trait TargetObserver {
     /// [`ScrapeTarget`](crate::scrape::ScrapeTarget). The target is left out; the rest of its group is still scraped.
     ///
     /// Replaces the `Creating target failed` log line of Prometheus `scrapePool.Sync`. With the
-    /// `metrics` feature, [`TargetRouter::with_metrics`] also counts the failure in
+    /// `metrics` feature, `TargetRouter::with_metrics` also counts the failure in
     /// `prometheus_target_sync_failed_total`.
     fn on_target_error(&self, job: &str, err: &TargetBuildError) {
         let _ = (job, err);
