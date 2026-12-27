@@ -307,6 +307,9 @@ impl DiscoveryManager {
                 let config = p.subs.first().map_or("", String::as_str);
                 (p.discoverer.mechanism(), config)
             }),
+            providers
+                .iter()
+                .flat_map(|p| p.subs.iter().map(String::as_str)),
         );
         #[cfg(not(feature = "metrics"))]
         let recorder = DiscoveryRecorder::default();
@@ -1159,7 +1162,7 @@ mod tests {
             })
         }
 
-        fn mechanism(&self) -> &'static str {
+        fn mechanism(&self) -> &str {
             "scripted"
         }
     }
@@ -1692,7 +1695,7 @@ mod tests {
             Box::pin(std::future::ready(Ok(vec![group("g", &["1"])])))
         }
 
-        fn mechanism(&self) -> &'static str {
+        fn mechanism(&self) -> &str {
             "blocking"
         }
     }

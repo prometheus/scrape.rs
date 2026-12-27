@@ -15,21 +15,26 @@ use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+#[cfg(feature = "metrics")]
+use prometheus_client::metrics::counter::Counter;
 use prometheus_relabel::{Config as RelabelConfig, TargetPopulateConfig};
 
 use crate::discovery::{DiscoveryError, DiscoverySink, TargetGroup};
+#[cfg(feature = "metrics")]
+use crate::scrape::ScrapeMetrics;
 use crate::scrape::{ScrapeControl, TargetBuildError, targets_from_group};
 
 /// Receives the errors a [`TargetRouter`] meets while turning discovered groups into targets.
 ///
-/// This crate takes no logging or metrics dependency, so errors that Prometheus logs are handed
-/// here instead. Both methods default to doing nothing, and `()` implements the trait that way.
+/// This crate takes no logging dependency, so errors that Prometheus logs are handed here
+/// instead. Both methods default to doing nothing, and `()` implements the trait that way.
 pub trait TargetObserver {
     /// Receives a target of `job` that [`targets_from_group`] could not turn into a
     /// [`ScrapeTarget`](crate::scrape::ScrapeTarget). The target is left out; the rest of its group is still scraped.
     ///
-    /// Replaces the `Creating target failed` log line and the `target_sync_failed_total` counter
-    /// of Prometheus `scrapePool.Sync`.
+    /// Replaces the `Creating target failed` log line of Prometheus `scrapePool.Sync`. With the
+    /// `metrics` feature, [`TargetRouter::with_metrics`] also counts the failure in
+    /// `prometheus_target_sync_failed_total`.
     fn on_target_error(&self, job: &str, err: &TargetBuildError) {
         let _ = (job, err);
     }
@@ -77,6 +82,9 @@ struct RoutedJob {
     populate: TargetPopulateConfig,
     relabel_configs: Vec<RelabelConfig>,
     control: ScrapeControl,
+    /// `prometheus_target_sync_failed_total` of this job, when metrics are attached.
+    #[cfg(feature = "metrics")]
+    sync_failed: Option<Counter>,
 }
 
 /// [`DiscoverySink`] that turns each scrape job's discovered groups into [`ScrapeTarget`](crate::scrape::ScrapeTarget)s and
@@ -162,6 +170,8 @@ struct RoutedJob {
 pub struct TargetRouter<O = ()> {
     jobs: BTreeMap<String, RoutedJob>,
     observer: O,
+    #[cfg(feature = "metrics")]
+    metrics: Option<ScrapeMetrics>,
 }
 
 impl Default for TargetRouter {
@@ -177,6 +187,8 @@ impl TargetRouter {
         Self {
             jobs: BTreeMap::new(),
             observer: (),
+            #[cfg(feature = "metrics")]
+            metrics: None,
         }
     }
 }
@@ -188,7 +200,22 @@ impl<O> TargetRouter<O> {
         TargetRouter {
             jobs: self.jobs,
             observer,
+            #[cfg(feature = "metrics")]
+            metrics: self.metrics,
         }
+    }
+
+    /// Counts the targets of each job that [`targets_from_group`] could not build in
+    /// `prometheus_target_sync_failed_total`, like the end of Go `scrapePool.Sync`, for the jobs
+    /// added before and after this call.
+    #[cfg(feature = "metrics")]
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: &ScrapeMetrics) -> Self {
+        for (job_name, job) in &mut self.jobs {
+            job.sync_failed = Some(metrics.sync_failed(job_name));
+        }
+        self.metrics = Some(metrics.clone());
+        self
     }
 
     /// Routes the groups discovered for the scrape job `populate.job_name` to `control`.
@@ -204,12 +231,19 @@ impl<O> TargetRouter<O> {
         relabel_configs: Vec<RelabelConfig>,
         control: ScrapeControl,
     ) {
+        #[cfg(feature = "metrics")]
+        let sync_failed = self
+            .metrics
+            .as_ref()
+            .map(|metrics| metrics.sync_failed(&populate.job_name));
         self.jobs.insert(
             populate.job_name.clone(),
             RoutedJob {
                 populate,
                 relabel_configs,
                 control,
+                #[cfg(feature = "metrics")]
+                sync_failed,
             },
         );
     }
@@ -231,6 +265,10 @@ impl<O: TargetObserver> DiscoverySink for TargetRouter<O> {
                 job_targets.extend(built);
                 for err in &failures {
                     self.observer.on_target_error(job_name, err);
+                }
+                #[cfg(feature = "metrics")]
+                if let Some(sync_failed) = &job.sync_failed {
+                    sync_failed.inc_by(u64::try_from(failures.len()).unwrap_or(u64::MAX));
                 }
             }
             job_targets.sort_unstable();

@@ -18,6 +18,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+#[cfg(feature = "arrow")]
 use std::time::Instant as StdInstant;
 
 use futures_util::StreamExt;
@@ -335,11 +336,13 @@ impl<F: TargetFetcher> ScrapeManager<F> {
         &self,
         target: &ScrapeTarget,
     ) -> Result<FetchedScrape, ScrapeError> {
-        let started = StdInstant::now();
+        let started = self.recorder.start_timer();
         self.counters.started.fetch_add(1, Ordering::Relaxed);
         let result = self.fetcher.fetch(target, &self.body_pool).await;
-        let body_too_large = matches!(result, Err(ScrapeError::BodyTooLarge { .. }));
-        self.recorder.scrape(started.elapsed(), body_too_large);
+        if let Some(started) = started {
+            let body_too_large = matches!(result, Err(ScrapeError::BodyTooLarge { .. }));
+            self.recorder.scrape(started.elapsed(), body_too_large);
+        }
         match result {
             Ok(fetched) => {
                 self.counters.succeeded.fetch_add(1, Ordering::Relaxed);
@@ -772,7 +775,7 @@ impl<F: TargetFetcher> ScrapeManager<F> {
         // When each target's last scrape started, for the interval length histogram. Only
         // filled when metrics are recorded.
         let mut last_started: HashMap<Arc<ScrapeTarget>, Instant> = HashMap::new();
-        let mut targets = self.sync_cycle_targets(initial_targets, &mut last_started);
+        let mut targets = self.sync_cycle_targets(initial_targets);
         let interval = self.config.scrape_interval;
         let start_now = Instant::now();
         let mut next_due = start_now
@@ -786,7 +789,8 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                 cmd = ctrl_rx.recv() => {
                     match cmd {
                         Some(ScrapeCommand::UpdateTargets(new_targets)) => {
-                            targets = self.sync_cycle_targets(new_targets, &mut last_started);
+                            targets = self.sync_cycle_targets(new_targets);
+                            retain_started(&mut last_started, &targets);
                         }
                         Some(ScrapeCommand::Shutdown) | None => return,
                     }
@@ -802,6 +806,9 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                     next_due = advanced_due;
 
                     let cycle_started = now;
+                    // Set by an update during the pass. The pass still scrapes the targets it
+                    // started with, so their last scrape starts are pruned only once it ends.
+                    let mut updated_mid_pass = false;
                     let snapshot = targets.clone();
                     for target in snapshot {
                         if self.recorder.enabled() {
@@ -831,10 +838,8 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                                             // Stage the updated target list for the next cycle
                                             // tick without cancelling the in-flight scrape or
                                             // skipping remaining targets in the current pass.
-                                            targets = self.sync_cycle_targets(
-                                                new_targets,
-                                                &mut last_started,
-                                            );
+                                            targets = self.sync_cycle_targets(new_targets);
+                                            updated_mid_pass = true;
                                         }
                                         Some(ScrapeCommand::Shutdown) | None => return,
                                     }
@@ -849,6 +854,9 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                             }
                         }
                         tokio::task::yield_now().await;
+                    }
+                    if updated_mid_pass {
+                        retain_started(&mut last_started, &targets);
                     }
 
                     // If the sequential pass ran past one or more scheduled grid ticks, skip those
@@ -865,27 +873,14 @@ impl<F: TargetFetcher> ScrapeManager<F> {
         }
     }
 
-    /// Builds the cycle tick target list, keeping the last scrape start of targets that stay.
+    /// Builds the cycle tick target list and records the sync.
     ///
     /// The list keeps duplicates, which are scraped once per listing, but the targets gauge
     /// counts distinct targets like the jittered schedule and Go `scrapePool.Sync`.
-    fn sync_cycle_targets(
-        &self,
-        new_targets: Vec<ScrapeTarget>,
-        last_started: &mut HashMap<Arc<ScrapeTarget>, Instant>,
-    ) -> Vec<Arc<ScrapeTarget>> {
-        let started = StdInstant::now();
+    fn sync_cycle_targets(&self, new_targets: Vec<ScrapeTarget>) -> Vec<Arc<ScrapeTarget>> {
+        let started = self.recorder.start_timer();
         let targets: Vec<Arc<ScrapeTarget>> = new_targets.into_iter().map(Arc::new).collect();
-        if !last_started.is_empty() {
-            let mut kept = HashMap::with_capacity(targets.len());
-            for target in &targets {
-                if let Some((key, at)) = last_started.remove_entry(target) {
-                    kept.insert(key, at);
-                }
-            }
-            *last_started = kept;
-        }
-        if self.recorder.enabled() {
+        if let Some(started) = started {
             let distinct = targets.iter().collect::<HashSet<_>>().len();
             self.recorder.sync(distinct, started.elapsed());
         }
@@ -914,9 +909,11 @@ impl<F: TargetFetcher> ScrapeManager<F> {
             wall_clock().saturating_add(self.config.initial_delay.as_nanos());
         let mut schedule =
             TargetSchedule::new(self.config.scrape_interval, self.config.jitter_seed);
-        let sync_started = StdInstant::now();
+        let sync_started = self.recorder.start_timer();
         schedule.sync_targets(initial_targets, start_base, start_base_unix_nanos);
-        self.recorder.sync(schedule.len(), sync_started.elapsed());
+        if let Some(sync_started) = sync_started {
+            self.recorder.sync(schedule.len(), sync_started.elapsed());
+        }
 
         let mut in_flight = FuturesUnordered::new();
 
@@ -959,9 +956,11 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                             } else {
                                 (start_base, start_base_unix_nanos)
                             };
-                            let sync_started = StdInstant::now();
+                            let sync_started = self.recorder.start_timer();
                             schedule.sync_targets(new_targets, base, base_unix_nanos);
-                            self.recorder.sync(schedule.len(), sync_started.elapsed());
+                            if let Some(sync_started) = sync_started {
+                                self.recorder.sync(schedule.len(), sync_started.elapsed());
+                            }
                         }
                         Some(ScrapeCommand::Shutdown) | None => return,
                     }
@@ -987,6 +986,24 @@ impl<F: TargetFetcher> ScrapeManager<F> {
             }
         }
     }
+}
+
+/// Drops the last scrape start of every target no longer in `targets`, so a target that is
+/// removed and later added back starts a new interval history.
+fn retain_started(
+    last_started: &mut HashMap<Arc<ScrapeTarget>, Instant>,
+    targets: &[Arc<ScrapeTarget>],
+) {
+    if last_started.is_empty() {
+        return;
+    }
+    let mut kept = HashMap::with_capacity(targets.len());
+    for target in targets {
+        if let Some((key, at)) = last_started.remove_entry(target) {
+            kept.insert(key, at);
+        }
+    }
+    *last_started = kept;
 }
 
 #[cfg(test)]

@@ -65,11 +65,17 @@ struct IntervalLabels {
 /// [`ScrapeManager`](crate::scrape::ScrapeManager) of one process.
 ///
 /// Mirrors the Prometheus `scrapeMetrics` collectors that this crate has a source for. Pass a
-/// clone to [`ScrapeManager::with_metrics`](crate::scrape::ScrapeManager::with_metrics) for each
+/// reference to [`ScrapeManager::with_metrics`](crate::scrape::ScrapeManager::with_metrics) for each
 /// scrape job; the job name and scrape interval of its [`ScrapeConfig`](crate::scrape::ScrapeConfig)
 /// become the `scrape_job` and `interval` labels.
 ///
+/// Pass it to [`TargetRouter::with_metrics`](crate::scrape::TargetRouter::with_metrics) too to
+/// count target build failures in `prometheus_target_sync_failed_total`.
+///
 /// Register it once per registry: registering twice exposes every family twice.
+///
+/// Series stay registered after the manager that wrote them is dropped. When a config reload
+/// drops a scrape job, call [`ScrapeMetrics::remove_job`] for it.
 #[cfg(feature = "metrics")]
 #[derive(Clone, Debug)]
 pub struct ScrapeMetrics {
@@ -80,6 +86,7 @@ pub struct ScrapeMetrics {
     interval_length: Family<IntervalLabels, Histogram>,
     scrape_duration: Histogram,
     missed_ticks: Family<JobLabels, Counter>,
+    sync_failed: Family<JobLabels, Counter>,
 }
 
 #[cfg(feature = "metrics")]
@@ -139,6 +146,12 @@ impl ScrapeMetrics {
             "Total number of scrape interval ticks skipped because a scrape cycle or the previous scrape of the same target was still running. Specific to scrape.rs",
             missed_ticks.clone(),
         );
+        let sync_failed = Family::default();
+        registry.register(
+            "prometheus_target_sync_failed",
+            "Total number of target sync failures",
+            sync_failed.clone(),
+        );
         Self {
             pool_sync,
             pool_targets,
@@ -147,7 +160,35 @@ impl ScrapeMetrics {
             interval_length,
             scrape_duration,
             missed_ticks,
+            sync_failed,
         }
+    }
+
+    /// Deletes the series labeled with scrape job `job_name`, like Prometheus
+    /// [`scrapePool.stop`](https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/scrape.go#L302-L310)
+    /// does for a job a reload dropped.
+    ///
+    /// Call it only for a job that no running [`ScrapeManager`](crate::scrape::ScrapeManager)
+    /// or [`TargetRouter`](crate::scrape::TargetRouter) records: they resolve their series when
+    /// the metrics are attached, so they would keep writing to series that are no longer
+    /// exposed. The `interval` labeled histogram and the unlabeled metrics are shared by every
+    /// job and stay, as in Prometheus.
+    pub fn remove_job(&self, job_name: &str) {
+        let job = JobLabels {
+            scrape_job: job_name.to_owned(),
+        };
+        self.pool_sync.remove(&job);
+        self.pool_targets.remove(&job);
+        self.sync_length.remove(&job);
+        self.missed_ticks.remove(&job);
+        self.sync_failed.remove(&job);
+    }
+
+    /// Resolves the `prometheus_target_sync_failed_total` series of `job_name`.
+    pub(crate) fn sync_failed(&self, job_name: &str) -> Counter {
+        self.sync_failed.get_or_create_owned(&JobLabels {
+            scrape_job: job_name.to_owned(),
+        })
     }
 }
 
@@ -206,6 +247,11 @@ impl ScrapeRecorder {
         {
             false
         }
+    }
+
+    /// Reads the clock when metrics are recorded, so the uninstrumented path reads none.
+    pub(crate) fn start_timer(&self) -> Option<std::time::Instant> {
+        self.enabled().then(std::time::Instant::now)
     }
 
     /// Records one target set sync, matching the end of Go `scrapePool.Sync`.

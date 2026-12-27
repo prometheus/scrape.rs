@@ -77,7 +77,7 @@ pub trait Discoverer {
     /// and is read only with the `metrics` feature.
     ///
     /// Defaults to `unknown`, so implementations that do not record metrics need not name one.
-    fn mechanism(&self) -> &'static str {
+    fn mechanism(&self) -> &str {
         "unknown"
     }
 }

@@ -47,6 +47,11 @@ let mut registry = prometheus_client::registry::Registry::default();
 let scrape_metrics = ScrapeMetrics::register(&mut registry);
 let sd_metrics = DiscoveryMetrics::register(&mut registry);
 
-let scrape = ScrapeManager::with_reqwest(config)?.with_metrics(&scrape_metrics);
+let scraper = Scraper::from_config(&config)?.with_metrics(&scrape_metrics, &sd_metrics);
+// Or attach them piece by piece:
+let scrape = ScrapeManager::with_reqwest(scrape_config)?.with_metrics(&scrape_metrics);
+let router = TargetRouter::new().with_metrics(&scrape_metrics);
 let discovery = DiscoveryManager::new().with_metrics(&sd_metrics, "scrape");
 ```
+
+Series stay registered after their manager is dropped. When a config reload drops a job, call `ScrapeMetrics::remove_job` and `DiscoveryMetrics::remove_config` for it.

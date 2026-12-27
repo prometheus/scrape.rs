@@ -1427,7 +1427,7 @@ impl Discoverer for KubernetesPodDiscovery {
         Box::pin(KubernetesPodDiscovery::refresh(self))
     }
 
-    fn mechanism(&self) -> &'static str {
+    fn mechanism(&self) -> &str {
         "kubernetes"
     }
 }

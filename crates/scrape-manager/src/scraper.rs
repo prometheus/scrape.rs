@@ -23,6 +23,8 @@ use futures_util::future::{join_all, select};
 use tokio::sync::mpsc;
 
 use crate::config::{Config, ScrapeConfig as YamlScrapeConfig};
+#[cfg(feature = "metrics")]
+use crate::discovery::DiscoveryMetrics;
 use crate::discovery::{Discoverer, resolve_static_configs};
 use crate::discovery::{
     DiscoveryConfigs, DiscoveryError, DiscoveryManager, DnsDiscovery, DnsSdConfig,
@@ -32,6 +34,8 @@ use crate::discovery::{
 use crate::http_config::{HttpClientConfig, HttpConfigError};
 #[cfg(feature = "arrow")]
 use crate::scrape::ArrowScrapeSink;
+#[cfg(feature = "metrics")]
+use crate::scrape::ScrapeMetrics;
 use crate::scrape::{
     RawScrapeSink, ReqwestFetcher, ScrapeCommand, ScrapeControl, ScrapeError, ScrapeManager,
     TargetObserver, TargetRouter,
@@ -301,6 +305,24 @@ impl<O> Scraper<O> {
         }
     }
 
+    /// Records the metrics of discovery, under the manager name `scrape` as in Prometheus, of
+    /// the target router, and of every scrape job.
+    #[cfg(feature = "metrics")]
+    #[must_use]
+    pub fn with_metrics(self, scrape: &ScrapeMetrics, discovery: &DiscoveryMetrics) -> Self {
+        Self {
+            discovery: self.discovery.with_metrics(discovery, "scrape"),
+            router: self.router.with_metrics(scrape),
+            managers: self
+                .managers
+                .into_iter()
+                .map(|manager| manager.with_metrics(scrape))
+                .collect(),
+            receivers: self.receivers,
+            shutdown: self.shutdown,
+        }
+    }
+
     /// Returns a handle that stops the running [`Scraper`].
     #[must_use]
     pub fn shutdown_handle(&self) -> ShutdownHandle {
@@ -381,6 +403,12 @@ impl Discoverer for StaticDiscovery {
     fn refresh(&mut self) -> RefreshFuture<'_> {
         let groups = self.0.take().unwrap_or_default();
         Box::pin(async move { Ok(groups) })
+    }
+
+    /// Go's `staticDiscoverer` is not a refresh discoverer and records no refresh metrics; it
+    /// is polled once here, so it records one pass under this name.
+    fn mechanism(&self) -> &str {
+        "static"
     }
 }
 
@@ -637,6 +665,11 @@ fn check_supported(job: &str, sd: &DiscoveryConfigs) -> Result<(), ScraperBuildE
 mod tests {
     use super::*;
     use crate::config::load;
+
+    #[test]
+    fn static_discovery_is_named_static() {
+        assert_eq!(StaticDiscovery(None).mechanism(), "static");
+    }
 
     fn scrape_configs(yaml: &str) -> Vec<YamlScrapeConfig> {
         load(yaml, false)

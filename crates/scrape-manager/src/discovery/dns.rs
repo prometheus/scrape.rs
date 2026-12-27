@@ -525,7 +525,7 @@ impl Discoverer for DnsDiscovery {
         Box::pin(DnsDiscovery::refresh(self))
     }
 
-    fn mechanism(&self) -> &'static str {
+    fn mechanism(&self) -> &str {
         "dns"
     }
 }

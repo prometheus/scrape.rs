@@ -19,7 +19,11 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 #[cfg(feature = "metrics")]
+use std::collections::BTreeSet;
+#[cfg(feature = "metrics")]
 use std::sync::atomic::AtomicU64;
+#[cfg(feature = "metrics")]
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 #[cfg(feature = "metrics")]
 use prometheus_client::encoding::EncodeLabelSet;
@@ -74,6 +78,9 @@ struct MechanismLabels {
 /// its own `name` label value, `scrape` or `notify` in Prometheus.
 ///
 /// Register it once per registry: registering twice exposes every family twice.
+///
+/// Series stay registered after the manager that wrote them is dropped. When a config reload
+/// drops a scrape job, call [`DiscoveryMetrics::remove_config`] for it.
 #[cfg(feature = "metrics")]
 #[derive(Clone, Debug)]
 pub struct DiscoveryMetrics {
@@ -84,6 +91,9 @@ pub struct DiscoveryMetrics {
     last_update: Family<ConfigNameLabels, Gauge<f64, AtomicU64>>,
     refresh_failures: Family<MechanismConfigLabels, Counter>,
     refresh_duration: Family<MechanismLabels, Histogram>,
+    /// Every `mechanism` label value recorded so far, so [`DiscoveryMetrics::remove_config`] can
+    /// find the refresh failure series of a job without being told its mechanism.
+    mechanisms: Arc<Mutex<BTreeSet<String>>>,
 }
 
 #[cfg(feature = "metrics")]
@@ -142,6 +152,35 @@ impl DiscoveryMetrics {
             last_update,
             refresh_failures,
             refresh_duration,
+            mechanisms: Arc::default(),
+        }
+    }
+
+    /// Deletes the series of scrape job `config` in the manager called `name`, and its refresh
+    /// failure series for every mechanism, like the `DeleteLabelValues` calls of Prometheus
+    /// [`Manager.ApplyConfig`](https://github.com/prometheus/prometheus/blob/v0.315.1/discovery/manager.go#L262-L298)
+    /// for a job a reload dropped.
+    ///
+    /// Call it only for a job that no running [`DiscoveryManager`](super::DiscoveryManager)
+    /// feeds: a manager resolves its series when its run starts, so it would keep writing to
+    /// series that are no longer exposed. The refresh duration histogram is labeled by mechanism
+    /// only, as in Prometheus, and stays.
+    pub fn remove_config(&self, name: &str, config: &str) {
+        let labels = ConfigNameLabels {
+            config: config.to_owned(),
+            name: name.to_owned(),
+        };
+        self.discovered_targets.remove(&labels);
+        self.last_update.remove(&labels);
+        let mechanisms = self
+            .mechanisms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for mechanism in mechanisms.iter() {
+            self.refresh_failures.remove(&MechanismConfigLabels {
+                mechanism: mechanism.clone(),
+                config: config.to_owned(),
+            });
         }
     }
 }
@@ -153,16 +192,27 @@ struct ProviderMetrics {
     duration: Histogram,
 }
 
+/// Handles of one scrape job, in the order `all_groups` lists the jobs.
+#[cfg(feature = "metrics")]
+#[derive(Debug)]
+struct JobMetrics {
+    discovered_targets: Gauge,
+    /// Created on the first send, so a job is not exposed with a zero timestamp before it, as in
+    /// Prometheus.
+    last_update: OnceLock<Gauge<f64, AtomicU64>>,
+    labels: ConfigNameLabels,
+}
+
 /// Handles resolved for one [`DiscoveryManager::run`](super::DiscoveryManager::run).
 #[cfg(feature = "metrics")]
 #[derive(Debug)]
 struct RunMetrics {
-    metrics: DiscoveryMetrics,
-    name: String,
+    last_update: Family<ConfigNameLabels, Gauge<f64, AtomicU64>>,
     received_updates: Counter,
     delayed_updates: Counter,
     sent_updates: Counter,
     providers: Vec<ProviderMetrics>,
+    jobs: Vec<JobMetrics>,
 }
 
 /// Records discovery metrics for one [`DiscoveryManager::run`](super::DiscoveryManager::run).
@@ -176,9 +226,13 @@ pub(crate) struct DiscoveryRecorder {
 }
 
 impl DiscoveryRecorder {
-    /// Resolves the handles of the manager called `name`, plus one set of refresh handles per
+    /// Resolves the handles of the manager called `name`, one set of refresh handles per
     /// provider, in `providers` order, from each provider's mechanism and the first scrape job it
-    /// feeds.
+    /// feeds, and one set per scrape job in `jobs`.
+    ///
+    /// Resolving a job's `prometheus_sd_discovered_targets` series exposes a new job at `0` before
+    /// its first send, like Go `ApplyConfig` does for a new job, and keeps the value of a job an
+    /// earlier manager already reported.
     ///
     /// Prometheus labels refresh failures with the `SetName` of the one scrape job a deduplicated
     /// provider was created for; a provider here feeds a set of jobs, so the first job name in
@@ -186,35 +240,61 @@ impl DiscoveryRecorder {
     #[cfg(feature = "metrics")]
     pub(crate) fn new<'a>(
         metrics: Option<&(DiscoveryMetrics, String)>,
-        providers: impl Iterator<Item = (&'static str, &'a str)>,
+        providers: impl Iterator<Item = (&'a str, &'a str)>,
+        jobs: impl Iterator<Item = &'a str>,
     ) -> Self {
         let Some((metrics, name)) = metrics else {
             return Self::default();
         };
+        let mut mechanisms = metrics
+            .mechanisms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let providers = providers
-            .map(|(mechanism, config)| ProviderMetrics {
-                failures: metrics
-                    .refresh_failures
-                    .get_or_create_owned(&MechanismConfigLabels {
-                        mechanism: mechanism.to_owned(),
-                        config: config.to_owned(),
-                    }),
-                duration: metrics
-                    .refresh_duration
-                    .get_or_create_owned(&MechanismLabels {
-                        mechanism: mechanism.to_owned(),
-                    }),
+            .map(|(mechanism, config)| {
+                if !mechanisms.contains(mechanism) {
+                    mechanisms.insert(mechanism.to_owned());
+                }
+                ProviderMetrics {
+                    failures: metrics.refresh_failures.get_or_create_owned(
+                        &MechanismConfigLabels {
+                            mechanism: mechanism.to_owned(),
+                            config: config.to_owned(),
+                        },
+                    ),
+                    duration: metrics
+                        .refresh_duration
+                        .get_or_create_owned(&MechanismLabels {
+                            mechanism: mechanism.to_owned(),
+                        }),
+                }
+            })
+            .collect();
+        drop(mechanisms);
+        let jobs = jobs
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|job| {
+                let labels = ConfigNameLabels {
+                    config: job.to_owned(),
+                    name: name.clone(),
+                };
+                JobMetrics {
+                    discovered_targets: metrics.discovered_targets.get_or_create_owned(&labels),
+                    last_update: OnceLock::new(),
+                    labels,
+                }
             })
             .collect();
         let labels = NameLabels { name: name.clone() };
         Self {
             inner: Some(RunMetrics {
+                last_update: metrics.last_update.clone(),
                 received_updates: metrics.received_updates.get_or_create_owned(&labels),
                 delayed_updates: metrics.delayed_updates.get_or_create_owned(&labels),
                 sent_updates: metrics.sent_updates.get_or_create_owned(&labels),
-                metrics: metrics.clone(),
-                name: name.clone(),
                 providers,
+                jobs,
             }),
         }
     }
@@ -238,6 +318,9 @@ impl DiscoveryRecorder {
 
     /// Records a target set handed to the sink, matching `Manager.sender` and the per-job target
     /// counts `Manager.allGroups` sets.
+    ///
+    /// `merged` lists exactly the jobs passed to [`DiscoveryRecorder::new`], in sorted order, as
+    /// `all_groups` builds it.
     pub(crate) fn sent(&self, merged: &BTreeMap<String, Vec<&TargetGroup>>) {
         #[cfg(feature = "metrics")]
         if let Some(m) = &self.inner {
@@ -245,17 +328,17 @@ impl DiscoveryRecorder {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0.0, |d| d.as_secs_f64());
-            for (job, groups) in merged {
-                let labels = ConfigNameLabels {
-                    config: job.clone(),
-                    name: m.name.clone(),
-                };
+            debug_assert_eq!(merged.len(), m.jobs.len());
+            for ((job, groups), handles) in merged.iter().zip(&m.jobs) {
+                debug_assert_eq!(*job, handles.labels.config);
                 let targets: usize = groups.iter().map(|g| g.targets.len()).sum();
-                m.metrics
+                handles
                     .discovered_targets
-                    .get_or_create(&labels)
                     .set(i64::try_from(targets).unwrap_or(i64::MAX));
-                m.metrics.last_update.get_or_create(&labels).set(now);
+                handles
+                    .last_update
+                    .get_or_init(|| m.last_update.get_or_create_owned(&handles.labels))
+                    .set(now);
             }
         }
         #[cfg(not(feature = "metrics"))]

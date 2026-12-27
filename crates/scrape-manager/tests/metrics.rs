@@ -11,7 +11,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Integration tests for the `metrics` feature: `ScrapeMetrics`, `DiscoveryMetrics`, and
+//! Integration tests for the `metrics` feature: `ScrapeMetrics` and `DiscoveryMetrics`
 //! registered on a `prometheus-client` registry.
 
 #![cfg(feature = "metrics")]
@@ -20,7 +20,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use prometheus_client::encoding::{prometheus_protobuf, prometheus_text, text};
 use prometheus_client::registry::Registry;
@@ -29,9 +29,11 @@ use prometheus_scrape_manager::discovery::{
     ADDRESS_LABEL, Discoverer, DiscoveryError, DiscoveryManager, DiscoveryMetrics, DiscoverySink,
     RefreshFuture, TargetGroup,
 };
+use prometheus_scrape_manager::relabel::TargetPopulateConfig;
 use prometheus_scrape_manager::scrape::{
-    BodyBufferPool, FetchedScrape, RawScrapeSink, SchedulingMode, ScrapeConfig, ScrapeError,
-    ScrapeManager, ScrapeMetrics, ScrapeTarget, SequentialSchedule, TargetFetcher,
+    BodyBufferPool, FetchedScrape, RawScrapeSink, SchedulingMode, ScrapeConfig, ScrapeControl,
+    ScrapeError, ScrapeManager, ScrapeMetrics, ScrapeTarget, SequentialSchedule, TargetFetcher,
+    TargetRouter,
 };
 
 /// Answers every target immediately, failing those whose host is `big` with
@@ -57,6 +59,20 @@ impl TargetFetcher for InstantFetcher {
             fetch_duration: Duration::ZERO,
             wire_bytes: payload.len(),
         })
+    }
+}
+
+/// Answers like [`InstantFetcher`] after sleeping for the given duration.
+struct SlowFetcher(Duration);
+
+impl TargetFetcher for SlowFetcher {
+    async fn fetch(
+        &self,
+        target: &ScrapeTarget,
+        pool: &BodyBufferPool,
+    ) -> Result<FetchedScrape, ScrapeError> {
+        tokio::time::sleep(self.0).await;
+        InstantFetcher.fetch(target, pool).await
     }
 }
 
@@ -98,6 +114,13 @@ fn exposition(registry: &Registry) -> String {
     out
 }
 
+/// Whether any sample line of `exposition` contains `needle`.
+fn has_sample(exposition: &str, needle: &str) -> bool {
+    exposition
+        .lines()
+        .any(|line| !line.starts_with('#') && line.contains(needle))
+}
+
 /// Returns the value of the one sample whose line starts with `series`, followed by a space.
 fn sample(exposition: &str, series: &str) -> f64 {
     let mut values = exposition.lines().filter_map(|line| {
@@ -119,13 +142,24 @@ async fn run_scrapes(
     updates: Vec<(Duration, Vec<ScrapeTarget>)>,
     stop_at: Duration,
 ) -> (Registry, CountingSink) {
+    run_scrapes_with(InstantFetcher, scheduling, initial, updates, stop_at).await
+}
+
+/// Like [`run_scrapes`], fetching with `fetcher`.
+async fn run_scrapes_with<F: TargetFetcher>(
+    fetcher: F,
+    scheduling: SchedulingMode,
+    initial: Vec<ScrapeTarget>,
+    updates: Vec<(Duration, Vec<ScrapeTarget>)>,
+    stop_at: Duration,
+) -> (Registry, CountingSink) {
     let mut registry = Registry::default();
     let metrics = ScrapeMetrics::register(&mut registry);
     let config = ScrapeConfig::new("node")
         .with_scrape_interval(Duration::from_secs(10))
         .with_scrape_timeout(Duration::from_secs(5))
         .with_scheduling(scheduling);
-    let manager = ScrapeManager::new(config, InstantFetcher)
+    let manager = ScrapeManager::new(config, fetcher)
         .expect("manager")
         .with_metrics(&metrics);
     let (ctrl, ctrl_rx) = ScrapeManager::control_channel();
@@ -315,6 +349,188 @@ async fn cycle_tick_counts_a_duplicated_target_once() {
     );
 }
 
+fn cycle_tick() -> SchedulingMode {
+    SchedulingMode::Sequential {
+        schedule: SequentialSchedule::CycleTick,
+    }
+}
+
+const INTERVAL_COUNT: &str =
+    r#"prometheus_target_interval_length_histogram_seconds_count{interval="10s"}"#;
+const INTERVAL_SUM: &str =
+    r#"prometheus_target_interval_length_histogram_seconds_sum{interval="10s"}"#;
+
+#[tokio::test(start_paused = true)]
+async fn cycle_tick_forgets_a_target_removed_mid_pass_once_the_pass_ends() {
+    // Scrapes take 1s. `b` is removed at 0.5s, while the first pass scrapes `a`, but that pass
+    // still scrapes `b` at 1s. `b` is added back at 25s, so its scrape at 31s is a first scrape
+    // rather than the end of a 30s interval: only `a` has intervals, at 10s, 20s, and 30s.
+    let (registry, sink) = run_scrapes_with(
+        SlowFetcher(Duration::from_secs(1)),
+        cycle_tick(),
+        vec![target("a"), target("b")],
+        vec![
+            (Duration::from_millis(500), vec![target("a")]),
+            (Duration::from_secs(25), vec![target("a"), target("b")]),
+        ],
+        Duration::from_secs(35),
+    )
+    .await;
+    let out = exposition(&registry);
+    assert_eq!(sink.scrapes.get(), 6);
+    assert_eq!(sample(&out, INTERVAL_COUNT), 3.0);
+    assert_eq!(sample(&out, INTERVAL_SUM), 30.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cycle_tick_records_the_interval_of_a_target_removed_mid_pass() {
+    // Scrapes take 1s. `b` is removed at 10.5s, while the second pass scrapes `a`, and that pass
+    // still scrapes `b` at 11s, 10s after its first scrape.
+    let (registry, sink) = run_scrapes_with(
+        SlowFetcher(Duration::from_secs(1)),
+        cycle_tick(),
+        vec![target("a"), target("b")],
+        vec![(Duration::from_millis(10_500), vec![target("a")])],
+        Duration::from_secs(15),
+    )
+    .await;
+    let out = exposition(&registry);
+    assert_eq!(sink.scrapes.get(), 4);
+    assert_eq!(sample(&out, INTERVAL_COUNT), 2.0);
+    assert_eq!(sample(&out, INTERVAL_SUM), 20.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn remove_job_deletes_only_that_jobs_series() {
+    let mut registry = Registry::default();
+    let metrics = ScrapeMetrics::register(&mut registry);
+    let (control, _rx) = ScrapeControl::channel();
+    let mut router = TargetRouter::new().with_metrics(&metrics);
+    for job in ["kept", "removed"] {
+        let manager = ScrapeManager::new(ScrapeConfig::new(job), InstantFetcher)
+            .expect("manager")
+            .with_metrics(&metrics);
+        let (ctrl, ctrl_rx) = ScrapeManager::control_channel();
+        assert!(ctrl.shutdown());
+        manager
+            .run_raw(vec![target("a")], ctrl_rx, &CountingSink::new())
+            .await;
+        router.add_job(
+            TargetPopulateConfig {
+                job_name: job.to_owned(),
+                ..TargetPopulateConfig::default()
+            },
+            Vec::new(),
+            control.clone(),
+        );
+    }
+    let before = exposition(&registry);
+    for family in [
+        "prometheus_target_scrape_pool_sync_total",
+        "prometheus_target_scrape_pool_targets",
+        "prometheus_target_sync_length_histogram_seconds_count",
+        "prometheus_target_scrape_pool_missed_ticks_total",
+        "prometheus_target_sync_failed_total",
+    ] {
+        for job in ["kept", "removed"] {
+            assert!(
+                has_sample(&before, &format!(r#"{family}{{scrape_job="{job}"}}"#)),
+                "{family} {job} in\n{before}"
+            );
+        }
+    }
+
+    metrics.remove_job("removed");
+    let out = exposition(&registry);
+    assert!(!has_sample(&out, r#"scrape_job="removed""#), "{out}");
+    assert_eq!(
+        sample(
+            &out,
+            r#"prometheus_target_scrape_pool_targets{scrape_job="kept"}"#
+        ),
+        1.0
+    );
+    assert!(has_sample(
+        &out,
+        r#"prometheus_target_sync_failed_total{scrape_job="kept"}"#
+    ));
+}
+
+/// A target without `__address__` fails to build. The router counts it for its job whether its
+/// metrics were attached before or after the job was added.
+#[tokio::test]
+async fn target_router_counts_targets_it_cannot_build() {
+    let mut registry = Registry::default();
+    let metrics = ScrapeMetrics::register(&mut registry);
+    let populate = |job: &str| TargetPopulateConfig {
+        job_name: job.to_owned(),
+        ..TargetPopulateConfig::default()
+    };
+    let (control, _rx) = ScrapeControl::channel();
+    let mut router = TargetRouter::new();
+    router.add_job(populate("before"), Vec::new(), control.clone());
+    let mut router = router.with_metrics(&metrics);
+    router.add_job(populate("after"), Vec::new(), control.clone());
+    router.add_job(populate("absent"), Vec::new(), control);
+
+    let mut bad = group("static/0", &["a:9100"]);
+    bad.targets.push(BTreeMap::new());
+    bad.targets.push(BTreeMap::new());
+    let good = group("static/1", &["b:9100"]);
+    let sets = BTreeMap::from([
+        ("before".to_owned(), vec![&bad, &good]),
+        ("after".to_owned(), vec![&good, &bad]),
+    ]);
+    assert!(router.on_targets(&sets).await.is_continue());
+    assert!(router.on_targets(&sets).await.is_continue());
+
+    let out = exposition(&registry);
+    let failed = |job: &str| {
+        sample(
+            &out,
+            &format!(r#"prometheus_target_sync_failed_total{{scrape_job="{job}"}}"#),
+        )
+    };
+    assert_eq!(failed("before"), 4.0);
+    assert_eq!(failed("after"), 4.0);
+    // Like Go, a job that never syncs keeps its series at zero.
+    assert_eq!(failed("absent"), 0.0);
+}
+
+/// `Scraper::with_metrics` attaches the scrape metrics to every job and to its router.
+#[tokio::test]
+async fn scraper_with_metrics_records_every_job() {
+    let config = prometheus_scrape_manager::config::load(
+        "scrape_configs:\n- job_name: a\n- job_name: b\n  scrape_interval: 15s\n",
+        false,
+    )
+    .expect("config");
+    let mut registry = Registry::default();
+    let scrape_metrics = ScrapeMetrics::register(&mut registry);
+    let discovery_metrics = DiscoveryMetrics::register(&mut registry);
+    let _scraper = prometheus_scrape_manager::Scraper::from_config(&config)
+        .expect("scraper")
+        .with_metrics(&scrape_metrics, &discovery_metrics);
+    let out = exposition(&registry);
+    for job in ["a", "b"] {
+        for family in [
+            "prometheus_target_scrape_pool_sync_total",
+            "prometheus_target_sync_failed_total",
+        ] {
+            assert_eq!(
+                sample(&out, &format!(r#"{family}{{scrape_job="{job}"}}"#)),
+                0.0
+            );
+        }
+    }
+    for interval in ["1m0s", "15s"] {
+        assert!(
+            has_sample(&out, &format!(r#"interval="{interval}""#)),
+            "{interval} in\n{out}"
+        );
+    }
+}
+
 /// A sink that stops the manager from `on_batch` still gets its scrape observed.
 #[cfg(feature = "arrow")]
 #[tokio::test]
@@ -354,17 +570,6 @@ async fn arrow_scrape_stopped_by_the_sink_is_observed() {
 /// ticks its first scrape runs through in every scheduling mode.
 #[tokio::test(start_paused = true)]
 async fn overrunning_scrapes_count_missed_ticks() {
-    struct SlowFetcher;
-    impl TargetFetcher for SlowFetcher {
-        async fn fetch(
-            &self,
-            target: &ScrapeTarget,
-            pool: &BodyBufferPool,
-        ) -> Result<FetchedScrape, ScrapeError> {
-            tokio::time::sleep(Duration::from_secs(25)).await;
-            InstantFetcher.fetch(target, pool).await
-        }
-    }
     for scheduling in [
         SchedulingMode::sequential(),
         SchedulingMode::sequential_jittered(),
@@ -376,7 +581,7 @@ async fn overrunning_scrapes_count_missed_ticks() {
             .with_scrape_interval(Duration::from_secs(10))
             .with_scrape_timeout(Duration::from_secs(5))
             .with_scheduling(scheduling);
-        let manager = ScrapeManager::new(config, SlowFetcher)
+        let manager = ScrapeManager::new(config, SlowFetcher(Duration::from_secs(25)))
             .expect("manager")
             .with_metrics(&metrics);
         let (ctrl, ctrl_rx) = ScrapeManager::control_channel();
@@ -438,7 +643,7 @@ impl Discoverer for Scripted {
         })
     }
 
-    fn mechanism(&self) -> &'static str {
+    fn mechanism(&self) -> &str {
         self.mechanism
     }
 }
@@ -475,7 +680,7 @@ async fn discovery_records_prometheus_sd_metrics() {
     );
     manager.add_provider(
         "failing/0",
-        ["c-job"],
+        ["d-job", "c-job"],
         Duration::from_secs(1),
         Scripted::new("failing", vec![Err("boom".to_owned())]),
     );
@@ -495,14 +700,39 @@ async fn discovery_records_prometheus_sd_metrics() {
             ),
         )
     };
-    assert_eq!(refresh_failures("failing", "c-job"), 1.0);
     // The first job in sort order labels a provider feeding several jobs.
+    assert_eq!(refresh_failures("failing", "c-job"), 1.0);
     assert_eq!(refresh_failures("static", "a-job"), 0.0);
-    for mechanism in ["static", "failing"] {
-        let series = format!(
-            r#"prometheus_sd_refresh_duration_histogram_seconds_sum{{mechanism="{mechanism}"}}"#
+    for job in ["b-job", "d-job"] {
+        assert!(
+            !has_sample(
+                &out,
+                &format!(
+                    r#"prometheus_sd_refresh_failures_total{{mechanism="static",config="{job}"}}"#
+                )
+            ) && !has_sample(
+                &out,
+                &format!(
+                    r#"prometheus_sd_refresh_failures_total{{mechanism="failing",config="{job}"}}"#
+                )
+            ),
+            "{job} in\n{out}"
         );
-        assert_eq!(sample(&out, &series), 0.25);
+    }
+    for mechanism in ["static", "failing"] {
+        let series = |suffix: &str, extra: &str| {
+            sample(
+                &out,
+                &format!(
+                    r#"prometheus_sd_refresh_duration_histogram_seconds_{suffix}{{mechanism="{mechanism}"{extra}}}"#
+                ),
+            )
+        };
+        assert_eq!(series("sum", ""), 0.25);
+        assert_eq!(series("count", ""), 1.0);
+        assert_eq!(series("bucket", r#",le="0.1""#), 0.0);
+        assert_eq!(series("bucket", r#",le="1""#), 1.0);
+        assert_eq!(series("bucket", r#",le="+Inf""#), 1.0);
     }
 
     assert_eq!(
@@ -532,9 +762,205 @@ async fn discovery_records_prometheus_sd_metrics() {
     assert_eq!(discovered("a-job"), 2.0);
     assert_eq!(discovered("b-job"), 2.0);
     assert_eq!(discovered("c-job"), 0.0);
+    assert_eq!(discovered("d-job"), 0.0);
     let last_update =
         r#"prometheus_sd_last_update_timestamp_seconds{config="a-job",name="scrape"}"#;
-    assert!(sample(&out, last_update) > 1.7e9);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("after epoch")
+        .as_secs_f64();
+    let last_update = sample(&out, last_update);
+    assert!(last_update > 1.7e9 && last_update <= now, "{last_update}");
+
+    // The OpenMetrics text encoder accepts every discovery family.
+    let mut openmetrics = String::new();
+    text::encode(&mut openmetrics, &registry).expect("encode OpenMetrics text");
+    let families = prometheus_protobuf::encode(&registry).expect("encode protobuf");
+    let refresh = families
+        .iter()
+        .find(|f| f.name == "prometheus_sd_refresh_duration_histogram_seconds")
+        .expect("refresh duration family");
+    assert_eq!(refresh.metric.len(), 2);
+    for metric in &refresh.metric {
+        let histogram = metric.histogram.as_ref().expect("histogram");
+        assert_eq!(histogram.schema, 3);
+        assert_eq!(histogram.sample_count, 1);
+    }
+}
+
+/// Snapshots `prometheus_sd_discovered_targets{config="job",name="scrape"}` on every call and
+/// stops after `stop_after` calls.
+struct Snapshots<'a> {
+    registry: &'a Registry,
+    seen: std::cell::RefCell<Vec<f64>>,
+    stop_after: usize,
+}
+
+impl DiscoverySink for Snapshots<'_> {
+    async fn on_targets(&self, _targets: &BTreeMap<String, Vec<&TargetGroup>>) -> ControlFlow<()> {
+        let out = exposition(self.registry);
+        let mut seen = self.seen.borrow_mut();
+        seen.push(sample(
+            &out,
+            r#"prometheus_sd_discovered_targets{config="job",name="scrape"}"#,
+        ));
+        if seen.len() >= self.stop_after {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn discovered_targets_sum_groups_and_drop_to_zero() {
+    let mut registry = Registry::default();
+    let metrics = DiscoveryMetrics::register(&mut registry);
+    let mut manager = DiscoveryManager::new().with_metrics(&metrics, "scrape");
+    manager.add_provider(
+        "dns/0",
+        ["job"],
+        Duration::from_secs(10),
+        Scripted::new(
+            "dns",
+            vec![
+                Ok(vec![group("g1", &["1", "2"]), group("g2", &["3"])]),
+                Ok(vec![group("g1", &[]), group("g2", &[])]),
+            ],
+        ),
+    );
+    manager.add_provider(
+        "static/0",
+        ["job"],
+        Duration::from_secs(10),
+        Scripted::new("static", vec![Ok(vec![group("g", &["4"])])]),
+    );
+    // Both providers' first passes land together; the second dns pass empties its groups.
+    let sink = Snapshots {
+        registry: &registry,
+        seen: std::cell::RefCell::new(Vec::new()),
+        stop_after: 2,
+    };
+    manager.run(&sink).await;
+    assert_eq!(*sink.seen.borrow(), [4.0, 1.0]);
+
+    let mut manager = DiscoveryManager::new().with_metrics(&metrics, "scrape");
+    manager.add_provider(
+        "dns/0",
+        ["job"],
+        Duration::from_secs(10),
+        Scripted::new(
+            "dns",
+            vec![
+                Ok(vec![group("g1", &["1", "2"]), group("g2", &["3"])]),
+                Ok(vec![group("g1", &[]), group("g2", &[])]),
+            ],
+        ),
+    );
+    let sink = Snapshots {
+        registry: &registry,
+        seen: std::cell::RefCell::new(Vec::new()),
+        stop_after: 2,
+    };
+    manager.run(&sink).await;
+    assert_eq!(*sink.seen.borrow(), [3.0, 0.0]);
+}
+
+/// Never sends: every pass fails.
+struct NeverSent;
+
+impl DiscoverySink for NeverSent {
+    async fn on_targets(&self, _targets: &BTreeMap<String, Vec<&TargetGroup>>) -> ControlFlow<()> {
+        panic!("no pass succeeded");
+    }
+}
+
+/// A job is exposed at zero from the start of a run, like Go `ApplyConfig` does for a new job,
+/// and a rebuilt manager keeps the count an earlier one reported until it sends its own.
+/// `remove_config` deletes a dropped job's series.
+#[tokio::test(start_paused = true)]
+async fn discovery_series_start_at_zero_and_are_removed_on_request() {
+    let mut registry = Registry::default();
+    let metrics = DiscoveryMetrics::register(&mut registry);
+    let mut manager = DiscoveryManager::new().with_metrics(&metrics, "scrape");
+    for (provider, job) in [("dns/0", "kept"), ("dns/1", "removed")] {
+        manager.add_provider(
+            provider,
+            [job],
+            Duration::from_secs(1),
+            Scripted::new("dns", vec![Err("boom".to_owned())]),
+        );
+    }
+    let run = tokio::time::timeout(Duration::from_secs(5), manager.run(&NeverSent));
+    assert!(run.await.is_err(), "run returned without a send");
+    let out = exposition(&registry);
+    for job in ["kept", "removed"] {
+        assert_eq!(
+            sample(
+                &out,
+                &format!(r#"prometheus_sd_discovered_targets{{config="{job}",name="scrape"}}"#)
+            ),
+            0.0
+        );
+    }
+    assert!(
+        !has_sample(&out, "prometheus_sd_last_update_timestamp_seconds"),
+        "{out}"
+    );
+
+    assert!(has_sample(
+        &out,
+        r#"prometheus_sd_refresh_failures_total{mechanism="dns",config="removed"}"#
+    ));
+
+    let mut manager = DiscoveryManager::new().with_metrics(&metrics, "scrape");
+    for (provider, job) in [("dns/0", "kept"), ("dns/1", "removed")] {
+        manager.add_provider(
+            provider,
+            [job],
+            Duration::from_secs(1),
+            Scripted::new("dns", vec![Ok(vec![group("g", &["1", "2"])])]),
+        );
+    }
+    let sink = StopAfter {
+        calls: Cell::new(0),
+        stop_after: 1,
+        delay: Duration::ZERO,
+    };
+    manager.run(&sink).await;
+
+    // A reload drops `removed`. The rebuilt manager has not sent yet, so `kept` still shows the
+    // last count.
+    metrics.remove_config("scrape", "removed");
+    let mut manager = DiscoveryManager::new().with_metrics(&metrics, "scrape");
+    manager.add_provider(
+        "dns/0",
+        ["kept"],
+        Duration::from_secs(1),
+        Scripted::new("dns", vec![Err("boom".to_owned())]),
+    );
+    let run = tokio::time::timeout(Duration::from_secs(5), manager.run(&NeverSent));
+    assert!(run.await.is_err(), "run returned without a send");
+    let out = exposition(&registry);
+    assert!(!has_sample(&out, r#"config="removed""#), "{out}");
+    assert_eq!(
+        sample(
+            &out,
+            r#"prometheus_sd_discovered_targets{config="kept",name="scrape"}"#
+        ),
+        2.0
+    );
+    assert!(has_sample(
+        &out,
+        r#"prometheus_sd_last_update_timestamp_seconds{config="kept",name="scrape"}"#
+    ));
+    assert_eq!(
+        sample(
+            &out,
+            r#"prometheus_sd_refresh_failures_total{mechanism="dns",config="kept"}"#
+        ),
+        2.0
+    );
 }
 
 #[tokio::test(start_paused = true)]
