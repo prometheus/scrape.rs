@@ -1257,7 +1257,7 @@ pub struct AlertmanagerConfig {
         skip_serializing_if = "Duration::is_zero"
     )]
     pub timeout: Duration,
-    /// Alertmanager API version (`v1` or `v2`, defaults to `v2`).
+    /// Alertmanager API version. Only `v2`, the default, is supported.
     #[serde(
         default = "default_api_version_v2",
         skip_serializing_if = "String::is_empty",
@@ -1314,13 +1314,11 @@ impl AlertmanagerConfig {
 
     /// Validates [`AlertmanagerConfig`].
     pub fn validate(&mut self, scheme: ValidationScheme) -> Result<(), String> {
-        match self.api_version.as_str() {
-            "v1" | "v2" => {}
-            other => {
-                return Err(format!(
-                    "unknown Alertmanager API version '{other}', supported: [v1 v2]"
-                ));
-            }
+        if self.api_version != "v2" {
+            return Err(format!(
+                "expected Alertmanager api version to be one of [v2] but got {}",
+                self.api_version
+            ));
         }
         if self.scheme.is_empty() {
             return Err("Alertmanager URL scheme cannot be empty".to_owned());
@@ -1618,6 +1616,9 @@ pub struct RemoteWriteConfig {
     /// Whether to round sample timestamps to milliseconds.
     #[serde(skip_serializing_if = "is_false")]
     pub round_digits_milliseconds: bool,
+    /// Whether to resolve the endpoint host on each connection and dial a random address.
+    #[serde(skip_serializing_if = "is_false")]
+    pub round_robin_dns: bool,
     /// Protobuf message type (`prometheus.WriteRequest` or `io.prometheus.write.v2.Request`).
     #[serde(
         default = "default_protobuf_message",
@@ -1625,6 +1626,9 @@ pub struct RemoteWriteConfig {
         deserialize_with = "deserialize_string_or_scalar"
     )]
     pub protobuf_message: String,
+    /// Whether to log remote write v2 requests that fail to send, at debug level.
+    #[serde(skip_serializing_if = "is_false")]
+    pub failed_request_logging: bool,
     /// Queue shard and batching configuration.
     pub queue_config: QueueConfig,
     /// Metric metadata sending configuration.
@@ -1661,7 +1665,9 @@ impl Default for RemoteWriteConfig {
             send_exemplars: false,
             send_native_histograms: false,
             round_digits_milliseconds: false,
+            round_robin_dns: false,
             protobuf_message: "prometheus.WriteRequest".to_owned(),
+            failed_request_logging: false,
             queue_config: QueueConfig::default(),
             metadata_config: MetadataConfig::default(),
             sigv4: None,
@@ -1681,7 +1687,9 @@ const REMOTE_WRITE_OWN_FIELDS: &[&str] = &[
     "send_exemplars",
     "send_native_histograms",
     "round_digits_milliseconds",
+    "round_robin_dns",
     "protobuf_message",
+    "failed_request_logging",
     "queue_config",
     "metadata_config",
     "sigv4",
@@ -1870,6 +1878,12 @@ pub struct RemoteReadConfig {
         skip_serializing_if = "Duration::is_zero"
     )]
     pub remote_timeout: Duration,
+    /// Maximum size in bytes of a protobuf frame in a chunked read response.
+    #[serde(
+        skip_serializing_if = "is_zero_u64",
+        deserialize_with = "deserialize_u64_or_float"
+    )]
+    pub chunked_read_limit: u64,
     /// Custom HTTP headers sent with remote read requests.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
@@ -1897,11 +1911,30 @@ fn default_timeout_1m() -> Duration {
     Duration::from_mins(1)
 }
 
+/// Deserializes a `u64` while also accepting floats such as `5e+7`, truncated like Go's
+/// `go.yaml.in/yaml/v2` does.
+fn deserialize_u64_or_float<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let n = serde_yaml::Number::deserialize(deserializer)?;
+    if let Some(v) = n.as_u64() {
+        return Ok(v);
+    }
+    match n.as_f64() {
+        Some(v) if n.is_f64() && v <= u64::MAX as f64 => Ok(v as u64),
+        _ => Err(de::Error::custom(format!(
+            "cannot unmarshal {n} into uint64"
+        ))),
+    }
+}
+
 impl Default for RemoteReadConfig {
     fn default() -> Self {
         Self {
             url: String::new(),
             remote_timeout: Duration::from_mins(1),
+            chunked_read_limit: 50_000_000,
             headers: BTreeMap::new(),
             read_recent: false,
             name: String::new(),
@@ -1915,6 +1948,7 @@ impl Default for RemoteReadConfig {
 const REMOTE_READ_OWN_FIELDS: &[&str] = &[
     "url",
     "remote_timeout",
+    "chunked_read_limit",
     "headers",
     "read_recent",
     "name",

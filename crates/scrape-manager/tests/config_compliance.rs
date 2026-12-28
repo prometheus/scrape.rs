@@ -516,16 +516,7 @@ fn test_prometheus_otlp_configs() {
         );
     }
 
-    // Also verify `config_with_deprecated_am_api_config.yml`, `scrape_config_files.bad.yml`,
-    // and `scrape_config_files_global_duplicate.bad.yml`.
-    let am_v1 = load_file(
-        config_dir.join("config_with_deprecated_am_api_config.yml"),
-        false,
-        false,
-    )
-    .expect("config_with_deprecated_am_api_config.yml");
-    assert_eq!(am_v1.alerting.alertmanagers[0].api_version, "v1");
-
+    // Also verify `scrape_config_files.bad.yml` and `scrape_config_files_global_duplicate.bad.yml`.
     let sc_bad = load_file(config_dir.join("scrape_config_files.bad.yml"), false, false)
         .expect_err("scrape_config_files.bad.yml");
     assert!(sc_bad.contains("scrape timeout greater than scrape interval"));
@@ -540,6 +531,110 @@ fn test_prometheus_otlp_configs() {
         .get_scrape_configs()
         .expect_err("expected duplicate scrape config error");
     assert!(sc_dup_err.contains("found multiple scrape configs with job name \"prometheus\""));
+}
+
+#[test]
+fn test_prometheus_alertmanager_api_version() {
+    let path = testdata_root().join("config/config_with_deprecated_am_api_config.yml");
+    let err = load_file(&path, false, false).expect_err("api_version: v1");
+    assert!(
+        err.ends_with("expected Alertmanager api version to be one of [v2] but got v1"),
+        "{err}"
+    );
+
+    for (api_version, expected) in [
+        ("", Ok("v2")),
+        ("api_version: v2", Ok("v2")),
+        ("api_version: V2", Err("V2")),
+        ("api_version: 2", Err("2")),
+        ("api_version: ''", Err("")),
+    ] {
+        let yaml =
+            format!("alerting:\n  alertmanagers:\n    - scheme: http\n      {api_version}\n");
+        let got = load(&yaml, false).map(|cfg| cfg.alerting.alertmanagers[0].api_version.clone());
+        let expected = expected.map(str::to_owned).map_err(|got| {
+            format!("expected Alertmanager api version to be one of [v2] but got {got}")
+        });
+        assert_eq!(got, expected, "{api_version:?}");
+    }
+}
+
+/// Includes the cases of Go's `TestRemoteWriteFailedRequestLogging`.
+#[test]
+fn test_prometheus_remote_write_bool_fields() {
+    let cfg = load(
+        "remote_write:
+  - url: http://remote1/api/v1/write
+    failed_request_logging: true
+  - url: http://remote2/api/v1/write
+    round_robin_dns: true
+",
+        false,
+    )
+    .expect("load remote_write");
+    let fields = |cfg: &Config| -> Vec<(bool, bool)> {
+        cfg.remote_write
+            .iter()
+            .map(|rw| (rw.failed_request_logging, rw.round_robin_dns))
+            .collect()
+    };
+    assert_eq!(fields(&cfg), [(true, false), (false, true)]);
+
+    let reloaded = load(&cfg.to_yaml().expect("serialize"), false).expect("reload");
+    assert_eq!(fields(&reloaded), fields(&cfg));
+
+    for field in ["round_robin_dns", "failed_request_logging"] {
+        for value in ["1", "abc", "'true'"] {
+            let yaml = format!("remote_write:\n  - url: http://x/\n    {field}: {value}\n");
+            assert!(load(&yaml, false).is_err(), "{field}: {value}");
+        }
+    }
+}
+
+#[test]
+fn test_prometheus_remote_read_chunked_read_limit() {
+    let load_limit = |line: &str| {
+        load(
+            &format!("remote_read:\n  - url: http://x/\n    {line}\n"),
+            false,
+        )
+        .map(|cfg| cfg.remote_read[0].chunked_read_limit)
+    };
+    assert_eq!(load_limit(""), Ok(50_000_000));
+    // Results of Go's `config.Load` for the same values.
+    for (value, expected) in [
+        ("0", 0),
+        ("100", 100),
+        ("18446744073709551615", u64::MAX),
+        ("5e+7", 50_000_000),
+        ("1.5", 1),
+        ("-0.5", 0),
+        ("1e19", 10_000_000_000_000_000_000),
+    ] {
+        assert_eq!(
+            load_limit(&format!("chunked_read_limit: {value}")),
+            Ok(expected),
+            "{value}"
+        );
+    }
+    // Go also accepts this value, which rounds to 2^64, but what it converts to depends on the
+    // platform.
+    assert_eq!(
+        load_limit("chunked_read_limit: 18446744073709551615.0"),
+        Ok(u64::MAX)
+    );
+    for value in ["-1", "1e30", ".inf", ".nan", "'100'", "abc", "50MB", "true"] {
+        let res = load_limit(&format!("chunked_read_limit: {value}"));
+        assert!(res.is_err(), "{value}: got {res:?}");
+    }
+
+    let cfg = load(
+        "remote_read:\n  - url: http://x/\n    chunked_read_limit: 7\n",
+        false,
+    )
+    .expect("load remote_read");
+    let reloaded = load(&cfg.to_yaml().expect("serialize"), false).expect("reload");
+    assert_eq!(reloaded.remote_read[0].chunked_read_limit, 7);
 }
 
 #[test]
