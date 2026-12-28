@@ -33,8 +33,7 @@ fn requires_installed_crypto_provider_without_default_feature() {
         "expected build_client() to panic when rustls-aws-lc-rs is disabled and no provider is installed"
     );
 
-    // `Scraper` builds its HTTP client only for the first job, so a config without jobs needs no
-    // provider.
+    // `Scraper` builds one HTTP client per job, so a config without jobs needs no provider.
     let no_jobs = load("", false).expect("valid config");
     assert!(Scraper::from_config(&no_jobs).is_ok());
     let one_job = load("scrape_configs: [{job_name: j}]\n", false).expect("valid config");

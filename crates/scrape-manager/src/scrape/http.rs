@@ -42,7 +42,7 @@ pub enum ScrapeError {
     /// Transport or request construction failure from `reqwest` (with any URL password stripped).
     #[error("HTTP scrape request failed: {0}")]
     Http(#[source] reqwest::Error),
-    /// Reading a credentials or header file referenced by the HTTP client config failed.
+    /// Reading a credentials, header, or TLS file referenced by the HTTP client config failed.
     #[error("failed to read HTTP client config file: {0}")]
     Io(#[source] io::Error),
     /// Target returned a non-200 HTTP status code.
@@ -249,7 +249,10 @@ impl ReqwestFetcher {
         config.validate()?;
         // `build_client` disables automatic response decompression, keeping `wire_bytes` and
         // `max_body_bytes` enforcement exact.
-        let client = config.http_client_config.build_client()?;
+        let client = config
+            .http_client_config
+            .build_client()
+            .map_err(client_build_error)?;
         Self::with_client(client, config)
     }
 
@@ -479,6 +482,21 @@ impl TargetFetcher for ReqwestFetcher {
             wire_bytes,
         })
     }
+}
+
+/// Reports a client that could not be built as a configuration error, because no request was made.
+/// `reqwest` only displays "builder error", so the message includes the causes.
+fn client_build_error(err: HttpConfigError) -> ScrapeError {
+    let HttpConfigError::Http(err) = err else {
+        return ScrapeError::from(err);
+    };
+    let mut msg = format!("building the HTTP client: {err}");
+    let mut source = std::error::Error::source(&err);
+    while let Some(cause) = source {
+        msg.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    ScrapeError::InvalidConfig(msg)
 }
 
 fn map_reqwest_error(err: reqwest::Error, timeout: Duration) -> ScrapeError {

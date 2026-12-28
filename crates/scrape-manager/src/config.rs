@@ -1096,7 +1096,7 @@ impl ScrapeConfig {
     /// runtime does not support, because classic histograms are always converted to NHCB.
     ///
     /// Settings that the runtime config has no field for yet, such as the sample and label limits
-    /// or relabeling, are not reported. An empty list does not mean that the conversion preserves
+    /// or `metric_relabel_configs`, are not reported. An empty list does not mean that the conversion preserves
     /// every configured behavior.
     #[must_use]
     pub fn runtime_config_warnings(&self) -> Vec<RuntimeConfigWarning> {
@@ -1150,8 +1150,10 @@ impl ScrapeConfig {
     /// Only settings that the runtime config applies are carried over: the intervals, compression,
     /// `body_size_limit`, `track_timestamps_staleness`, the HTTP client config, the escaping scheme,
     /// and whether `scrape_protocols` include OpenMetrics. Everything else, such as the sample and
-    /// label limits, `honor_labels`, `honor_timestamps`, and relabeling, is not carried over until
-    /// it is enforced. [`Self::runtime_config_warnings`] reports only the classic histogram
+    /// label limits, `honor_labels`, `honor_timestamps`, and `metric_relabel_configs`, is not
+    /// carried over until it is enforced. `relabel_configs` has no place here, because
+    /// [`crate::scrape::TargetRouter`] and [`crate::scrape::targets_from_group`] apply it to
+    /// discovered targets. [`Self::runtime_config_warnings`] reports only the classic histogram
     /// options.
     pub fn to_runtime_scrape_config(&self) -> crate::scrape::ScrapeConfig {
         let mut cfg = crate::scrape::ScrapeConfig::new(self.job_name.clone());

@@ -480,7 +480,7 @@ impl TlsConfig {
             let ca_pem = if !self.ca.is_empty() {
                 self.ca.as_bytes().to_vec()
             } else {
-                fs::read(&self.ca_file)?
+                read_tls_file("ca_file", &self.ca_file)?
             };
             let certs = reqwest::Certificate::from_pem_bundle(&ca_pem)?;
             if certs.is_empty() {
@@ -494,12 +494,12 @@ impl TlsConfig {
             let cert_pem = if !self.cert.is_empty() {
                 self.cert.as_bytes().to_vec()
             } else {
-                fs::read(&self.cert_file)?
+                read_tls_file("cert_file", &self.cert_file)?
             };
             let key_pem = if !self.key.is_empty() {
                 self.key.as_str().as_bytes().to_vec()
             } else {
-                fs::read(&self.key_file)?
+                read_tls_file("key_file", &self.key_file)?
             };
             // Match Go `crypto/tls.X509KeyPair`: extract only `CERTIFICATE` blocks from the cert
             // input and the first private key block from the key input, skipping non-matching
@@ -1525,6 +1525,16 @@ fn sensitive_header_value(value: &[u8]) -> Result<HeaderValue, HttpConfigError> 
         .map_err(|e| HttpConfigError::InvalidConfig(format!("invalid HTTP header value: {e}")))?;
     hdr_val.set_sensitive(true);
     Ok(hdr_val)
+}
+
+/// Reads the file of the `tls_config` field `field`, naming both in the error.
+fn read_tls_file(field: &str, path: &str) -> Result<Vec<u8>, HttpConfigError> {
+    fs::read(path).map_err(|e| {
+        HttpConfigError::Io(std::io::Error::new(
+            e.kind(),
+            format!("unable to read tls_config.{field} {path}: {e}"),
+        ))
+    })
 }
 
 /// Reads a credentials or header file as raw bytes and trims surrounding whitespace, like

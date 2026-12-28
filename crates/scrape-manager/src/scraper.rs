@@ -880,9 +880,43 @@ scrape_configs:
     #[test]
     fn reports_http_client_errors_against_their_job() {
         crate::install_test_crypto_provider();
-        for setting in [
-            "oauth2: {client_id: i, client_secret: s, token_url: 'http://auth.example/token'}",
-            "tls_config: {ca_file: /nonexistent/scrape-rs/ca.pem}",
+        let dir = TempDir::new();
+        let path = |name: &str| dir.0.join(name).to_string_lossy().into_owned();
+        let (bad_ca, missing) = (path("bad-ca.pem"), path("missing.pem"));
+        std::fs::write(
+            &bad_ca,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .expect("write");
+        let unreadable = |field: &str| {
+            format!(
+                "scrape job \"j\": failed to read HTTP client config file: \
+                 unable to read tls_config.{field} {missing}: "
+            )
+        };
+        let invalid = |msg: &str| format!("scrape job \"j\": invalid scrape configuration: {msg}");
+        for (setting, want) in [
+            (
+                "oauth2: {client_id: i, client_secret: s, token_url: 'http://auth.example/token'}"
+                    .to_owned(),
+                invalid("oauth2"),
+            ),
+            (
+                format!("tls_config: {{ca_file: '{missing}'}}"),
+                unreadable("ca_file"),
+            ),
+            (
+                format!("tls_config: {{cert_file: '{missing}', key: k}}"),
+                unreadable("cert_file"),
+            ),
+            (
+                format!("tls_config: {{cert: c, key_file: '{missing}'}}"),
+                unreadable("key_file"),
+            ),
+            (
+                format!("tls_config: {{ca_file: '{bad_ca}'}}"),
+                invalid("building the HTTP client: builder error: "),
+            ),
         ] {
             let configs = scrape_configs(&format!(
                 "scrape_configs:\n- job_name: ok\n- job_name: j\n  {setting}\n"
@@ -894,6 +928,8 @@ scrape_configs:
                 matches!(&err, ScraperBuildError::Scrape { job, .. } if job == "j"),
                 "{setting}: {err:?}"
             );
+            let msg = err.to_string();
+            assert!(msg.starts_with(&want), "{setting}: {msg}");
         }
     }
 

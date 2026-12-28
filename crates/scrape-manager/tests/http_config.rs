@@ -27,6 +27,7 @@ use prometheus_scrape_manager::http_config::{
     Authorization, BasicAuth, Header, Headers, HttpClientConfig, HttpConfigError, OAuth2,
     ProxyConfig, Secret, TlsConfig, TlsVersion,
 };
+use prometheus_scrape_manager::scrape::{ReqwestFetcher, ScrapeConfig};
 use reqwest::header::AUTHORIZATION;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -380,6 +381,12 @@ fn atomic_validate_and_secret_redaction_covers_all_types_malformed_urls_and_erro
         assert!(
             !build_err.contains(secret),
             "build_client() leaked {secret}: {build_err}"
+        );
+        let scrape_cfg = ScrapeConfig::new("job").with_http_client_config(cfg);
+        let fetcher_err = ReqwestFetcher::new(&scrape_cfg).unwrap_err().to_string();
+        assert!(
+            !fetcher_err.contains(secret),
+            "ReqwestFetcher::new() leaked {secret}: {fetcher_err}"
         );
         assert!(!pdbg.contains(secret), "Debug leaked {secret}: {pdbg}");
         assert!(
