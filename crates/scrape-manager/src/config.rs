@@ -3022,8 +3022,8 @@ where
 /// Returns the paths that match `pattern`, in the order of Go's
 /// [`filepath.Glob`](https://pkg.go.dev/path/filepath#Glob).
 ///
-/// `*`, `?`, `[a-z]`, `[^a-z]` and `\` escapes work in every path component. Directories that
-/// cannot be read are skipped, so the only error is a malformed pattern.
+/// `*`, `?`, `[a-z]`, `[^a-z]` and `\` escapes (except on Windows, where `\` separates paths) work
+/// in every path component. The only error is a malformed pattern.
 pub fn expand_single_dir_glob(pattern: &str) -> Result<Vec<String>, String> {
     let cleaned = clean_path(pattern);
     let mut paths = vec![PathBuf::new()];
@@ -3060,11 +3060,10 @@ pub fn expand_single_dir_glob(pattern: &str) -> Result<Vec<String>, String> {
 
 /// Translates one component of a `filepath.Match` pattern, or returns `None` if it is malformed.
 fn glob_component_regex(pattern: &str) -> Option<Regex> {
-    // `\` separates paths on Windows, so it never escapes there.
     fn class_char(chars: &mut Chars<'_>) -> Option<char> {
         match chars.next()? {
             '-' | ']' => None,
-            '\\' if !cfg!(windows) => chars.next(),
+            '\\' => chars.next(),
             c => Some(c),
         }
     }
@@ -3102,7 +3101,7 @@ fn glob_component_regex(pattern: &str) -> Option<Regex> {
                 }
                 regex.push(']');
             }
-            '\\' if !cfg!(windows) => regex.push_str(&escape(chars.next()?)),
+            '\\' => regex.push_str(&escape(chars.next()?)),
             c => regex.push_str(&escape(c)),
         }
     }
@@ -3287,7 +3286,6 @@ impl Sha256 {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn glob_component_regex_follows_go_syntax() {
         for (pattern, matching, other) in [
