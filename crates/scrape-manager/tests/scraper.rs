@@ -170,6 +170,103 @@ scrape_configs:
 }
 
 #[tokio::test]
+async fn applies_the_http_client_config_of_each_job() {
+    /// Answers `/metrics` with a redirect to `/moved` and records each request's path and
+    /// `Authorization` header.
+    async fn serve_redirect() -> (
+        SocketAddr,
+        std::sync::Arc<Mutex<Vec<(String, Option<String>)>>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
+                let auth = head.lines().find_map(|line| {
+                    let (name, value) = line.split_once(": ")?;
+                    name.eq_ignore_ascii_case("authorization")
+                        .then(|| value.to_owned())
+                });
+                let resp: &[u8] = if path == "/metrics" {
+                    b"HTTP/1.1 302 Found\r\nLocation: /moved\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: 5\r\nConnection: close\r\n\r\nup 1\n"
+                };
+                recorded.lock().expect("lock").push((path, auth));
+                let _ = sock.write_all(resp).await;
+            }
+        });
+        (addr, requests)
+    }
+
+    /// Stops each job after its first scrape and records whether it succeeded.
+    #[derive(Default)]
+    struct Once(Mutex<BTreeMap<String, bool>>);
+    impl RawScrapeSink for Once {
+        async fn on_raw_scrape(
+            &self,
+            target: &ScrapeTarget,
+            result: Result<FetchedScrape, ScrapeError>,
+        ) -> ControlFlow<()> {
+            self.0
+                .lock()
+                .expect("lock")
+                .insert(target.labels()["job"].clone(), result.is_ok());
+            ControlFlow::Break(())
+        }
+    }
+
+    common::install_crypto_provider();
+    let (a, a_requests) = serve_redirect().await;
+    let (b, b_requests) = serve_redirect().await;
+    let config = load(
+        &format!(
+            r"
+global: {{scrape_interval: 1s, scrape_timeout: 1s}}
+scrape_configs:
+- job_name: auth
+  authorization: {{credentials: tökén}}
+  follow_redirects: false
+  static_configs: [{{targets: ['{a}']}}]
+- job_name: plain
+  static_configs: [{{targets: ['{b}']}}]
+"
+        ),
+        false,
+    )
+    .expect("valid config");
+    let scraper = Scraper::from_config(&config).expect("builds");
+    let sink = Once::default();
+    tokio::time::timeout(Duration::from_secs(10), scraper.run_raw(&sink))
+        .await
+        .expect("both jobs stop");
+
+    assert_eq!(
+        sink.0.into_inner().expect("lock"),
+        BTreeMap::from([("auth".to_owned(), false), ("plain".to_owned(), true)])
+    );
+    assert_eq!(
+        *a_requests.lock().expect("lock"),
+        [("/metrics".to_owned(), Some("Bearer tökén".to_owned()))]
+    );
+    assert_eq!(
+        *b_requests.lock().expect("lock"),
+        [("/metrics".to_owned(), None), ("/moved".to_owned(), None)]
+    );
+}
+
+#[tokio::test]
 async fn returns_at_once_without_scrape_jobs() {
     let config = load("", false).expect("valid config");
     let scraper = Scraper::from_config(&config).expect("builds");

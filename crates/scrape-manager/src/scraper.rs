@@ -29,12 +29,11 @@ use crate::discovery::{
     KubernetesAttachMetadataConfig, KubernetesNamespaceDiscovery, KubernetesPodDiscovery,
     KubernetesRole, KubernetesSdConfig, KubernetesSelectorConfig, RefreshFuture, TargetGroup,
 };
-use crate::http_config::{HttpClientConfig, HttpConfigError};
 #[cfg(feature = "arrow")]
 use crate::scrape::ArrowScrapeSink;
 use crate::scrape::{
-    RawScrapeSink, ReqwestFetcher, ScrapeCommand, ScrapeControl, ScrapeError, ScrapeManager,
-    TargetObserver, TargetRouter,
+    RawScrapeSink, ScrapeCommand, ScrapeControl, ScrapeError, ScrapeManager, TargetObserver,
+    TargetRouter,
 };
 
 /// How often [`Scraper`] polls a `kubernetes_sd_configs` provider.
@@ -60,15 +59,6 @@ pub enum ScraperBuildError {
         /// when the role is the unsupported part.
         mechanism: String,
     },
-    /// The job sets HTTP client settings (authentication, TLS, proxy, headers, redirects, or
-    /// HTTP/2) that scrapes do not apply yet.
-    #[error(
-        "scrape job {job:?}: HTTP client settings such as authentication and TLS are not applied to scrapes yet"
-    )]
-    UnsupportedHttpClientConfig {
-        /// Name of the scrape job.
-        job: String,
-    },
     /// A service discovery mechanism could not be built.
     #[error("scrape job {job:?}: {source}")]
     Discovery {
@@ -78,10 +68,7 @@ pub enum ScraperBuildError {
         #[source]
         source: DiscoveryError,
     },
-    /// The HTTP client shared by every scrape job could not be built.
-    #[error("building the scrape HTTP client: {0}")]
-    HttpClient(#[source] HttpConfigError),
-    /// The job's [`ScrapeManager`] could not be built.
+    /// The job's HTTP client or [`ScrapeManager`] could not be built.
     #[error("scrape job {job:?}: {source}")]
     Scrape {
         /// Name of the scrape job.
@@ -128,13 +115,13 @@ pub enum ScraperBuildError {
 /// Each job's [`ScrapeManager`] uses
 /// [`to_runtime_scrape_config`](YamlScrapeConfig::to_runtime_scrape_config), so the settings it
 /// does not carry, such as limits, `honor_labels`, and `metric_relabel_configs`, are not applied.
-/// A job that sets HTTP client settings fails with
-/// [`ScraperBuildError::UnsupportedHttpClientConfig`] instead of scraping without them.
+/// A job with an HTTP client setting that
+/// [`ReqwestFetcher`](crate::scrape::ReqwestFetcher) does not support, such as `oauth2`, fails
+/// with [`ScraperBuildError::Scrape`] instead of scraping without it.
 ///
 /// Every target's labels include `job`, so one sink can tell jobs apart.
 ///
-/// All jobs share one HTTP client built from [`HttpClientConfig::default`], which uses `rustls`
-/// and ignores proxy environment variables, like Go with `proxy_from_environment: false`.
+/// Each job has its own HTTP client built from its HTTP client settings, like a Go scrape pool.
 ///
 /// # Threading
 ///
@@ -196,7 +183,7 @@ impl Scraper {
     /// # Errors
     ///
     /// Returns [`ScraperBuildError`] if `scrape_config_files` cannot be loaded, a job uses a
-    /// setting this crate cannot run yet, or a discoverer, the HTTP client, or a scrape job cannot
+    /// setting this crate cannot run yet, or a discoverer, an HTTP client, or a scrape job cannot
     /// be built.
     ///
     /// # Panics
@@ -211,15 +198,6 @@ impl Scraper {
     }
 
     fn from_scrape_configs(scrape_configs: &[YamlScrapeConfig]) -> Result<Self, ScraperBuildError> {
-        for scfg in scrape_configs {
-            if !scfg.http_client_config.is_default() {
-                // TODO(#75): drop once `ReqwestFetcher` applies `http_client_config`.
-                return Err(ScraperBuildError::UnsupportedHttpClientConfig {
-                    job: scfg.job_name.clone(),
-                });
-            }
-        }
-
         let mut discovery = DiscoveryManager::new();
         for planned in plan_providers(scrape_configs)? {
             let first_job = planned.jobs[0].clone();
@@ -248,24 +226,13 @@ impl Scraper {
         let mut managers = Vec::with_capacity(scrape_configs.len());
         let mut receivers = Vec::with_capacity(scrape_configs.len());
         let mut controls = Vec::with_capacity(scrape_configs.len());
-        // NOTE: built on the first job, so a config without jobs needs no crypto provider.
-        let mut client: Option<reqwest::Client> = None;
         for scfg in scrape_configs {
-            let client = if let Some(client) = &client {
-                client.clone()
-            } else {
-                // TODO(#75): build each job's client from its `http_client_config`.
-                let built = HttpClientConfig::default()
-                    .build_client()
-                    .map_err(ScraperBuildError::HttpClient)?;
-                client.insert(built).clone()
-            };
-            let config = scfg.to_runtime_scrape_config();
-            let manager = ReqwestFetcher::with_client(client, &config)
-                .and_then(|fetcher| ScrapeManager::new(config, fetcher))
-                .map_err(|source| ScraperBuildError::Scrape {
-                    job: scfg.job_name.clone(),
-                    source,
+            let manager =
+                ScrapeManager::with_reqwest(scfg.to_runtime_scrape_config()).map_err(|source| {
+                    ScraperBuildError::Scrape {
+                        job: scfg.job_name.clone(),
+                        source,
+                    }
                 })?;
             let (control, rx) = ScrapeControl::channel();
             router.add_job(
@@ -911,21 +878,20 @@ scrape_configs:
     }
 
     #[test]
-    fn rejects_http_client_settings_scrapes_would_ignore() {
+    fn reports_http_client_errors_against_their_job() {
         crate::install_test_crypto_provider();
         for setting in [
-            "basic_auth: {username: u, password: p}",
-            "tls_config: {insecure_skip_verify: true}",
-            "follow_redirects: false",
+            "oauth2: {client_id: i, client_secret: s, token_url: 'http://auth.example/token'}",
+            "tls_config: {ca_file: /nonexistent/scrape-rs/ca.pem}",
         ] {
             let configs = scrape_configs(&format!(
-                "scrape_configs:\n- job_name: j\n  {setting}\n  static_configs: [{{targets: ['h:1']}}]\n"
+                "scrape_configs:\n- job_name: ok\n- job_name: j\n  {setting}\n"
             ));
             let err = Scraper::from_scrape_configs(&configs)
                 .err()
                 .expect("rejected");
             assert!(
-                matches!(&err, ScraperBuildError::UnsupportedHttpClientConfig { job } if job == "j"),
+                matches!(&err, ScraperBuildError::Scrape { job, .. } if job == "j"),
                 "{setting}: {err:?}"
             );
         }
