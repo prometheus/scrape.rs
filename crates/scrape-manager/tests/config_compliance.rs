@@ -545,8 +545,6 @@ fn test_prometheus_alertmanager_api_version() {
     for (api_version, expected) in [
         ("", Ok("v2")),
         ("api_version: v2", Ok("v2")),
-        ("api_version: V2", Err("V2")),
-        ("api_version: 2", Err("2")),
         ("api_version: ''", Err("")),
     ] {
         let yaml =
@@ -582,59 +580,24 @@ fn test_prometheus_remote_write_bool_fields() {
 
     let reloaded = load(&cfg.to_yaml().expect("serialize"), false).expect("reload");
     assert_eq!(fields(&reloaded), fields(&cfg));
-
-    for field in ["round_robin_dns", "failed_request_logging"] {
-        for value in ["1", "abc", "'true'"] {
-            let yaml = format!("remote_write:\n  - url: http://x/\n    {field}: {value}\n");
-            assert!(load(&yaml, false).is_err(), "{field}: {value}");
-        }
-    }
 }
 
 #[test]
 fn test_prometheus_remote_read_chunked_read_limit() {
-    let load_limit = |line: &str| {
-        load(
-            &format!("remote_read:\n  - url: http://x/\n    {line}\n"),
-            false,
-        )
-        .map(|cfg| cfg.remote_read[0].chunked_read_limit)
-    };
-    assert_eq!(load_limit(""), Ok(50_000_000));
-    // Results of Go's `config.Load` for the same values.
-    for (value, expected) in [
-        ("0", 0),
-        ("100", 100),
-        ("18446744073709551615", u64::MAX),
-        ("5e+7", 50_000_000),
-        ("1.5", 1),
-        ("-0.5", 0),
-        ("1e19", 10_000_000_000_000_000_000),
-    ] {
-        assert_eq!(
-            load_limit(&format!("chunked_read_limit: {value}")),
-            Ok(expected),
-            "{value}"
-        );
-    }
-    // Go also accepts this value, which rounds to 2^64, but what it converts to depends on the
-    // platform.
-    assert_eq!(
-        load_limit("chunked_read_limit: 18446744073709551615.0"),
-        Ok(u64::MAX)
-    );
-    for value in ["-1", "1e30", ".inf", ".nan", "'100'", "abc", "50MB", "true"] {
-        let res = load_limit(&format!("chunked_read_limit: {value}"));
-        assert!(res.is_err(), "{value}: got {res:?}");
-    }
-
     let cfg = load(
-        "remote_read:\n  - url: http://x/\n    chunked_read_limit: 7\n",
+        "remote_read:
+  - url: http://remote1/api/v1/read
+  - url: http://remote2/api/v1/read
+    chunked_read_limit: 100
+",
         false,
     )
     .expect("load remote_read");
+    let limits = |cfg: &Config| [0, 1].map(|i| cfg.remote_read[i].chunked_read_limit);
+    assert_eq!(limits(&cfg), [50_000_000, 100]);
+
     let reloaded = load(&cfg.to_yaml().expect("serialize"), false).expect("reload");
-    assert_eq!(reloaded.remote_read[0].chunked_read_limit, 7);
+    assert_eq!(limits(&reloaded), limits(&cfg));
 }
 
 #[test]

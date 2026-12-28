@@ -1879,10 +1879,7 @@ pub struct RemoteReadConfig {
     )]
     pub remote_timeout: Duration,
     /// Maximum size in bytes of a protobuf frame in a chunked read response.
-    #[serde(
-        skip_serializing_if = "is_zero_u64",
-        deserialize_with = "deserialize_u64_or_float"
-    )]
+    #[serde(skip_serializing_if = "is_zero_u64")]
     pub chunked_read_limit: u64,
     /// Custom HTTP headers sent with remote read requests.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -1909,24 +1906,6 @@ pub struct RemoteReadConfig {
 
 fn default_timeout_1m() -> Duration {
     Duration::from_mins(1)
-}
-
-/// Deserializes a `u64` while also accepting floats such as `5e+7`, truncated like Go's
-/// `go.yaml.in/yaml/v2` does.
-fn deserialize_u64_or_float<'de, D>(deserializer: D) -> Result<u64, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let n = serde_yaml::Number::deserialize(deserializer)?;
-    if let Some(v) = n.as_u64() {
-        return Ok(v);
-    }
-    match n.as_f64() {
-        Some(v) if n.is_f64() && v <= u64::MAX as f64 => Ok(v as u64),
-        _ => Err(de::Error::custom(format!(
-            "cannot unmarshal {n} into uint64"
-        ))),
-    }
 }
 
 impl Default for RemoteReadConfig {
