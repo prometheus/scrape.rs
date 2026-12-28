@@ -27,8 +27,8 @@ use prometheus_scrape_manager::discovery::kubernetes::{
     KubernetesPodDiscovery, KubernetesSdConfig,
 };
 use prometheus_scrape_manager::discovery::{
-    ADDRESS_LABEL, Discoverer, DiscoveryManager, DiscoverySink, DnsDiscovery, DnsSdConfig,
-    RefreshFuture, ResolvConf, TargetGroup,
+    ADDRESS_LABEL, Discoverer, DiscoveryConfigs, DiscoveryManager, DiscoverySink, DnsDiscovery,
+    DnsSdConfig, RefreshFuture, ResolvConf, TargetGroup,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -257,8 +257,8 @@ async fn providers_refresh_on_their_own_intervals() {
 }
 
 /// Minimal Kubernetes API server returning a pod list, dropping `goner` once `removed` is set,
-/// so the manager sees a pod disappear between two polls.
-async fn spawn_pod_api(removed: Arc<AtomicBool>) -> SocketAddr {
+/// so the manager sees a pod disappear between two polls. Counts the requests in `lists`.
+async fn spawn_pod_api(removed: Arc<AtomicBool>, lists: Arc<AtomicUsize>) -> SocketAddr {
     let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .await
         .unwrap();
@@ -266,6 +266,7 @@ async fn spawn_pod_api(removed: Arc<AtomicBool>) -> SocketAddr {
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let removed = Arc::clone(&removed);
+            let lists = Arc::clone(&lists);
             tokio::spawn(async move {
                 let mut head = Vec::new();
                 let mut chunk = [0u8; 512];
@@ -278,6 +279,7 @@ async fn spawn_pod_api(removed: Arc<AtomicBool>) -> SocketAddr {
                         break;
                     }
                 }
+                lists.fetch_add(1, Ordering::SeqCst);
                 let keeper = r#"{"metadata": {"name": "keeper", "namespace": "ns"},
                      "spec": {"containers": [{"name": "c", "image": "i", "ports": [{"name": "m", "containerPort": 9100, "protocol": "TCP"}]}]},
                      "status": {"phase": "Running", "podIP": "10.0.0.1"}}"#;
@@ -403,7 +405,7 @@ impl DiscoverySink for UntilConverged {
 async fn kubernetes_and_dns_discoverers_report_targets_and_removals_through_the_manager() {
     common::install_crypto_provider();
     let removed = Arc::new(AtomicBool::new(false));
-    let api_addr = spawn_pod_api(Arc::clone(&removed)).await;
+    let api_addr = spawn_pod_api(Arc::clone(&removed), Arc::default()).await;
     let servfails = Arc::new(AtomicUsize::new(0));
     let dns_addr = spawn_dns(Arc::clone(&removed), Arc::clone(&servfails)).await;
 
@@ -462,6 +464,58 @@ async fn kubernetes_and_dns_discoverers_report_targets_and_removals_through_the_
         "NXDOMAIN must clear its source, and SERVFAIL must keep the previous targets"
     );
     assert_eq!(address(last, "dns", "broken.local"), "10.0.0.5:9100");
+}
+
+/// Reloading a config whose Kubernetes discovery did not change must not LIST again, whether the
+/// config is identical, its job was renamed, or another job shares it.
+#[tokio::test]
+async fn reloads_with_an_unchanged_kubernetes_config_send_no_new_list() {
+    common::install_crypto_provider();
+    let lists = Arc::new(AtomicUsize::new(0));
+    let api_addr = spawn_pod_api(Arc::default(), Arc::clone(&lists)).await;
+    let discovery = DiscoveryConfigs {
+        kubernetes_sd_configs: vec![
+            serde_json::from_str(&format!(
+                r#"{{"api_server": "http://{api_addr}", "role": "pod"}}"#
+            ))
+            .unwrap(),
+        ],
+        ..DiscoveryConfigs::default()
+    };
+    let pods = ["pod/ns/goner", "pod/ns/keeper"];
+
+    let mut manager = DiscoveryManager::new().with_update_interval(Duration::from_millis(100));
+    for jobs in [
+        &["pods"][..],
+        &["pods"],
+        &["renamed"],
+        &["renamed", "shared"],
+    ] {
+        manager
+            .apply_config(jobs.iter().map(|job| (*job, &discovery)))
+            .unwrap();
+        // The update sent before the first LIST finishes may still be empty.
+        let last = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let sink = Collector::new(1);
+                manager.run(&sink).await;
+                let update = sink.updates.borrow_mut().remove(0);
+                if !update[jobs[0]].is_empty() {
+                    break update;
+                }
+            }
+        })
+        .await
+        .expect("the pods must be discovered");
+        assert_eq!(last.keys().collect::<Vec<_>>(), jobs);
+        for job in jobs {
+            assert_eq!(sources(&last, job), pods);
+        }
+        // Gives a provider that was wrongly started again time to send its LIST.
+        let idle = Collector::new(usize::MAX);
+        let _ = tokio::time::timeout(Duration::from_millis(200), manager.run(&idle)).await;
+        assert_eq!(lists.load(Ordering::SeqCst), 1, "after applying {jobs:?}");
+    }
 }
 
 /// A sink that can cross threads, unlike the `RefCell` collectors above.

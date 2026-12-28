@@ -13,22 +13,14 @@
 
 //! Config-driven default that runs discovery and every scrape job from one future.
 
-use std::collections::HashMap;
 use std::future::pending;
-use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::pin::pin;
-use std::time::Duration;
 
 use futures_util::future::{join_all, select};
 use tokio::sync::mpsc;
 
 use crate::config::{Config, ScrapeConfig as YamlScrapeConfig};
-use crate::discovery::{Discoverer, resolve_static_configs};
-use crate::discovery::{
-    DiscoveryConfigs, DiscoveryError, DiscoveryManager, DnsDiscovery, DnsSdConfig,
-    KubernetesAttachMetadataConfig, KubernetesNamespaceDiscovery, KubernetesPodDiscovery,
-    KubernetesRole, KubernetesSdConfig, KubernetesSelectorConfig, RefreshFuture, TargetGroup,
-};
+use crate::discovery::{ApplyConfigError, DiscoveryError, DiscoveryManager};
 use crate::http_config::{HttpClientConfig, HttpConfigError};
 #[cfg(feature = "arrow")]
 use crate::scrape::ArrowScrapeSink;
@@ -36,13 +28,6 @@ use crate::scrape::{
     RawScrapeSink, ReqwestFetcher, ScrapeCommand, ScrapeControl, ScrapeError, ScrapeManager,
     TargetObserver, TargetRouter,
 };
-
-/// How often [`Scraper`] polls a `kubernetes_sd_configs` provider.
-///
-/// Prometheus watches the API server and has no such interval; [`KubernetesPodDiscovery`] polls,
-/// and 30s is the default proposed in
-/// [#78](https://github.com/prometheus/scrape.rs/issues/78).
-const KUBERNETES_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Error returned by [`Scraper::from_config`].
 #[derive(Debug, thiserror::Error)]
@@ -111,10 +96,12 @@ pub enum ScraperBuildError {
 ///
 /// - `static_configs` of a job form one provider, like Go's `StaticConfig`, whose groups have
 ///   sources `"0"`, `"1"`, and so on.
-/// - `dns_sd_configs` use [`DnsDiscovery`], polled at each config's `refresh_interval`.
-/// - `kubernetes_sd_configs` with `role: pod` use [`KubernetesPodDiscovery`], polled every 30s.
-/// - Equal `dns_sd_configs` or `kubernetes_sd_configs` in several jobs share one provider, so
-///   they are polled once, like Go's `registerProviders`.
+/// - `dns_sd_configs` use [`DnsDiscovery`](crate::discovery::DnsDiscovery), polled at each
+///   config's `refresh_interval`.
+/// - `kubernetes_sd_configs` with `role: pod` use
+///   [`KubernetesPodDiscovery`](crate::discovery::KubernetesPodDiscovery), polled every 30s.
+/// - Equal configs in several jobs share one provider, so they are polled once, like Go's
+///   `registerProviders`.
 /// - Providers are named `<mechanism>/<n>` like in Go, numbered in creation order across jobs in
 ///   the order of [`Config::get_scrape_configs`]. Go walks the jobs in map order, so its numbers
 ///   can differ between runs. The name reaches [`TargetObserver::on_refresh_error`].
@@ -221,28 +208,20 @@ impl Scraper {
         }
 
         let mut discovery = DiscoveryManager::new();
-        for planned in plan_providers(scrape_configs)? {
-            let first_job = planned.jobs[0].clone();
-            let discovery_err = |source| ScraperBuildError::Discovery {
-                job: first_job.clone(),
-                source,
-            };
-            let (interval, discoverer): (Duration, Box<dyn Discoverer + Send>) =
-                match planned.config {
-                    ProviderConfig::Static(groups) => {
-                        (Duration::MAX, Box::new(StaticDiscovery(Some(groups))))
-                    }
-                    ProviderConfig::Dns(cfg) => (
-                        cfg.refresh_interval,
-                        Box::new(DnsDiscovery::new(cfg).map_err(discovery_err)?),
-                    ),
-                    ProviderConfig::Kubernetes(cfg) => (
-                        KUBERNETES_REFRESH_INTERVAL,
-                        Box::new(KubernetesPodDiscovery::new(*cfg).map_err(discovery_err)?),
-                    ),
-                };
-            discovery.add_provider(planned.name, planned.jobs, interval, discoverer);
-        }
+        discovery
+            .apply_config(
+                scrape_configs
+                    .iter()
+                    .map(|scfg| (scfg.job_name.as_str(), &scfg.service_discovery_configs)),
+            )
+            .map_err(|err| match err {
+                ApplyConfigError::Unsupported { job, mechanism } => {
+                    ScraperBuildError::UnsupportedDiscovery { job, mechanism }
+                }
+                ApplyConfigError::Provider { job, source } => {
+                    ScraperBuildError::Discovery { job, source }
+                }
+            })?;
 
         let mut router = TargetRouter::new();
         let mut managers = Vec::with_capacity(scrape_configs.len());
@@ -374,267 +353,10 @@ async fn run_until_scrapes_end<O: TargetObserver>(
     let _ = select(pin!(scrapes), pin!(discover)).await;
 }
 
-/// Reports a job's `static_configs` once, like Go's `staticDiscoverer`.
-struct StaticDiscovery(Option<Vec<TargetGroup>>);
-
-impl Discoverer for StaticDiscovery {
-    fn refresh(&mut self) -> RefreshFuture<'_> {
-        let groups = self.0.take().unwrap_or_default();
-        Box::pin(async move { Ok(groups) })
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum ProviderConfig {
-    Static(Vec<TargetGroup>),
-    Dns(DnsSdConfig),
-    Kubernetes(Box<KubernetesSdConfig>),
-}
-
-#[derive(Debug, PartialEq)]
-struct PlannedProvider {
-    name: String,
-    jobs: Vec<String>,
-    config: ProviderConfig,
-}
-
-/// Plans one provider per service discovery config, mirroring Prometheus
-/// [`Manager.registerProviders`](https://github.com/prometheus/prometheus/blob/v0.315.1/discovery/manager.go#L526-L574).
-fn plan_providers(
-    scrape_configs: &[YamlScrapeConfig],
-) -> Result<Vec<PlannedProvider>, ScraperBuildError> {
-    let mut planner = Planner::default();
-    for scfg in scrape_configs {
-        let job = &scfg.job_name;
-        let sd = &scfg.service_discovery_configs;
-        check_supported(job, sd)?;
-
-        for cfg in &sd.dns_sd_configs {
-            planner.add_dns(job, cfg);
-        }
-        for cfg in &sd.kubernetes_sd_configs {
-            planner.add_kubernetes(job, cfg);
-        }
-        // Go appends the coalesced static configs after every other mechanism of the job.
-        if !sd.static_configs.is_empty() {
-            let groups = resolve_static_configs(&sd.static_configs);
-            planner.push(job, "static", ProviderConfig::Static(groups));
-        }
-        // NOTE: `check_supported` rejects every other mechanism, so these are all a job can have.
-        if sd.dns_sd_configs.is_empty()
-            && sd.kubernetes_sd_configs.is_empty()
-            && sd.static_configs.is_empty()
-        {
-            planner.push(job, "static", ProviderConfig::Static(Vec::new()));
-        }
-    }
-    Ok(planner.planned)
-}
-
-/// Builds the providers for [`plan_providers`].
-#[derive(Default)]
-struct Planner {
-    planned: Vec<PlannedProvider>,
-    /// Indexes into `planned` of the DNS and Kubernetes providers, keyed by a hash of their config,
-    /// so finding an equal config does not scan every provider.
-    shared: HashMap<u64, Vec<usize>>,
-    hasher: RandomState,
-}
-
-impl Planner {
-    fn add_dns(&mut self, job: &str, cfg: &DnsSdConfig) {
-        // Destructured without `..` so that the key covers every field `==` compares.
-        let DnsSdConfig {
-            names,
-            refresh_interval,
-            record_type,
-            port,
-        } = cfg;
-        let key = self
-            .hasher
-            .hash_one(("dns", names, refresh_interval, record_type, port));
-        self.share(job, "dns", key, ProviderConfig::Dns(cfg.clone()));
-    }
-
-    fn add_kubernetes(&mut self, job: &str, cfg: &KubernetesSdConfig) {
-        // Destructured without `..` so that a new field must be hashed or explicitly left out.
-        let KubernetesSdConfig {
-            api_server,
-            role,
-            kubeconfig_file,
-            // NOTE: left out of the key, which is enough because equal configs still get equal
-            // keys; `share` compares it with `==`. Its serialized form redacts secrets, so it
-            // cannot stand in for the value.
-            http_client_config: _,
-            namespaces:
-                KubernetesNamespaceDiscovery {
-                    own_namespace,
-                    names,
-                },
-            selectors,
-            attach_metadata:
-                KubernetesAttachMetadataConfig {
-                    node,
-                    namespace,
-                    deployment,
-                    job: attach_job,
-                    cronjob,
-                },
-        } = cfg;
-        let mut hasher = self.hasher.build_hasher();
-        (
-            "kubernetes",
-            api_server,
-            role,
-            kubeconfig_file,
-            own_namespace,
-            names,
-            (node, namespace, deployment, attach_job, cronjob),
-        )
-            .hash(&mut hasher);
-        hasher.write_usize(selectors.len());
-        for KubernetesSelectorConfig { role, label, field } in selectors {
-            (role, label, field).hash(&mut hasher);
-        }
-        let key = hasher.finish();
-        self.share(
-            job,
-            "kubernetes",
-            key,
-            ProviderConfig::Kubernetes(Box::new(cfg.clone())),
-        );
-    }
-
-    /// Subscribes `job` to the provider with an equal `config`, or adds a new provider.
-    fn share(&mut self, job: &str, mechanism: &str, key: u64, config: ProviderConfig) {
-        let bucket = self.shared.entry(key).or_default();
-        if let Some(&i) = bucket.iter().find(|&&i| self.planned[i].config == config) {
-            let jobs = &mut self.planned[i].jobs;
-            // NOTE: job names are unique and jobs are planned in order, so a job that already
-            // subscribed is the last subscriber.
-            if jobs.last().map(String::as_str) != Some(job) {
-                jobs.push(job.to_owned());
-            }
-            return;
-        }
-        bucket.push(self.planned.len());
-        self.push(job, mechanism, config);
-    }
-
-    fn push(&mut self, job: &str, mechanism: &str, config: ProviderConfig) {
-        let name = format!("{mechanism}/{}", self.planned.len());
-        self.planned.push(PlannedProvider {
-            name,
-            jobs: vec![job.to_owned()],
-            config,
-        });
-    }
-}
-
-/// Fails on the first mechanism of `job` that [`Scraper`] cannot run.
-fn check_supported(job: &str, sd: &DiscoveryConfigs) -> Result<(), ScraperBuildError> {
-    // Destructured without `..` so that a new mechanism must be classified here.
-    let DiscoveryConfigs {
-        static_configs: _,
-        dns_sd_configs: _,
-        kubernetes_sd_configs,
-        aws_sd_configs,
-        azure_sd_configs,
-        consul_sd_configs,
-        digitalocean_sd_configs,
-        docker_sd_configs,
-        dockerswarm_sd_configs,
-        ec2_sd_configs,
-        ecs_sd_configs,
-        elasticache_sd_configs,
-        eureka_sd_configs,
-        file_sd_configs,
-        gce_sd_configs,
-        hetzner_sd_configs,
-        http_sd_configs,
-        ionos_sd_configs,
-        kuma_sd_configs,
-        lightsail_sd_configs,
-        linode_sd_configs,
-        marathon_sd_configs,
-        msk_sd_configs,
-        nerve_sd_configs,
-        nomad_sd_configs,
-        oci_sd_configs,
-        openstack_sd_configs,
-        outscale_sd_configs,
-        ovhcloud_sd_configs,
-        puppetdb_sd_configs,
-        rds_sd_configs,
-        scaleway_sd_configs,
-        serverset_sd_configs,
-        stackit_sd_configs,
-        triton_sd_configs,
-        uyuni_sd_configs,
-        vultr_sd_configs,
-    } = sd;
-
-    let unsupported = [
-        ("aws_sd_configs", aws_sd_configs.is_empty()),
-        ("azure_sd_configs", azure_sd_configs.is_empty()),
-        ("consul_sd_configs", consul_sd_configs.is_empty()),
-        (
-            "digitalocean_sd_configs",
-            digitalocean_sd_configs.is_empty(),
-        ),
-        ("docker_sd_configs", docker_sd_configs.is_empty()),
-        ("dockerswarm_sd_configs", dockerswarm_sd_configs.is_empty()),
-        ("ec2_sd_configs", ec2_sd_configs.is_empty()),
-        ("ecs_sd_configs", ecs_sd_configs.is_empty()),
-        ("elasticache_sd_configs", elasticache_sd_configs.is_empty()),
-        ("eureka_sd_configs", eureka_sd_configs.is_empty()),
-        ("file_sd_configs", file_sd_configs.is_empty()),
-        ("gce_sd_configs", gce_sd_configs.is_empty()),
-        ("hetzner_sd_configs", hetzner_sd_configs.is_empty()),
-        ("http_sd_configs", http_sd_configs.is_empty()),
-        ("ionos_sd_configs", ionos_sd_configs.is_empty()),
-        ("kuma_sd_configs", kuma_sd_configs.is_empty()),
-        ("lightsail_sd_configs", lightsail_sd_configs.is_empty()),
-        ("linode_sd_configs", linode_sd_configs.is_empty()),
-        ("marathon_sd_configs", marathon_sd_configs.is_empty()),
-        ("msk_sd_configs", msk_sd_configs.is_empty()),
-        ("nerve_sd_configs", nerve_sd_configs.is_empty()),
-        ("nomad_sd_configs", nomad_sd_configs.is_empty()),
-        ("oci_sd_configs", oci_sd_configs.is_empty()),
-        ("openstack_sd_configs", openstack_sd_configs.is_empty()),
-        ("outscale_sd_configs", outscale_sd_configs.is_empty()),
-        ("ovhcloud_sd_configs", ovhcloud_sd_configs.is_empty()),
-        ("puppetdb_sd_configs", puppetdb_sd_configs.is_empty()),
-        ("rds_sd_configs", rds_sd_configs.is_empty()),
-        ("scaleway_sd_configs", scaleway_sd_configs.is_empty()),
-        ("serverset_sd_configs", serverset_sd_configs.is_empty()),
-        ("stackit_sd_configs", stackit_sd_configs.is_empty()),
-        ("triton_sd_configs", triton_sd_configs.is_empty()),
-        ("uyuni_sd_configs", uyuni_sd_configs.is_empty()),
-        ("vultr_sd_configs", vultr_sd_configs.is_empty()),
-    ];
-    if let Some((mechanism, _)) = unsupported.iter().find(|(_, empty)| !empty) {
-        return Err(ScraperBuildError::UnsupportedDiscovery {
-            job: job.to_owned(),
-            mechanism: (*mechanism).to_owned(),
-        });
-    }
-
-    if let Some(cfg) = kubernetes_sd_configs
-        .iter()
-        .find(|cfg| cfg.role != Some(KubernetesRole::Pod))
-    {
-        let role = cfg.role.map_or("", KubernetesRole::as_str);
-        return Err(ScraperBuildError::UnsupportedDiscovery {
-            job: job.to_owned(),
-            mechanism: format!("kubernetes_sd_configs with role {role:?}"),
-        });
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::config::load;
 
@@ -643,271 +365,6 @@ mod tests {
             .expect("valid config")
             .get_scrape_configs()
             .expect("scrape configs")
-    }
-
-    fn summary(planned: &[PlannedProvider]) -> Vec<(&str, Vec<&str>)> {
-        planned
-            .iter()
-            .map(|p| (p.name.as_str(), p.jobs.iter().map(String::as_str).collect()))
-            .collect()
-    }
-
-    #[test]
-    fn plans_providers_like_register_providers() {
-        let configs = scrape_configs(
-            r"
-scrape_configs:
-- job_name: a
-  static_configs:
-  - targets: ['h1:9100']
-  - targets: ['h2:9100']
-    labels: {env: prød}
-  dns_sd_configs:
-  - names: [nodes.example.com]
-    type: A
-    port: 9100
-- job_name: b
-  dns_sd_configs:
-  - names: [nodes.example.com]
-    type: A
-    port: 9100
-  - names: [nodes.example.com]
-    type: A
-    port: 9100
-  - names: [other.example.com]
-    type: A
-    port: 9100
-- job_name: c
-- job_name: d
-  dns_sd_configs:
-  - names: [nodes.example.com]
-    type: A
-    port: 9100
-",
-        );
-        let planned = plan_providers(&configs).expect("supported");
-        assert_eq!(
-            summary(&planned),
-            [
-                ("dns/0", vec!["a", "b", "d"]),
-                ("static/1", vec!["a"]),
-                ("dns/2", vec!["b"]),
-                ("static/3", vec!["c"]),
-            ]
-        );
-
-        let ProviderConfig::Static(groups) = &planned[1].config else {
-            panic!("expected static groups");
-        };
-        let sources: Vec<&str> = groups.iter().map(|g| g.source.as_str()).collect();
-        assert_eq!(sources, ["0", "1"]);
-        assert_eq!(
-            groups[1].labels.get("env").map(String::as_str),
-            Some("prød")
-        );
-        assert_eq!(planned[3].config, ProviderConfig::Static(Vec::new()));
-    }
-
-    #[test]
-    fn equal_static_configs_stay_per_job() {
-        let configs = scrape_configs(
-            r"
-scrape_configs:
-- job_name: a
-  static_configs: [{targets: ['h:9100']}]
-- job_name: b
-  static_configs: [{targets: ['h:9100']}]
-",
-        );
-        let planned = plan_providers(&configs).expect("supported");
-        assert_eq!(
-            summary(&planned),
-            [("static/0", vec!["a"]), ("static/1", vec!["b"])]
-        );
-    }
-
-    #[test]
-    fn shares_equal_kubernetes_pod_configs() {
-        let configs = scrape_configs(
-            r"
-scrape_configs:
-- job_name: a
-  kubernetes_sd_configs: [{role: pod, api_server: 'https://k8s.example:6443'}]
-- job_name: b
-  kubernetes_sd_configs:
-  - {role: pod, api_server: 'https://k8s.example:6443'}
-  - {role: pod, api_server: 'https://k8s.example:6443', namespaces: {names: [prod]}}
-- job_name: c
-  kubernetes_sd_configs: [{role: pod, api_server: 'https://k8s.example:6443'}]
-",
-        );
-        let planned = plan_providers(&configs).expect("supported");
-        assert_eq!(
-            summary(&planned),
-            [
-                ("kubernetes/0", vec!["a", "b", "c"]),
-                ("kubernetes/1", vec!["b"])
-            ]
-        );
-    }
-
-    /// Plans only the `kubernetes_sd_configs` of `configs`, keeping the [`Planner`]'s buckets.
-    fn plan_kubernetes(configs: &[YamlScrapeConfig]) -> Planner {
-        let mut planner = Planner::default();
-        for scfg in configs {
-            for cfg in &scfg.service_discovery_configs.kubernetes_sd_configs {
-                planner.add_kubernetes(&scfg.job_name, cfg);
-            }
-        }
-        planner
-    }
-
-    #[test]
-    fn keeps_kubernetes_configs_with_distinct_secrets_apart() {
-        // NOTE: `http_client_config` is not hashed, so all three land in one bucket and only `==`
-        // tells `a` from `b`. `==` must compare the unredacted passwords.
-        let configs = scrape_configs(
-            r"
-scrape_configs:
-- job_name: a
-  kubernetes_sd_configs:
-  - {role: pod, api_server: 'https://k8s.example:6443', basic_auth: {username: u, password: one}}
-- job_name: b
-  kubernetes_sd_configs:
-  - {role: pod, api_server: 'https://k8s.example:6443', basic_auth: {username: u, password: twö}}
-- job_name: c
-  kubernetes_sd_configs:
-  - {role: pod, api_server: 'https://k8s.example:6443', basic_auth: {username: u, password: twö}}
-",
-        );
-        let planner = plan_kubernetes(&configs);
-        assert_eq!(
-            summary(&planner.planned),
-            [
-                ("kubernetes/0", vec!["a"]),
-                ("kubernetes/1", vec!["b", "c"])
-            ]
-        );
-        assert_eq!(planner.shared.len(), 1, "one bucket: {:?}", planner.shared);
-    }
-
-    #[test]
-    fn hashes_kubernetes_selectors_and_attach_metadata() {
-        let configs = scrape_configs(
-            r"
-scrape_configs:
-- job_name: plain
-  kubernetes_sd_configs: [{role: pod}]
-- job_name: label
-  kubernetes_sd_configs: [{role: pod, selectors: [{role: pod, label: app=svc}]}]
-- job_name: label-ü
-  kubernetes_sd_configs: [{role: pod, selectors: [{role: pod, label: app=svc-2}]}]
-- job_name: field
-  kubernetes_sd_configs: [{role: pod, selectors: [{role: pod, field: app=svc}]}]
-- job_name: field-ü
-  kubernetes_sd_configs: [{role: pod, selectors: [{role: pod, field: app=svc-ü}]}]
-- job_name: selector-role
-  kubernetes_sd_configs: [{role: pod, selectors: [{role: node, label: app=svc}]}]
-- job_name: node
-  kubernetes_sd_configs: [{role: pod, attach_metadata: {node: true}}]
-- job_name: namespace
-  kubernetes_sd_configs: [{role: pod, attach_metadata: {namespace: true}}]
-- job_name: deployment
-  kubernetes_sd_configs: [{role: pod, attach_metadata: {deployment: true}}]
-- job_name: job
-  kubernetes_sd_configs: [{role: pod, attach_metadata: {job: true}}]
-- job_name: cronjob
-  kubernetes_sd_configs: [{role: pod, attach_metadata: {cronjob: true}}]
-",
-        );
-        let planner = plan_kubernetes(&configs);
-        assert_eq!(planner.planned.len(), configs.len());
-        assert_eq!(
-            planner.shared.len(),
-            configs.len(),
-            "each config gets its own bucket: {:?}",
-            planner.shared
-        );
-    }
-
-    #[test]
-    fn plans_many_jobs_sharing_one_provider() {
-        const JOBS: usize = 40_000;
-        let base = scrape_configs(
-            r"
-scrape_configs:
-- job_name: base
-  kubernetes_sd_configs: [{role: pod, api_server: 'https://k8s.example:6443'}]
-  dns_sd_configs: [{names: [base.example.com], type: A, port: 9100}]
-",
-        )
-        .remove(0);
-        let configs: Vec<YamlScrapeConfig> = (0..JOBS)
-            .map(|i| {
-                let mut scfg = base.clone();
-                scfg.job_name = format!("job-{i}");
-                scfg.service_discovery_configs.dns_sd_configs[0].names =
-                    vec![format!("n{i}.example.com")];
-                scfg
-            })
-            .collect();
-        let planned = plan_providers(&configs).expect("supported");
-        assert_eq!(planned.len(), JOBS + 1);
-        assert_eq!(planned[0].name, "dns/0");
-        assert_eq!(planned[1].name, "kubernetes/1");
-        assert_eq!(planned[1].jobs.len(), JOBS);
-        assert_eq!(planned[JOBS].name, format!("dns/{JOBS}"));
-    }
-
-    #[test]
-    fn rejects_unsupported_kubernetes_roles() {
-        let configs = scrape_configs(
-            r"
-scrape_configs:
-- job_name: nodes
-  kubernetes_sd_configs: [{role: node, api_server: 'https://k8s.example:6443'}]
-",
-        );
-        let err = plan_providers(&configs).expect_err("node role");
-        assert!(
-            matches!(
-                &err,
-                ScraperBuildError::UnsupportedDiscovery { job, mechanism }
-                    if job == "nodes" && mechanism == "kubernetes_sd_configs with role \"node\""
-            ),
-            "{err:?}"
-        );
-    }
-
-    #[test]
-    fn rejects_unsupported_mechanisms() {
-        for (yaml, mechanism) in [
-            (
-                "file_sd_configs: [{files: ['targets.json']}]",
-                "file_sd_configs",
-            ),
-            (
-                "consul_sd_configs: [{server: 'localhost:8500'}]",
-                "consul_sd_configs",
-            ),
-            (
-                "http_sd_configs: [{url: 'http://sd.example/targets'}]",
-                "http_sd_configs",
-            ),
-        ] {
-            let configs = scrape_configs(&format!(
-                "scrape_configs:\n- job_name: j\n  static_configs: [{{targets: ['h:1']}}]\n  {yaml}\n"
-            ));
-            let err = plan_providers(&configs).expect_err(mechanism);
-            assert!(
-                matches!(
-                    &err,
-                    ScraperBuildError::UnsupportedDiscovery { job, mechanism: m }
-                        if job == "j" && m == mechanism
-                ),
-                "{err:?}"
-            );
-        }
     }
 
     #[test]
@@ -1115,16 +572,5 @@ scrape_configs:
             matches!(&err, ScraperBuildError::Config(msg) if msg.contains("multiple scrape configs")),
             "{err:?}"
         );
-    }
-
-    #[tokio::test]
-    async fn static_discovery_reports_its_groups_once() {
-        let group = TargetGroup {
-            source: "0".to_owned(),
-            ..TargetGroup::default()
-        };
-        let mut discovery = StaticDiscovery(Some(vec![group.clone()]));
-        assert_eq!(discovery.refresh().await.expect("ok"), [group]);
-        assert!(discovery.refresh().await.expect("ok").is_empty());
     }
 }

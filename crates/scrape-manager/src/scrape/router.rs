@@ -97,9 +97,10 @@ struct RoutedJob {
 ///
 /// [`DiscoveryManager::run`] returns once every registered job's
 /// [`ScrapeManager`](crate::scrape::ScrapeManager) loop has exited. That is checked only when
-/// an update arrives, and [`DiscoveryManager`] sends one only after a successful refresh. If
-/// discovery stops refreshing or keeps failing, `run` does not return after the scrape loops
-/// exit, so do not wait for both to finish. The example below runs them under `tokio::select!`.
+/// an update arrives, and [`DiscoveryManager`] sends one only after a successful refresh or
+/// [`DiscoveryManager::apply_config`]. If discovery stops refreshing or keeps failing, `run` does
+/// not return after the scrape loops exit, so do not wait for both to finish. The example below
+/// runs them under `tokio::select!`.
 ///
 /// # Backpressure
 ///
@@ -111,6 +112,7 @@ struct RoutedJob {
 ///
 /// [`DiscoveryManager`]: crate::discovery::DiscoveryManager
 /// [`DiscoveryManager::run`]: crate::discovery::DiscoveryManager::run
+/// [`DiscoveryManager::apply_config`]: crate::discovery::DiscoveryManager::apply_config
 ///
 /// # Threading
 ///

@@ -13,16 +13,18 @@
 
 //! Target set coordination across discovery mechanisms (`discovery.Manager`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::ops::ControlFlow;
+use std::pin::Pin;
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use futures_util::stream::{self, SelectAll};
+use futures_util::{Stream, StreamExt};
 use tokio::time::Instant;
 
-use super::{Discoverer, DiscoveryError, TargetGroup};
+use super::provider::{PlannedProvider, ProviderConfig, plan_providers};
+use super::{ApplyConfigError, Discoverer, DiscoveryConfigs, DiscoveryError, TargetGroup};
 
 /// Default delay between target set updates handed to a [`DiscoverySink`], matching the
 /// `updatert` field of Prometheus `discovery.Manager`.
@@ -51,12 +53,47 @@ const MIN_REFRESH_INTERVAL: Duration = Duration::from_millis(100);
 /// timers are plain `int64` nanoseconds.
 const MAX_INTERVAL: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
+/// The results of one provider's passes, never ending.
+type Passes = Pin<Box<dyn Stream<Item = Result<Vec<TargetGroup>, DiscoveryError>> + Send>>;
+
 /// A registered discovery mechanism and the scrape jobs it feeds, matching Prometheus `Provider`.
 struct Provider {
     name: String,
-    refresh_interval: Duration,
+    /// The config [`DiscoveryManager::apply_config`] built this provider from, or `None` for one
+    /// registered with [`DiscoveryManager::add_provider`].
+    config: Option<ProviderConfig>,
     subs: BTreeSet<String>,
-    discoverer: Box<dyn Discoverer + Send>,
+    /// Owns the discoverer, its ticker, and the pass in flight. Kept here rather than in `run`, so
+    /// that a `run` cancelled for a reload neither drops that pass nor restarts the schedule.
+    passes: Passes,
+}
+
+/// Polls `discoverer` every `refresh_interval`, starting with an immediate pass.
+fn passes(refresh_interval: Duration, discoverer: Box<dyn Discoverer + Send>) -> Passes {
+    let period = clamp_refresh_interval(refresh_interval);
+    Box::pin(stream::unfold(
+        (None, discoverer),
+        move |(ticker, mut discoverer)| async move {
+            // Created on the first poll because Tokio's timer needs a running runtime.
+            //
+            // Ticks on a fixed schedule like the `time.Ticker` of `refresh.Discovery.Run`, rather
+            // than sleeping after each pass, so the duration of a pass does not stretch the
+            // interval. The first tick is immediate. `Skip` drops ticks a long pass ran through,
+            // the way a Go ticker's one-slot channel does, instead of firing them back to back.
+            let mut ticker = ticker.unwrap_or_else(|| {
+                let mut ticker = tokio::time::interval(period);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker
+            });
+            ticker.tick().await;
+            let pass = discoverer.refresh().await;
+            Some((pass, (Some(ticker), discoverer)))
+        },
+    ))
+}
+
+fn clamp_refresh_interval(interval: Duration) -> Duration {
+    interval.clamp(MIN_REFRESH_INTERVAL, MAX_INTERVAL)
 }
 
 /// Consumer receiving merged target sets from a running [`DiscoveryManager`].
@@ -103,13 +140,11 @@ pub trait DiscoverySink {
 /// Drives a set of [`Discoverer`]s and merges their updates into per-scrape-job target sets.
 ///
 /// Mirrors Prometheus [`discovery.Manager`](https://github.com/prometheus/prometheus/blob/v0.315.1/discovery/manager.go#L170-L205)
-/// with two deliberate differences, both following from this crate taking no logging, metrics, or
-/// task-spawning dependency:
+/// except that [`run`](Self::run) drives every provider on one task through [`SelectAll`] rather
+/// than a goroutine per provider, so it works on `!Send` runtimes and this crate spawns no tasks.
 ///
-/// - Providers are registered up front with [`DiscoveryManager::add_provider`] instead of being
-///   reconciled from a config map by `ApplyConfig`. Reloading means building a new manager.
-/// - [`DiscoveryManager::run`] drives every provider on one task through [`SelectAll`] rather
-///   than a goroutine per provider, so it works on `!Send` runtimes.
+/// Providers come from service discovery configs through [`apply_config`](Self::apply_config), or
+/// from any [`Discoverer`] through [`add_provider`](Self::add_provider).
 ///
 /// # Threading
 ///
@@ -180,6 +215,13 @@ pub struct DiscoveryManager {
     /// [`ControlFlow::Break`] or is cancelled before a send completes sends them on the next
     /// `run`.
     pending: bool,
+    /// Whether [`DiscoveryManager::apply_config`] asked for the full target set to be sent. Kept
+    /// apart from `pending`, because a send that carries no new pass must not delay the next one.
+    /// Cleared like `pending`.
+    resend: bool,
+    /// Counts the providers [`DiscoveryManager::apply_config`] has built, to number their names
+    /// like `lastProvider` in Go.
+    built_providers: usize,
     update_interval: Duration,
 }
 
@@ -198,6 +240,8 @@ impl DiscoveryManager {
             targets: Vec::new(),
             staged: Vec::new(),
             pending: false,
+            resend: false,
+            built_providers: 0,
             update_interval: DEFAULT_UPDATE_INTERVAL,
         }
     }
@@ -241,19 +285,165 @@ impl DiscoveryManager {
         if subs.is_empty() {
             return;
         }
-        self.providers.push(Provider {
+        self.push_provider(Provider {
             name: name.into(),
-            refresh_interval: refresh_interval.clamp(MIN_REFRESH_INTERVAL, MAX_INTERVAL),
+            config: None,
             subs,
-            discoverer,
+            passes: passes(refresh_interval, discoverer),
         });
+    }
+
+    fn push_provider(&mut self, provider: Provider) {
+        self.providers.push(provider);
         self.targets.push(BTreeMap::new());
         self.staged.push(BTreeMap::new());
     }
 
+    /// Reconciles the providers with the service discovery configs of `jobs`, given as pairs of
+    /// a unique job name and its configs.
+    ///
+    /// Mirrors Prometheus [`Manager.ApplyConfig`](https://github.com/prometheus/prometheus/blob/v0.315.1/discovery/manager.go#L234-L335):
+    ///
+    /// - Equal configs share one provider, within `jobs` and with the providers already running.
+    ///   A provider whose config is still in use keeps its discoverer, targets, and refresh
+    ///   schedule, even if the jobs it feeds change, so it sends no extra request.
+    /// - A provider whose config is gone is dropped along with its targets.
+    /// - A new config gets a new provider named `<mechanism>/<n>`, which refreshes as soon as
+    ///   [`run`](Self::run) is called. Until its first pass succeeds, its jobs have none of its
+    ///   targets, also when it replaces a provider that did.
+    /// - A job without any discovery config is reported with no targets.
+    /// - The next `run` sends the full target set even if nothing changed. Jobs that are gone are
+    ///   left out of it.
+    ///
+    /// `static_configs` are reported once, `dns_sd_configs` are polled at their
+    /// `refresh_interval`, and `kubernetes_sd_configs` with `role: pod` every 30s. Providers
+    /// registered with [`add_provider`](Self::add_provider) have no config to compare, so they are
+    /// left as they are.
+    ///
+    /// To reload a running manager, drop the future of `run`, apply the config, and call `run`
+    /// again, as below. `run` keeps all of its state on the manager, so discovery loses nothing.
+    ///
+    /// # Scrape jobs
+    ///
+    /// This reconciles discovery only. With a [`TargetRouter`](crate::scrape::TargetRouter), a job
+    /// that is gone keeps scraping its last targets, because the router does not touch a job left
+    /// out of an update. Until the scrape side has a reload too
+    /// ([#121](https://github.com/prometheus/scrape.rs/issues/121)), do both of these before
+    /// calling `run` again, treating a renamed job as one removed and one added:
+    ///
+    /// - Stop each removed job with [`ScrapeControl::shutdown`](crate::scrape::ScrapeControl::shutdown).
+    /// - Register each added job with [`TargetRouter::add_job`](crate::scrape::TargetRouter::add_job)
+    ///   and run its [`ScrapeManager`](crate::scrape::ScrapeManager).
+    ///
+    /// # TLS files
+    ///
+    /// [`KubernetesPodDiscovery`](super::KubernetesPodDiscovery) reads `ca_file`, `cert_file`,
+    /// `key_file`, and the in-cluster CA once, when it builds its HTTP client. A provider that is
+    /// kept keeps that client, so a reload does not pick up new contents of these files unless
+    /// the discovery config changes too.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApplyConfigError`] if a job uses a mechanism this crate cannot run yet, or a new
+    /// provider cannot be built. The manager is then unchanged and can keep running on its
+    /// previous config.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a new provider needs an HTTP client, the `rustls-aws-lc-rs` feature is disabled
+    /// (and nothing else enables `reqwest/rustls`), and no process-wide
+    /// `rustls::crypto::CryptoProvider` has been installed.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use prometheus_scrape_manager::config::ScrapeConfig;
+    /// # use prometheus_scrape_manager::discovery::{DiscoveryManager, DiscoverySink};
+    /// # async fn run(
+    /// #     mut reloads: tokio::sync::mpsc::Receiver<Vec<ScrapeConfig>>,
+    /// #     sink: impl DiscoverySink,
+    /// # ) {
+    /// let mut manager = DiscoveryManager::new();
+    /// loop {
+    ///     tokio::select! {
+    ///         // `run` returns while the config has no jobs, or when the sink returns `Break`.
+    ///         // This waits for the next reload in both cases.
+    ///         () = async {
+    ///             manager.run(&sink).await;
+    ///             std::future::pending::<()>().await;
+    ///         } => {}
+    ///         reload = reloads.recv() => {
+    ///             let Some(scrape_configs) = reload else { return };
+    ///             let jobs = scrape_configs
+    ///                 .iter()
+    ///                 .map(|c| (c.job_name.as_str(), &c.service_discovery_configs));
+    ///             if let Err(err) = manager.apply_config(jobs) {
+    ///                 eprintln!("keeping the previous config: {err}");
+    ///             }
+    ///         }
+    ///     }
+    /// }
+    /// # }
+    /// ```
+    pub fn apply_config<'a>(
+        &mut self,
+        jobs: impl IntoIterator<Item = (&'a str, &'a DiscoveryConfigs)>,
+    ) -> Result<(), ApplyConfigError> {
+        let planned = plan_providers(jobs)?;
+
+        let running: HashMap<&ProviderConfig, usize> = self
+            .providers
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, provider)| Some((provider.config.as_ref()?, idx)))
+            .collect();
+        let mut new_subs = vec![BTreeSet::new(); self.providers.len()];
+        let mut new_providers = Vec::new();
+        for PlannedProvider { config, jobs } in planned {
+            if let Some(&idx) = running.get(&config) {
+                new_subs[idx] = jobs.into_iter().collect();
+                continue;
+            }
+            let (refresh_interval, discoverer) =
+                config
+                    .build()
+                    .map_err(|source| ApplyConfigError::Provider {
+                        job: jobs[0].clone(),
+                        source,
+                    })?;
+            let number = self.built_providers + new_providers.len();
+            new_providers.push(Provider {
+                name: format!("{}/{number}", config.mechanism()),
+                config: Some(config),
+                subs: jobs.into_iter().collect(),
+                passes: passes(refresh_interval, discoverer),
+            });
+        }
+
+        // Nothing below fails, so an error above leaves the manager as it was.
+        for (provider, subs) in self.providers.iter_mut().zip(new_subs) {
+            if provider.config.is_some() {
+                provider.subs = subs;
+            }
+        }
+        self.built_providers += new_providers.len();
+        for provider in new_providers {
+            self.push_provider(provider);
+        }
+        // Checked before dropping unused providers, so removing the last job is sent too. Go does
+        // the same with its `len(m.providers) > 0` check.
+        self.resend |= !self.providers.is_empty();
+
+        let used: Vec<bool> = self.providers.iter().map(|p| !p.subs.is_empty()).collect();
+        retain_used(&mut self.providers, &used);
+        retain_used(&mut self.targets, &used);
+        retain_used(&mut self.staged, &used);
+        Ok(())
+    }
+
     /// Polls every registered provider on its own interval and hands merged target sets to `sink`.
     ///
-    /// Each provider refreshes immediately, then on a fixed `refresh_interval` schedule, matching
+    /// A new provider refreshes immediately, then on a fixed `refresh_interval` schedule, matching
     /// the `time.Ticker` in Prometheus `refresh.Discovery.Run`: the next pass is due one interval
     /// after the previous one *started*, so a slow pass does not push the following ones back.
     /// Ticks missed by a pass that overran its interval are skipped rather than fired back to
@@ -262,22 +452,31 @@ impl DiscoveryManager {
     /// keep being polled while [`DiscoverySink::on_targets`] is pending; what they report in the
     /// meantime is merged as soon as the call returns and goes out with the next one.
     ///
-    /// Returns when `sink` returns [`ControlFlow::Break`], or immediately if no providers are
-    /// registered. Every pass taken off a provider is kept in the manager's state, so returning
-    /// or cancelling mid-run drops no delta a discoverer has already accounted for. Calling `run`
-    /// again resumes from the target sets built so far, and sends any change the sink has not
-    /// been handed yet as promptly as a fresh one.
+    /// Returns when `sink` returns [`ControlFlow::Break`], or once no providers are registered and
+    /// the sink has been handed the removal of the last ones.
+    ///
+    /// Every pass taken off a provider is kept in the manager's state, so returning or cancelling
+    /// mid-run drops no delta a discoverer has already accounted for. Calling `run` again resumes
+    /// from the target sets built so far, and sends any change the sink has not been handed yet as
+    /// promptly as a fresh one. It also resumes each provider's schedule and a pass that was in
+    /// flight, rather than refreshing again, so every `run` must use the same Tokio runtime.
+    ///
+    /// # Panics
+    ///
+    /// Panics inside Tokio if an earlier `run` used a runtime that has since been shut down.
     pub async fn run<S: DiscoverySink>(&mut self, sink: &S) {
         let Self {
             providers,
             targets,
             staged,
             pending,
+            resend,
+            built_providers: _,
             update_interval,
         } = self;
         let update_interval = *update_interval;
 
-        if providers.is_empty() {
+        if providers.is_empty() && !*resend {
             return;
         }
 
@@ -285,37 +484,20 @@ impl DiscoveryManager {
         *pending |= apply_staged(targets, staged);
 
         // Cloned up front so the merge below can read them while the driver streams hold a
-        // mutable borrow of each provider's discoverer for the whole run.
+        // mutable borrow of each provider for the whole run.
         let names: Vec<String> = providers.iter().map(|p| p.name.clone()).collect();
         let subs: Vec<BTreeSet<String>> = providers.iter().map(|p| p.subs.clone()).collect();
 
         // One never-ending stream per provider, each yielding the result of one pass. A stream
         // rather than a channel so a pass that has completed is merged into `targets`, or into
         // `staged` while the sink holds `targets`, the moment the loop below takes it out:
-        // nothing sits in a local queue that returning or
-        // cancelling `run` would discard, even though the discoverer has already advanced its
-        // own state (`KubernetesPodDiscovery::last_sources`) to match.
+        // nothing sits in a local queue that returning or cancelling `run` would discard, even
+        // though the discoverer has already advanced its own state
+        // (`KubernetesPodDiscovery::last_sources`) to match.
         let mut drivers: SelectAll<_> = providers
             .iter_mut()
             .enumerate()
-            .map(|(idx, provider)| {
-                // Ticks on a fixed schedule like the `time.Ticker` of `refresh.Discovery.Run`,
-                // rather than sleeping after each pass, so the duration of a pass does not
-                // stretch the interval. The first tick is immediate. `Skip` drops ticks a long
-                // pass ran through, the way a Go ticker's one-slot channel does, instead of
-                // firing them back to back.
-                let mut ticker = tokio::time::interval(provider.refresh_interval);
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let state = (idx, ticker, &mut provider.discoverer);
-                Box::pin(stream::unfold(
-                    state,
-                    |(idx, mut ticker, discoverer)| async move {
-                        ticker.tick().await;
-                        let pass = discoverer.refresh().await;
-                        Some(((idx, pass), (idx, ticker, discoverer)))
-                    },
-                ))
-            })
+            .map(|(idx, provider)| (&mut provider.passes).map(move |pass| (idx, pass)))
             .collect();
 
         let mut backoff = Backoff::new(update_interval);
@@ -343,9 +525,9 @@ impl DiscoveryManager {
                 continue;
             }
 
-            if *pending {
-                // Whether a pass landed while the sink worked. Local because a `run` cancelled
-                // mid-send leaves `pending` set anyway.
+            if *pending || *resend {
+                // Whether a pass landed while the sink worked. Local because the next `run` sets
+                // `pending` from the groups staged by a `run` cancelled mid-send.
                 let mut restaged = false;
                 let flow = {
                     let merged = all_groups(&subs, targets);
@@ -370,14 +552,20 @@ impl DiscoveryManager {
                         }
                     }
                 };
+                // A send made for a reload counts towards the throttle only if a pass was unsent
+                // too. The providers it started have often not reported yet, and growing the
+                // backoff here would hold their first targets back.
+                if *pending {
+                    last_sent = Some(Instant::now());
+                }
                 // Cleared only now that the sink has the target set, so a `run` cancelled
                 // during the call above sends it again on the next `run`.
                 *pending = restaged;
+                *resend = false;
                 apply_staged(targets, staged);
-                if flow.is_break() {
+                if flow.is_break() || subs.is_empty() {
                     return;
                 }
-                last_sent = Some(Instant::now());
             }
             // Nothing happened for a while, so start again from the short delay to keep
             // the next update prompt.
@@ -387,6 +575,12 @@ impl DiscoveryManager {
             next_send = Instant::now() + backoff.next_delay();
         }
     }
+}
+
+/// Keeps the items of `items`, one per provider, whose provider is still `used`.
+fn retain_used<T>(items: &mut Vec<T>, used: &[bool]) {
+    let mut used = used.iter();
+    items.retain(|_| used.next() == Some(&true));
 }
 
 /// Returns the groups of one finished pass, reporting a failure to `sink` instead.
@@ -532,7 +726,7 @@ mod tests {
     use futures_util::FutureExt;
 
     use super::*;
-    use crate::discovery::{ADDRESS_LABEL, RefreshFuture};
+    use crate::discovery::{ADDRESS_LABEL, DnsSdConfig, RefreshFuture, StaticConfig};
 
     /// Cases ported from Prometheus `TestTargetUpdatesOrder`
     /// (<https://github.com/prometheus/prometheus/blob/v0.315.1/discovery/manager_test.go#L52>).
@@ -893,19 +1087,10 @@ mod tests {
         manager = manager.with_update_interval(Duration::ZERO);
         assert_eq!(manager.update_interval, MIN_UPDATE_INTERVAL);
 
-        manager.add_provider("zero", ["job"], Duration::ZERO, Scripted::new(vec![]));
-        manager.add_provider("huge", ["job"], Duration::MAX, Scripted::new(vec![]));
-        manager.add_provider(
-            "plain",
-            ["job"],
-            Duration::from_secs(30),
-            Scripted::new(vec![]),
-        );
-
-        assert_eq!(manager.providers[0].refresh_interval, MIN_REFRESH_INTERVAL);
-        assert_eq!(manager.providers[1].refresh_interval, MAX_INTERVAL);
+        assert_eq!(clamp_refresh_interval(Duration::ZERO), MIN_REFRESH_INTERVAL);
+        assert_eq!(clamp_refresh_interval(Duration::MAX), MAX_INTERVAL);
         assert_eq!(
-            manager.providers[2].refresh_interval,
+            clamp_refresh_interval(Duration::from_secs(30)),
             Duration::from_secs(30),
             "an interval inside the range must be left alone"
         );
@@ -1697,5 +1882,641 @@ mod tests {
         manager.run(&sink).await;
 
         assert!(sink.updates.borrow().is_empty());
+    }
+
+    /// Service discovery configs per job, in the shape [`DiscoveryManager::apply_config`] takes.
+    fn apply(
+        manager: &mut DiscoveryManager,
+        jobs: &[(&str, &DiscoveryConfigs)],
+    ) -> Result<(), ApplyConfigError> {
+        manager.apply_config(jobs.iter().copied())
+    }
+
+    /// `static_configs` with one group per address, like `staticConfig` in the upstream tests.
+    fn static_sd(addresses: &[&str]) -> DiscoveryConfigs {
+        DiscoveryConfigs {
+            static_configs: addresses
+                .iter()
+                .map(|a| StaticConfig {
+                    targets: vec![(*a).to_owned()],
+                    ..StaticConfig::default()
+                })
+                .collect(),
+            ..DiscoveryConfigs::default()
+        }
+    }
+
+    fn dns_config(name: &str) -> DnsSdConfig {
+        DnsSdConfig {
+            names: vec![name.to_owned()],
+            record_type: "A".to_owned(),
+            port: 9100,
+            ..DnsSdConfig::default()
+        }
+    }
+
+    fn dns_sd(name: &str) -> DiscoveryConfigs {
+        DiscoveryConfigs {
+            dns_sd_configs: vec![dns_config(name)],
+            ..DiscoveryConfigs::default()
+        }
+    }
+
+    /// Registers `discoverer` as the running provider of `dns_sd(name)`, so the tests below can
+    /// script what it reports.
+    fn add_dns_provider(
+        manager: &mut DiscoveryManager,
+        name: &str,
+        jobs: &[&str],
+        refresh_interval: Duration,
+        discoverer: Box<dyn Discoverer + Send>,
+    ) {
+        manager.add_provider(name, jobs.iter().copied(), refresh_interval, discoverer);
+        let provider = manager.providers.last_mut().expect("registered");
+        provider.config = Some(ProviderConfig::Dns(dns_config(name)));
+    }
+
+    fn fast_manager() -> DiscoveryManager {
+        DiscoveryManager::new().with_update_interval(Duration::from_millis(100))
+    }
+
+    fn provider_names(manager: &DiscoveryManager) -> Vec<&str> {
+        manager.providers.iter().map(|p| p.name.as_str()).collect()
+    }
+
+    /// Runs `manager` until its next update and returns the addresses of each job in it.
+    async fn next_update(manager: &mut DiscoveryManager) -> BTreeMap<String, Vec<String>> {
+        let sink = Recorder::new(1);
+        tokio::time::timeout(Duration::from_secs(1), manager.run(&sink))
+            .await
+            .expect("an update within a second");
+        let updates = sink.updates.borrow();
+        updates[0]
+            .keys()
+            .map(|job| (job.clone(), addresses(&updates[0], job)))
+            .collect()
+    }
+
+    /// Runs `manager` until `sink` stops it, failing instead of hanging if it never does.
+    async fn run_to_break(manager: &mut DiscoveryManager, sink: &Recorder) {
+        tokio::time::timeout(Duration::from_secs(60), manager.run(sink))
+            .await
+            .expect("the sink must get all of its updates");
+    }
+
+    fn expected(jobs: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+        jobs.iter()
+            .map(|(job, addresses)| {
+                (
+                    (*job).to_owned(),
+                    addresses.iter().map(|a| (*a).to_owned()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// Ported from Prometheus `TestTargetSetTargetGroupsPresentOnStartup`
+    /// (<https://github.com/prometheus/prometheus/blob/v0.315.1/discovery/manager_test.go#L791>).
+    #[tokio::test(start_paused = true)]
+    async fn apply_config_reports_static_targets_promptly_on_startup() {
+        for update_interval in [Duration::from_millis(10), Duration::from_secs(100 * 3600)] {
+            let mut manager = DiscoveryManager::new().with_update_interval(update_interval);
+            apply(&mut manager, &[("prometheus", &static_sd(&["foo:9090"]))]).unwrap();
+
+            let sink = Recorder::new(1);
+            let early = tokio::time::timeout(Duration::from_millis(10), manager.run(&sink)).await;
+            assert!(early.is_err(), "nothing is sent within 10ms");
+
+            let started = Instant::now();
+            assert_eq!(
+                next_update(&mut manager).await,
+                expected(&[("prometheus", &["foo:9090"])])
+            );
+            assert!(started.elapsed() <= Duration::from_millis(300));
+        }
+    }
+
+    /// Ported from Prometheus `TestTargetSetTargetGroupsPresentOnConfigReload`
+    /// (<https://github.com/prometheus/prometheus/blob/v0.315.1/discovery/manager_test.go#L871>):
+    /// reloading an unchanged config sends the full state again.
+    #[tokio::test(start_paused = true)]
+    async fn an_unchanged_config_keeps_its_provider_and_sends_the_full_state() {
+        let mut manager = fast_manager();
+        let config = static_sd(&["foo:9090"]);
+        let want = expected(&[("prometheus", &["foo:9090"])]);
+        for _ in 0..2 {
+            apply(&mut manager, &[("prometheus", &config)]).unwrap();
+            assert_eq!(next_update(&mut manager).await, want);
+            assert_eq!(provider_names(&manager), ["static/0"]);
+        }
+    }
+
+    /// Ported from Prometheus `TestTargetSetTargetGroupsPresentOnConfigRename`
+    /// (<https://github.com/prometheus/prometheus/blob/v0.315.1/discovery/manager_test.go#L908>).
+    #[tokio::test(start_paused = true)]
+    async fn a_renamed_job_keeps_its_provider_and_targets() {
+        let mut manager = fast_manager();
+        let config = static_sd(&["foo:9090"]);
+        apply(&mut manager, &[("prometheus", &config)]).unwrap();
+        next_update(&mut manager).await;
+
+        apply(&mut manager, &[("prometheus2", &config)]).unwrap();
+        assert_eq!(
+            next_update(&mut manager).await,
+            expected(&[("prometheus2", &["foo:9090"])])
+        );
+        assert_eq!(provider_names(&manager), ["static/0"]);
+    }
+
+    /// Ported from Prometheus `TestTargetSetTargetGroupsPresentOnConfigDuplicateAndDeleteOriginal`
+    /// (<https://github.com/prometheus/prometheus/blob/v0.315.1/discovery/manager_test.go#L948>).
+    #[tokio::test(start_paused = true)]
+    async fn a_duplicated_job_keeps_the_targets_after_the_original_is_deleted() {
+        let mut manager = fast_manager();
+        let config = static_sd(&["foo:9090"]);
+        apply(&mut manager, &[("prometheus", &config)]).unwrap();
+        next_update(&mut manager).await;
+
+        apply(
+            &mut manager,
+            &[("prometheus", &config), ("prometheus2", &config)],
+        )
+        .unwrap();
+        assert_eq!(
+            next_update(&mut manager).await,
+            expected(&[
+                ("prometheus", &["foo:9090"]),
+                ("prometheus2", &["foo:9090"])
+            ])
+        );
+
+        apply(&mut manager, &[("prometheus2", &config)]).unwrap();
+        assert_eq!(
+            next_update(&mut manager).await,
+            expected(&[("prometheus2", &["foo:9090"])])
+        );
+        assert_eq!(provider_names(&manager), ["static/0"]);
+    }
+
+    /// Ported from Prometheus `TestTargetSetTargetGroupsPresentOnConfigChange`
+    /// (<https://github.com/prometheus/prometheus/blob/v0.315.1/discovery/manager_test.go#L991>).
+    /// A discoverer that takes 200ms to report stands in for `lockStaticConfig`.
+    #[tokio::test(start_paused = true)]
+    async fn an_added_job_is_empty_until_its_provider_reports_and_leaves_when_removed() {
+        let mut manager = fast_manager();
+        let config = static_sd(&["foo:9090"]);
+        apply(&mut manager, &[("prometheus", &config)]).unwrap();
+        next_update(&mut manager).await;
+
+        let (slow, _) = Scripted::slow(
+            vec![Ok(vec![group("g", &["bar:9090"])])],
+            Duration::from_millis(200),
+        );
+        add_dns_provider(
+            &mut manager,
+            "bar",
+            &["prometheus2"],
+            Duration::from_secs(60),
+            slow,
+        );
+        let bar = dns_sd("bar");
+        apply(
+            &mut manager,
+            &[("prometheus", &config), ("prometheus2", &bar)],
+        )
+        .unwrap();
+        assert_eq!(
+            next_update(&mut manager).await,
+            expected(&[("prometheus", &["foo:9090"]), ("prometheus2", &[])])
+        );
+        assert_eq!(
+            next_update(&mut manager).await,
+            expected(&[
+                ("prometheus", &["foo:9090"]),
+                ("prometheus2", &["bar:9090"])
+            ])
+        );
+
+        apply(&mut manager, &[("prometheus", &config)]).unwrap();
+        assert_eq!(
+            next_update(&mut manager).await,
+            expected(&[("prometheus", &["foo:9090"])])
+        );
+        assert_eq!(provider_names(&manager), ["static/0"]);
+        assert_eq!(manager.targets.len(), 1);
+        assert_eq!(manager.staged.len(), 1);
+    }
+
+    /// Ported from Prometheus `TestTargetSetRecreatesTargetGroupsOnConfigChange`
+    /// (<https://github.com/prometheus/prometheus/blob/v0.315.1/discovery/manager_test.go#L1059>).
+    #[tokio::test(start_paused = true)]
+    async fn a_changed_config_replaces_its_provider_and_targets() {
+        let mut manager = fast_manager();
+        let both = static_sd(&["foo:9090", "bar:9090"]);
+        apply(&mut manager, &[("prometheus", &both)]).unwrap();
+        assert_eq!(
+            next_update(&mut manager).await,
+            expected(&[("prometheus", &["bar:9090", "foo:9090"])])
+        );
+
+        apply(&mut manager, &[("prometheus", &static_sd(&["foo:9090"]))]).unwrap();
+        assert_eq!(
+            next_update(&mut manager).await,
+            expected(&[("prometheus", &["foo:9090"])])
+        );
+        assert_eq!(provider_names(&manager), ["static/1"]);
+    }
+
+    /// Ported from Prometheus `TestTargetSetRecreatesEmptyStaticConfigs`
+    /// (<https://github.com/prometheus/prometheus/blob/v0.315.1/discovery/manager_test.go#L1140>).
+    /// A job left without any discovery config is sent with no targets too.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_loses_its_targets_or_its_discovery_is_sent_empty() {
+        let no_targets = DiscoveryConfigs {
+            static_configs: vec![StaticConfig::default()],
+            ..DiscoveryConfigs::default()
+        };
+        for config in [no_targets, DiscoveryConfigs::default()] {
+            let mut manager = fast_manager();
+            apply(&mut manager, &[("prometheus", &static_sd(&["foo:9090"]))]).unwrap();
+            next_update(&mut manager).await;
+
+            apply(&mut manager, &[("prometheus", &config)]).unwrap();
+            assert_eq!(
+                next_update(&mut manager).await,
+                expected(&[("prometheus", &[])])
+            );
+            assert_eq!(provider_names(&manager), ["static/1"]);
+            assert!(manager.targets[0].is_empty());
+        }
+    }
+
+    /// Ported from Prometheus `TestIdenticalConfigurationsAreCoalesced`
+    /// (<https://github.com/prometheus/prometheus/blob/v0.315.1/discovery/manager_test.go#L1182>)
+    /// and `TestDiscovererConfigs` (#L1103), whose job has several groups.
+    #[tokio::test(start_paused = true)]
+    async fn jobs_with_equal_configs_share_one_provider() {
+        let mut manager = fast_manager();
+        let config = static_sd(&["foo:9090", "bar:9090", "baz:9090"]);
+        apply(
+            &mut manager,
+            &[("prometheus", &config), ("prometheus2", &config)],
+        )
+        .unwrap();
+        let all: &[&str] = &["bar:9090", "baz:9090", "foo:9090"];
+        assert_eq!(
+            next_update(&mut manager).await,
+            expected(&[("prometheus", all), ("prometheus2", all)])
+        );
+        assert_eq!(provider_names(&manager), ["static/0"]);
+    }
+
+    /// Negative control for keeping `Provider::passes` on the manager: with a ticker local to
+    /// `run`, every reload would refresh the unchanged provider again.
+    #[tokio::test(start_paused = true)]
+    async fn reloads_do_not_disturb_the_schedule_of_an_unchanged_provider() {
+        let mut manager = fast_manager();
+        let (provider, starts) = Scripted::slow(
+            (0..3)
+                .map(|i| Ok(vec![group("g", &[&i.to_string()])]))
+                .collect(),
+            Duration::ZERO,
+        );
+        let started = Instant::now();
+        add_dns_provider(
+            &mut manager,
+            "kept",
+            &["job"],
+            Duration::from_secs(10),
+            provider,
+        );
+
+        let kept = dns_sd("kept");
+        for i in 0..6 {
+            // Renames the job and adds another one every time.
+            let job = format!("job-{i}");
+            let other = static_sd(&[&format!("{i}:1")]);
+            apply(&mut manager, &[(&job, &kept), ("other", &other)]).unwrap();
+            let sink = Recorder::new(usize::MAX);
+            let _ = tokio::time::timeout(Duration::from_secs(4), manager.run(&sink)).await;
+            assert!(!addresses(&sink.updates.borrow()[0], &job).is_empty());
+        }
+        assert_eq!(
+            offsets(&starts, started),
+            [0, 10, 20].map(Duration::from_secs)
+        );
+    }
+
+    /// A reload while a pass is in flight must neither restart that pass nor lose its result.
+    #[tokio::test(start_paused = true)]
+    async fn a_reload_keeps_the_pass_in_flight() {
+        let mut manager = fast_manager();
+        let (provider, starts) = Scripted::slow(
+            vec![Ok(vec![group("g", &["1"])])],
+            Duration::from_millis(500),
+        );
+        let started = Instant::now();
+        add_dns_provider(
+            &mut manager,
+            "slow",
+            &["job"],
+            Duration::from_secs(60),
+            provider,
+        );
+
+        let sink = Recorder::new(usize::MAX);
+        let _ = tokio::time::timeout(Duration::from_millis(300), manager.run(&sink)).await;
+        assert!(sink.updates.borrow().is_empty());
+
+        apply(&mut manager, &[("job", &dns_sd("slow"))]).unwrap();
+        assert_eq!(next_update(&mut manager).await, expected(&[("job", &[])]));
+        assert_eq!(
+            next_update(&mut manager).await,
+            expected(&[("job", &["1"])])
+        );
+        assert_eq!(offsets(&starts, started), [Duration::ZERO]);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// A discoverer reports only what changed since its last pass, so a reload must keep the
+    /// deltas already taken from the providers that stay, and only those.
+    #[tokio::test(start_paused = true)]
+    async fn a_reload_during_a_send_keeps_the_staged_passes_of_the_providers_that_stay() {
+        let mut manager = fast_manager();
+        for name in ["gone", "kept"] {
+            add_dns_provider(
+                &mut manager,
+                name,
+                &[name],
+                Duration::from_millis(200),
+                Scripted::new(vec![
+                    Ok(vec![
+                        group("a", &[&format!("{name}-a")]),
+                        group("b", &[&format!("{name}-b")]),
+                    ]),
+                    Ok(vec![group("a", &[]), group("c", &[&format!("{name}-c")])]),
+                ]),
+            );
+        }
+        // Sends at 100ms; the second passes land at 200ms, during that call.
+        let stalled = Recorder::slow(1, Duration::from_secs(3600));
+        let _ = tokio::time::timeout(Duration::from_millis(300), manager.run(&stalled)).await;
+        assert!(manager.staged.iter().all(|s| s.len() == 2));
+
+        apply(&mut manager, &[("kept", &dns_sd("kept"))]).unwrap();
+        assert_eq!(
+            next_update(&mut manager).await,
+            expected(&[("kept", &["kept-b", "kept-c"])])
+        );
+    }
+
+    /// The first real targets must not wait longer because `apply_config` already sent the job
+    /// empty: that send must not grow the backoff. Covers the first config and a reload that adds
+    /// a slow provider.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_first_pass_after_apply_config_is_sent_as_soon_as_it_lands() {
+        for pass_ms in [500, 1_000, 3_300, 4_950, 7_500] {
+            let pass_duration = Duration::from_millis(pass_ms);
+            let mut manager = DiscoveryManager::new();
+            let kept = static_sd(&["foo:9090"]);
+            for jobs in [&["slow-0"][..], &["kept", "slow-1"]] {
+                if jobs.contains(&"kept") {
+                    apply(&mut manager, &[("kept", &kept)]).unwrap();
+                    next_update(&mut manager).await;
+                }
+                let slow_job = *jobs.last().unwrap();
+                let (slow, _) =
+                    Scripted::slow(vec![Ok(vec![group("g", &["bar:9090"])])], pass_duration);
+                add_dns_provider(
+                    &mut manager,
+                    slow_job,
+                    &[slow_job],
+                    Duration::from_secs(60),
+                    slow,
+                );
+                let slow_sd = dns_sd(slow_job);
+                let config: Vec<_> = jobs
+                    .iter()
+                    .map(|job| (*job, if *job == "kept" { &kept } else { &slow_sd }))
+                    .collect();
+                apply(&mut manager, &config).unwrap();
+
+                let sink = Recorder::new(2);
+                let started = Instant::now();
+                run_to_break(&mut manager, &sink).await;
+                let updates = sink.updates.borrow();
+                assert!(updates[0][slow_job].is_empty());
+                assert_eq!(addresses(&updates[1], slow_job), ["bar:9090"]);
+                let late = started.elapsed() - pass_duration;
+                assert!(
+                    late <= Duration::from_millis(200),
+                    "{jobs:?}: a pass of {pass_duration:?} was sent {late:?} after it landed"
+                );
+            }
+        }
+    }
+
+    /// Only the send that carries nothing but a reload is left out of the throttle: every later
+    /// one counts, also when a provider updates all the time.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_provider_is_throttled_after_apply_config() {
+        let mut manager = DiscoveryManager::new();
+        let passes = (0..100)
+            .map(|i| Ok(vec![group("g", &[&i.to_string()])]))
+            .collect();
+        let mut durations = vec![Duration::ZERO; 100];
+        durations[0] = Duration::from_millis(150);
+        let (busy, _) = Scripted::with_durations(passes, durations);
+        add_dns_provider(
+            &mut manager,
+            "busy",
+            &["job"],
+            Duration::from_millis(100),
+            busy,
+        );
+        apply(&mut manager, &[("job", &dns_sd("busy"))]).unwrap();
+
+        let sink = Recorder::new(6);
+        run_to_break(&mut manager, &sink).await;
+        assert!(sink.updates.borrow()[0]["job"].is_empty());
+        let gaps = sink.gaps();
+        assert_eq!(gaps[0], Duration::from_millis(100));
+        assert!(gaps.windows(2).all(|w| w[1] > w[0]), "{gaps:?}");
+    }
+
+    /// A pass merged by a `run` that was cancelled before sending it counts towards the throttle
+    /// of the next `run`, even if a reload happens in between.
+    #[tokio::test(start_paused = true)]
+    async fn an_unsent_pass_from_a_cancelled_run_counts_towards_the_throttle() {
+        let mut manager = DiscoveryManager::new();
+        add_dns_provider(
+            &mut manager,
+            "busy",
+            &["job"],
+            Duration::from_millis(200),
+            Scripted::counting(100),
+        );
+        let sink = Recorder::new(usize::MAX);
+        let _ = tokio::time::timeout(Duration::from_millis(50), manager.run(&sink)).await;
+        assert!(sink.updates.borrow().is_empty());
+
+        apply(&mut manager, &[("job", &dns_sd("busy"))]).unwrap();
+        assert!(manager.pending);
+        // Sends at 100ms, before the next pass at 150ms.
+        let sink = Recorder::new(3);
+        run_to_break(&mut manager, &sink).await;
+        assert_eq!(sink.gaps(), [150, 225].map(Duration::from_millis));
+    }
+
+    /// The full state a reload asks for must go out again if `run` is cancelled while the sink
+    /// works on it, although no pass is unsent.
+    #[tokio::test(start_paused = true)]
+    async fn a_reload_send_cancelled_mid_call_is_sent_again() {
+        let mut manager = fast_manager();
+        let config = static_sd(&["foo:9090"]);
+        apply(&mut manager, &[("prometheus", &config)]).unwrap();
+        next_update(&mut manager).await;
+
+        apply(&mut manager, &[("renamed", &config)]).unwrap();
+        let stalled = Recorder::slow(1, Duration::from_secs(3600));
+        let _ = tokio::time::timeout(Duration::from_millis(300), manager.run(&stalled)).await;
+        assert_eq!(stalled.updates.borrow().len(), 1);
+        assert!(!manager.pending);
+        assert_eq!(
+            next_update(&mut manager).await,
+            expected(&[("renamed", &["foo:9090"])])
+        );
+    }
+
+    /// A first pass that lands while the sink works on the send of a reload goes out right after
+    /// that call.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_that_lands_during_a_reload_send_follows_it_promptly() {
+        let mut manager = DiscoveryManager::new();
+        let (slow, _) = Scripted::slow(
+            vec![Ok(vec![group("g", &["bar:9090"])])],
+            Duration::from_secs(1),
+        );
+        add_dns_provider(
+            &mut manager,
+            "slow",
+            &["job"],
+            Duration::from_secs(60),
+            slow,
+        );
+        apply(&mut manager, &[("job", &dns_sd("slow"))]).unwrap();
+
+        // Called at 100ms and busy until 3.1s; the pass lands at 1s.
+        let sink = Recorder::slow(2, Duration::from_secs(3));
+        run_to_break(&mut manager, &sink).await;
+        assert_eq!(addresses(&sink.updates.borrow()[1], "job"), ["bar:9090"]);
+        assert_eq!(sink.gaps(), [Duration::from_millis(3_100)]);
+    }
+
+    /// Removing the last job must reach the sink, and `run` must return afterwards.
+    #[tokio::test(start_paused = true)]
+    async fn removing_every_job_sends_one_empty_update() {
+        let mut manager = fast_manager();
+        apply(&mut manager, &[("job", &static_sd(&["foo:9090"]))]).unwrap();
+        next_update(&mut manager).await;
+
+        // Applied twice, because a second reload before the next `run` must not forget the removal.
+        apply(&mut manager, &[]).unwrap();
+        apply(&mut manager, &[]).unwrap();
+        for want in [1, 0] {
+            let sink = Recorder::new(usize::MAX);
+            tokio::time::timeout(Duration::from_secs(1), manager.run(&sink))
+                .await
+                .expect("run returns without providers");
+            assert_eq!(*sink.updates.borrow(), vec![BTreeMap::new(); want]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_first_config_sends_nothing() {
+        let mut manager = fast_manager();
+        apply(&mut manager, &[]).unwrap();
+        let sink = Recorder::new(1);
+        manager.run(&sink).await;
+        assert!(sink.updates.borrow().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_reload_leaves_the_manager_as_it_was() {
+        let mut manager = fast_manager();
+        let config = static_sd(&["foo:9090"]);
+        apply(&mut manager, &[("prometheus", &config)]).unwrap();
+        let want = expected(&[("prometheus", &["foo:9090"])]);
+        assert_eq!(next_update(&mut manager).await, want);
+
+        // An A lookup needs a port, which is checked when the provider is built.
+        let mut invalid = dns_sd("bad");
+        invalid.dns_sd_configs[0].port = 0;
+        let err = apply(
+            &mut manager,
+            &[("new", &static_sd(&["bar:9090"])), ("bad", &invalid)],
+        )
+        .expect_err("invalid DNS config");
+        assert!(
+            matches!(&err, ApplyConfigError::Provider { job, .. } if job == "bad"),
+            "{err:?}"
+        );
+        assert!(!manager.resend, "nothing changed, so nothing to send");
+        assert_eq!(provider_names(&manager), ["static/0"]);
+
+        // The failed reload used up no provider number either.
+        let other = static_sd(&["bar:9090"]);
+        apply(&mut manager, &[("prometheus", &config), ("other", &other)]).unwrap();
+        assert_eq!(provider_names(&manager), ["static/0", "static/1"]);
+        assert_eq!(
+            next_update(&mut manager).await,
+            expected(&[("other", &["bar:9090"]), ("prometheus", &["foo:9090"])])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reload_leaves_hand_registered_providers_alone() {
+        let mut manager = fast_manager();
+        manager.add_provider(
+            "custom",
+            ["prometheus", "custom_job"],
+            Duration::from_secs(60),
+            Scripted::new(vec![Ok(vec![group("g", &["1"])])]),
+        );
+        apply(&mut manager, &[("prometheus", &static_sd(&["2"]))]).unwrap();
+        assert_eq!(
+            next_update(&mut manager).await,
+            expected(&[("custom_job", &["1"]), ("prometheus", &["1", "2"])])
+        );
+        apply(&mut manager, &[]).unwrap();
+        assert_eq!(
+            next_update(&mut manager).await,
+            expected(&[("custom_job", &["1"]), ("prometheus", &["1"])])
+        );
+    }
+
+    /// Adversarial input: 40k jobs with a config each, of which a reload changes one.
+    #[test]
+    fn reloading_many_jobs_does_not_compare_every_pair_of_configs() {
+        const JOBS: usize = 40_000;
+        let mut configs: Vec<(String, DiscoveryConfigs)> = (0..JOBS)
+            .map(|i| (format!("job-{i}"), dns_sd(&format!("n{i}.example.com"))))
+            .collect();
+        let mut manager = fast_manager();
+        manager
+            .apply_config(configs.iter().map(|(job, sd)| (job.as_str(), sd)))
+            .unwrap();
+        configs[7].1 = dns_sd("changed.example.com");
+        manager
+            .apply_config(configs.iter().map(|(job, sd)| (job.as_str(), sd)))
+            .unwrap();
+
+        assert_eq!(manager.providers.len(), JOBS);
+        assert_eq!(manager.providers[7].name, "dns/8");
+        assert_eq!(manager.providers[JOBS - 1].name, format!("dns/{JOBS}"));
+        assert_eq!(
+            manager.providers[JOBS - 1].subs,
+            ["job-7".to_owned()].into()
+        );
     }
 }
