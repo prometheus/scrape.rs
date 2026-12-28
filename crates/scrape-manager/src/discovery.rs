@@ -207,7 +207,7 @@ impl StaticConfig {
 /// When serialized or deserialized directly with Serde, `TargetGroup` uses the same
 /// `{ "targets": ["host:port", ...], "labels": { ... } }` wire format as Prometheus's
 /// `targetgroup.Group`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TargetGroup {
     /// Discovered target label sets (each containing at least [`ADDRESS_LABEL`]).
     pub targets: Vec<LabelSet>,

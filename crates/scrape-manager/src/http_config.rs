@@ -155,7 +155,7 @@ where
 }
 
 /// Sensitive string value that redacts to `<secret>` when serialized (`common/config.Secret`).
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct Secret(pub String);
 
 impl Secret {
@@ -214,7 +214,7 @@ impl<'de> Deserialize<'de> for Secret {
 }
 
 /// TLS protocol version (`common/config.TLSVersion`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TlsVersion {
     /// TLS 1.0 (`0x0301`).
     TLS10,
@@ -311,7 +311,7 @@ impl<'de> Deserialize<'de> for TlsVersion {
 }
 
 /// TLS connection configuration (`common/config.TLSConfig`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct TlsConfig {
     /// Inline CA certificate PEM.
@@ -545,7 +545,7 @@ impl TlsConfig {
 }
 
 /// HTTP Basic authentication credentials (`common/config.BasicAuth`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct BasicAuth {
     /// Inline username.
@@ -608,7 +608,7 @@ impl BasicAuth {
 }
 
 /// HTTP `Authorization` header configuration (`common/config.Authorization`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Authorization {
     /// Authorization scheme (defaults to `"Bearer"`).
@@ -662,7 +662,7 @@ impl Authorization {
 ///
 /// [`fmt::Debug`] and [`serde::Serialize`] redact passwords in `proxy_url` to `"xxxxx"` and
 /// [`Secret`] entries in `proxy_connect_header` to `"<secret>"`.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProxyConfig {
     /// HTTP proxy server URL.
@@ -737,7 +737,7 @@ impl ProxyConfig {
 }
 
 /// OAuth2 client configuration (`common/config.OAuth2`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OAuth2 {
     /// OAuth2 client identifier.
@@ -844,7 +844,7 @@ impl OAuth2 {
 }
 
 /// Configuration for a single HTTP request header (`common/config.Header`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Header {
     /// Plaintext header values.
@@ -905,7 +905,7 @@ pub fn canonical_header_key(name: &str) -> String {
 }
 
 /// Custom HTTP request headers map (`common/config.Headers`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Headers {
     /// Map of header name to [`Header`] configuration.
     #[serde(flatten)]
@@ -949,7 +949,7 @@ fn default_true() -> bool {
 /// Both [`fmt::Debug`] and [`serde::Serialize`] irreversibly redact [`Secret`] fields to
 /// `"<secret>"` and `proxy_url` passwords to `"xxxxx"`, so serializing a config is intentionally
 /// lossy for secret values.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HttpClientConfig {
     /// HTTP basic authentication credentials.

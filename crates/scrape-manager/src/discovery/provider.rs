@@ -14,13 +14,11 @@
 //! Providers planned from service discovery configs (`Manager.registerProviders`).
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
 use super::{
     Discoverer, DiscoveryConfigs, DiscoveryError, DnsDiscovery, DnsSdConfig,
-    KubernetesAttachMetadataConfig, KubernetesNamespaceDiscovery, KubernetesPodDiscovery,
-    KubernetesRole, KubernetesSdConfig, KubernetesSelectorConfig, RefreshFuture, TargetGroup,
+    KubernetesPodDiscovery, KubernetesRole, KubernetesSdConfig, RefreshFuture, TargetGroup,
     resolve_static_configs,
 };
 
@@ -66,7 +64,7 @@ impl Discoverer for StaticDiscovery {
 }
 
 /// The config a provider is built from. Equal configs share one provider.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) enum ProviderConfig {
     Static(Vec<TargetGroup>),
     Dns(DnsSdConfig),
@@ -99,72 +97,6 @@ impl ProviderConfig {
                 Box::new(KubernetesPodDiscovery::new((**cfg).clone())?),
             ),
         })
-    }
-}
-
-/// Written by hand because the config types do not implement [`Hash`].
-impl Hash for ProviderConfig {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.mechanism().hash(state);
-        // Destructured without `..` so that a new field must be hashed or explicitly left out.
-        match self {
-            Self::Static(groups) => {
-                state.write_usize(groups.len());
-                for TargetGroup {
-                    targets,
-                    labels,
-                    source,
-                } in groups
-                {
-                    (targets, labels, source).hash(state);
-                }
-            }
-            Self::Dns(DnsSdConfig {
-                names,
-                refresh_interval,
-                record_type,
-                port,
-            }) => (names, refresh_interval, record_type, port).hash(state),
-            Self::Kubernetes(cfg) => {
-                let KubernetesSdConfig {
-                    api_server,
-                    role,
-                    kubeconfig_file,
-                    // NOTE: left out of the hash, which is enough because equal configs still get
-                    // equal hashes and `==` compares it. Its serialized form redacts secrets, so
-                    // it cannot stand in for the value. Configs that differ only here are compared
-                    // pairwise, which is slow only for thousands of them.
-                    http_client_config: _,
-                    namespaces:
-                        KubernetesNamespaceDiscovery {
-                            own_namespace,
-                            names,
-                        },
-                    selectors,
-                    attach_metadata:
-                        KubernetesAttachMetadataConfig {
-                            node,
-                            namespace,
-                            deployment,
-                            job,
-                            cronjob,
-                        },
-                } = &**cfg;
-                (
-                    api_server,
-                    role,
-                    kubeconfig_file,
-                    own_namespace,
-                    names,
-                    (node, namespace, deployment, job, cronjob),
-                )
-                    .hash(state);
-                state.write_usize(selectors.len());
-                for KubernetesSelectorConfig { role, label, field } in selectors {
-                    (role, label, field).hash(state);
-                }
-            }
-        }
     }
 }
 
@@ -327,9 +259,6 @@ fn check_supported(job: &str, sd: &DiscoveryConfigs) -> Result<(), ApplyConfigEr
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-    use std::hash::{BuildHasher, RandomState};
-
     use super::*;
     use crate::config::{ScrapeConfig as YamlScrapeConfig, load};
 
@@ -469,20 +398,9 @@ scrape_configs:
         );
     }
 
-    /// Number of distinct hashes among the planned configs.
-    fn distinct_hashes(planned: &[PlannedProvider]) -> usize {
-        let hasher = RandomState::new();
-        planned
-            .iter()
-            .map(|p| hasher.hash_one(&p.config))
-            .collect::<HashSet<u64>>()
-            .len()
-    }
-
     #[test]
     fn keeps_kubernetes_configs_with_distinct_secrets_apart() {
-        // NOTE: `http_client_config` is not hashed, so all three hash alike and only `==` tells
-        // `a` from `b`. `==` must compare the unredacted passwords.
+        // The configs must be compared by their unredacted passwords.
         let configs = scrape_configs(
             r"
 scrape_configs:
@@ -502,57 +420,6 @@ scrape_configs:
             summary(&planned),
             [("kubernetes", vec!["a"]), ("kubernetes", vec!["b", "c"])]
         );
-        assert_eq!(distinct_hashes(&planned), 1);
-    }
-
-    #[test]
-    fn hashes_every_field_that_tells_configs_apart() {
-        let configs = scrape_configs(
-            r"
-scrape_configs:
-- job_name: static
-  static_configs: [{targets: ['h:1']}]
-- job_name: static-target
-  static_configs: [{targets: ['h:2']}]
-- job_name: static-label
-  static_configs: [{targets: ['h:1'], labels: {env: prød}}]
-- job_name: dns
-  dns_sd_configs: [{names: [n], type: A, port: 1}]
-- job_name: dns-name
-  dns_sd_configs: [{names: [m], type: A, port: 1}]
-- job_name: dns-type
-  dns_sd_configs: [{names: [n], type: AAAA, port: 1}]
-- job_name: dns-port
-  dns_sd_configs: [{names: [n], type: A, port: 2}]
-- job_name: dns-interval
-  dns_sd_configs: [{names: [n], type: A, port: 1, refresh_interval: 5s}]
-- job_name: plain
-  kubernetes_sd_configs: [{role: pod}]
-- job_name: label
-  kubernetes_sd_configs: [{role: pod, selectors: [{role: pod, label: app=svc}]}]
-- job_name: label-ü
-  kubernetes_sd_configs: [{role: pod, selectors: [{role: pod, label: app=svc-2}]}]
-- job_name: field
-  kubernetes_sd_configs: [{role: pod, selectors: [{role: pod, field: app=svc}]}]
-- job_name: field-ü
-  kubernetes_sd_configs: [{role: pod, selectors: [{role: pod, field: app=svc-ü}]}]
-- job_name: selector-role
-  kubernetes_sd_configs: [{role: pod, selectors: [{role: node, label: app=svc}]}]
-- job_name: node
-  kubernetes_sd_configs: [{role: pod, attach_metadata: {node: true}}]
-- job_name: namespace
-  kubernetes_sd_configs: [{role: pod, attach_metadata: {namespace: true}}]
-- job_name: deployment
-  kubernetes_sd_configs: [{role: pod, attach_metadata: {deployment: true}}]
-- job_name: job
-  kubernetes_sd_configs: [{role: pod, attach_metadata: {job: true}}]
-- job_name: cronjob
-  kubernetes_sd_configs: [{role: pod, attach_metadata: {cronjob: true}}]
-",
-        );
-        let planned = plan(&configs).expect("supported");
-        assert_eq!(planned.len(), configs.len());
-        assert_eq!(distinct_hashes(&planned), configs.len());
     }
 
     #[test]

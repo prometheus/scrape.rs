@@ -458,12 +458,18 @@ impl DiscoveryManager {
     /// Every pass taken off a provider is kept in the manager's state, so returning or cancelling
     /// mid-run drops no delta a discoverer has already accounted for. Calling `run` again resumes
     /// from the target sets built so far, and sends any change the sink has not been handed yet as
-    /// promptly as a fresh one. It also resumes each provider's schedule and a pass that was in
-    /// flight, rather than refreshing again, so every `run` must use the same Tokio runtime.
+    /// soon as a fresh one would. It also resumes each provider's schedule and a pass that was in
+    /// flight, rather than refreshing again.
+    ///
+    /// # Runtime
+    ///
+    /// Every `run` must use the same Tokio runtime, because providers keep their timers and any
+    /// refresh in progress between calls. If the earlier runtime was shut down, Tokio panics; if it
+    /// is no longer being driven, providers stop refreshing.
     ///
     /// # Panics
     ///
-    /// Panics inside Tokio if an earlier `run` used a runtime that has since been shut down.
+    /// Panics if an earlier `run` used a runtime that has since been shut down.
     pub async fn run<S: DiscoverySink>(&mut self, sink: &S) {
         let Self {
             providers,
@@ -1978,7 +1984,7 @@ mod tests {
     /// Ported from Prometheus `TestTargetSetTargetGroupsPresentOnStartup`
     /// (<https://github.com/prometheus/prometheus/blob/v0.315.1/discovery/manager_test.go#L791>).
     #[tokio::test(start_paused = true)]
-    async fn apply_config_reports_static_targets_promptly_on_startup() {
+    async fn apply_config_reports_static_targets_on_startup() {
         for update_interval in [Duration::from_millis(10), Duration::from_secs(100 * 3600)] {
             let mut manager = DiscoveryManager::new().with_update_interval(update_interval);
             apply(&mut manager, &[("prometheus", &static_sd(&["foo:9090"]))]).unwrap();
@@ -2391,7 +2397,7 @@ mod tests {
     /// A first pass that lands while the sink works on the send of a reload goes out right after
     /// that call.
     #[tokio::test(start_paused = true)]
-    async fn a_pass_that_lands_during_a_reload_send_follows_it_promptly() {
+    async fn a_pass_that_lands_during_a_reload_send_goes_out_right_after() {
         let mut manager = DiscoveryManager::new();
         let (slow, _) = Scripted::slow(
             vec![Ok(vec![group("g", &["bar:9090"])])],
