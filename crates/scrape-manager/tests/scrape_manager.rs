@@ -59,6 +59,7 @@ impl TargetFetcher for SimulatedLatencyFetcher {
         Ok(FetchedScrape {
             body,
             format: Format::from(FMT_TEXT),
+            format_warning: None,
             scrape_timestamp_ms: 1_700_000_000_000,
             fetch_duration: delay + Duration::from_millis(5),
             wire_bytes: self.payload.len(),
@@ -515,6 +516,7 @@ fn non_send_local_set_compatibility_for_thread_per_core_runtimes() {
             Ok(FetchedScrape {
                 body,
                 format: Format::from(FMT_TEXT),
+                format_warning: None,
                 scrape_timestamp_ms: 1_700_000_000_000,
                 fetch_duration: Duration::from_micros(50),
                 wire_bytes: self.payload.len(),
@@ -613,6 +615,7 @@ async fn cooperative_arrow_decode_reports_partial_errors_reclaims_pools_on_break
                     Ok(FetchedScrape {
                         body,
                         format: Format::TEXT,
+                        format_warning: None,
                         scrape_timestamp_ms: 1_700_000_000_000,
                         fetch_duration: Duration::from_millis(1),
                         wire_bytes: bytes.len(),
@@ -624,6 +627,7 @@ async fn cooperative_arrow_decode_reports_partial_errors_reclaims_pools_on_break
                     Ok(FetchedScrape {
                         body,
                         format: Format::OPEN_METRICS_1_0_0,
+                        format_warning: None,
                         scrape_timestamp_ms: 1_700_000_000_000,
                         fetch_duration: Duration::from_millis(1),
                         wire_bytes: bytes.len(),

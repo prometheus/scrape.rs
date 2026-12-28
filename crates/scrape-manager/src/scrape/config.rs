@@ -17,7 +17,7 @@ use std::time::Duration;
 
 #[cfg(feature = "arrow")]
 use prometheus_expfmt::arrow::{DecodeBudget, DecodeOptions};
-use prometheus_expfmt::format::EscapingScheme;
+use prometheus_expfmt::format::{DEFAULT_SCRAPE_PROTOCOLS, EscapingScheme, ScrapeProtocol};
 
 use crate::scrape::ScrapeError;
 
@@ -270,8 +270,14 @@ pub struct ScrapeConfig {
     pub jitter_seed: u64,
     /// Sequential vs bounded-concurrent scheduling policy.
     pub scheduling: SchedulingMode,
-    /// Advertise `application/openmetrics-text` in the `Accept` header when `true`.
-    pub enable_open_metrics: bool,
+    /// Protocols advertised in the `Accept` header, in order of preference.
+    ///
+    /// With [`ScrapeProtocol::PrometheusProto`], histograms with native buckets have no classic
+    /// `_bucket`, `_sum` and `_count` series, and float histograms are dropped.
+    pub scrape_protocols: Vec<ScrapeProtocol>,
+    /// Protocol that decodes responses whose `Content-Type` is missing, invalid, or unsupported.
+    /// When `None`, those scrapes fail with [`ScrapeError::ContentType`].
+    pub fallback_scrape_protocol: Option<ScrapeProtocol>,
     /// UTF-8 metric/label name escaping scheme advertised in `Accept`.
     pub escaping_scheme: EscapingScheme,
     /// Negotiate and transparently decompress `Content-Encoding: gzip` responses when `true`.
@@ -304,7 +310,8 @@ impl Default for ScrapeConfig {
             initial_delay: Duration::ZERO,
             jitter_seed: 0,
             scheduling: SchedulingMode::default(),
-            enable_open_metrics: true,
+            scrape_protocols: DEFAULT_SCRAPE_PROTOCOLS.to_vec(),
+            fallback_scrape_protocol: None,
             escaping_scheme: EscapingScheme::default(),
             enable_compression: true,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
@@ -365,10 +372,17 @@ impl ScrapeConfig {
         self
     }
 
-    /// Sets [`ScrapeConfig::enable_open_metrics`].
+    /// Sets [`ScrapeConfig::scrape_protocols`].
     #[must_use]
-    pub const fn with_enable_open_metrics(mut self, enable: bool) -> Self {
-        self.enable_open_metrics = enable;
+    pub fn with_scrape_protocols(mut self, protocols: impl Into<Vec<ScrapeProtocol>>) -> Self {
+        self.scrape_protocols = protocols.into();
+        self
+    }
+
+    /// Sets [`ScrapeConfig::fallback_scrape_protocol`].
+    #[must_use]
+    pub const fn with_fallback_scrape_protocol(mut self, protocol: ScrapeProtocol) -> Self {
+        self.fallback_scrape_protocol = Some(protocol);
         self
     }
 
