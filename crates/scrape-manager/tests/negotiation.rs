@@ -30,8 +30,9 @@ const BLANK_MESSAGE: &str = "non-compliant scrape target sending blank Content-T
 /// to the request head.
 async fn serve_once(
     headers: &'static [u8],
-    body: &'static [u8],
+    body: &[u8],
 ) -> (ScrapeTarget, tokio::task::JoinHandle<String>) {
+    let body = body.to_vec();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let server = tokio::spawn(async move {
@@ -46,7 +47,7 @@ async fn serve_once(
         let mut resp = b"HTTP/1.1 200 OK\r\nConnection: close\r\n".to_vec();
         resp.extend_from_slice(headers);
         resp.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
-        resp.extend_from_slice(body);
+        resp.extend_from_slice(&body);
         sock.write_all(&resp).await.expect("write");
         String::from_utf8(head).expect("request head is UTF-8")
     });
@@ -62,7 +63,7 @@ fn manager(config: ScrapeConfig) -> ScrapeManager {
 async fn fetch(
     config: ScrapeConfig,
     headers: &'static [u8],
-    body: &'static [u8],
+    body: &[u8],
 ) -> Result<FetchedScrape, ScrapeError> {
     let (target, server) = serve_once(headers, body).await;
     let result = manager(config).scrape_once_raw(&target).await;
@@ -220,39 +221,74 @@ async fn empty_body_succeeds_with_any_content_type() {
 
 #[cfg(feature = "arrow")]
 mod arrow {
+    use std::io::Write;
     use std::ops::ControlFlow;
     use std::sync::Mutex;
 
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
     use prometheus_expfmt::arrow::OtapMetricRecords;
+    use prometheus_expfmt::dto;
     use prometheus_expfmt::format::DEFAULT_PROTO_FIRST_SCRAPE_PROTOCOLS;
     use prometheus_scrape_manager::scrape::{ArrowScrapeSink, ManagerStats, ScrapeReport};
+    use prost::Message;
 
     use super::*;
 
-    /// A delimited `MetricFamily` `h` with one native histogram: schema 0, count 1, sum 1, and one
-    /// observation in the positive bucket at offset 0.
-    const NATIVE_HISTOGRAM: &[u8] = b"\x1f\x0a\x01h\x18\x04\x22\x18\x3a\x16\
-        \x08\x01\
-        \x11\x00\x00\x00\x00\x00\x00\xf0\x3f\
-        \x28\x00\
-        \x62\x04\x08\x00\x10\x01\
-        \x6a\x01\x02";
+    /// Encodes `histogram` as the only metric of a delimited `MetricFamily` named `h`.
+    fn encode(histogram: dto::Histogram) -> Vec<u8> {
+        dto::MetricFamily {
+            name: "h".to_owned(),
+            r#type: dto::MetricType::Histogram as i32,
+            metric: vec![dto::Metric {
+                histogram: Some(histogram),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode_length_delimited_to_vec()
+    }
 
-    /// [`NATIVE_HISTOGRAM`] with one classic bucket on top: `le="1"` with a cumulative count of 1.
-    const CLASSIC_AND_NATIVE_HISTOGRAM: &[u8] = b"\x2c\x0a\x01h\x18\x04\x22\x25\x3a\x23\
-        \x08\x01\
-        \x11\x00\x00\x00\x00\x00\x00\xf0\x3f\
-        \x1a\x0b\x08\x01\x11\x00\x00\x00\x00\x00\x00\xf0\x3f\
-        \x28\x00\
-        \x62\x04\x08\x00\x10\x01\
-        \x6a\x01\x02";
+    /// Schema 0 with one observation in the positive bucket at offset 0.
+    fn native_histogram() -> dto::Histogram {
+        dto::Histogram {
+            sample_count: 1,
+            sample_sum: 1.0,
+            schema: 0,
+            positive_span: vec![dto::BucketSpan {
+                offset: 0,
+                length: 1,
+            }],
+            positive_delta: vec![1],
+            ..Default::default()
+        }
+    }
 
-    /// A delimited `MetricFamily` `h` with one classic histogram: count 1.5, sum 1, and one bucket
-    /// `le="1"` with a cumulative count of 1.5.
-    const FLOAT_CLASSIC_HISTOGRAM: &[u8] = b"\x2f\x0a\x01h\x18\x04\x22\x28\x3a\x26\
-        \x21\x00\x00\x00\x00\x00\x00\xf8\x3f\
-        \x11\x00\x00\x00\x00\x00\x00\xf0\x3f\
-        \x1a\x12\x21\x00\x00\x00\x00\x00\x00\xf8\x3f\x11\x00\x00\x00\x00\x00\x00\xf0\x3f";
+    /// [`native_histogram`] with a classic `le="1"` bucket for the same observation.
+    fn classic_and_native_histogram() -> dto::Histogram {
+        dto::Histogram {
+            bucket: vec![dto::Bucket {
+                upper_bound: 1.0,
+                cumulative_count: 1,
+                ..Default::default()
+            }],
+            ..native_histogram()
+        }
+    }
+
+    /// Only a classic `le="1"` bucket, with a fractional count.
+    fn float_classic_histogram() -> dto::Histogram {
+        dto::Histogram {
+            sample_count_float: 1.5,
+            sample_sum: 1.0,
+            bucket: vec![dto::Bucket {
+                upper_bound: 1.0,
+                cumulative_count_float: 1.5,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
 
     #[derive(Default)]
     struct Batches(Mutex<Vec<OtapMetricRecords>>);
@@ -272,7 +308,7 @@ mod arrow {
     async fn scrape(
         config: ScrapeConfig,
         headers: &'static [u8],
-        body: &'static [u8],
+        body: &[u8],
     ) -> (ScrapeReport, Vec<OtapMetricRecords>, ManagerStats) {
         let (target, server) = serve_once(headers, body).await;
         let manager = manager(config);
@@ -296,7 +332,7 @@ mod arrow {
         let (report, batches, _) = scrape(
             config,
             b"Content-Type: application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited\r\n",
-            NATIVE_HISTOGRAM,
+            &encode(native_histogram()),
         )
         .await;
         assert!(report.up, "{report:?}");
@@ -326,7 +362,7 @@ mod arrow {
             let (report, batches, _) = scrape(
                 config.scrape_configs[0].to_runtime_scrape_config(),
                 b"Content-Type: application/vnd.google.protobuf\r\n",
-                CLASSIC_AND_NATIVE_HISTOGRAM,
+                &encode(classic_and_native_histogram()),
             )
             .await;
             assert!(report.up, "{report:?}");
@@ -348,7 +384,7 @@ mod arrow {
         let (report, batches, _) = scrape(
             config,
             b"Content-Type: application/vnd.google.protobuf\r\n",
-            FLOAT_CLASSIC_HISTOGRAM,
+            &encode(float_classic_histogram()),
         )
         .await;
         assert!(report.up, "{report:?}");
@@ -359,18 +395,20 @@ mod arrow {
 
     #[tokio::test]
     async fn missing_content_type_without_fallback_reports_the_target_down() {
-        // `a 1\n`, compressed.
-        const GZIP_BODY: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x4b\x54\x30\xe4\x02\x00\x36\xe7\x1b\xbc\x04\x00\x00\x00";
+        let body = b"a 1\n";
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(body).expect("compress");
+        let gzip_body = gz.finish().expect("compress");
         let (report, batches, stats) = scrape(
             ScrapeConfig::new("a"),
             b"Content-Encoding: gzip\r\n",
-            GZIP_BODY,
+            &gzip_body,
         )
         .await;
         assert!(!report.up);
         assert_eq!(report.error.as_deref(), Some(BLANK_MESSAGE));
-        assert_eq!(report.wire_bytes, GZIP_BODY.len());
-        assert_eq!(report.uncompressed_bytes, b"a 1\n".len());
+        assert_eq!(report.wire_bytes, gzip_body.len());
+        assert_eq!(report.uncompressed_bytes, body.len());
         assert_eq!(report.format_warning, None);
         assert!(batches.is_empty());
         assert_eq!((stats.scrapes_failed, stats.scrapes_succeeded), (1, 0));
