@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 
 use prometheus_relabel::ValidationScheme;
 use prometheus_scrape_manager::config::{
-    Config, GlobalConfig, ScrapeProtocol, generate_checksum, load, load_file, load_file_with_env,
+    Config, GlobalConfig, ScrapeProtocol, expand_single_dir_glob, generate_checksum, load,
+    load_file, load_file_with_env,
 };
 use prometheus_scrape_manager::discovery::TargetGroup;
 use prometheus_scrape_manager::http_config::{
@@ -672,6 +673,76 @@ fn test_prometheus_generate_checksum() {
         orig_checksum,
         generate_checksum(&cfg_with_both).expect("restored sc checksum")
     );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_prometheus_scrape_config_files_and_rule_files_patterns() {
+    let tmp = std::env::temp_dir().join(format!(
+        "prom_scrape_rs_patterns_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    for file in ["team1-b/a", "team1/a", "team1/b", "team2/a", "jobs*"] {
+        let path = tmp.join(format!("{file}.yml"));
+        std::fs::create_dir_all(path.parent().unwrap()).expect("create temp dir");
+        std::fs::write(path, format!("scrape_configs: [{{job_name: '{file}'}}]")).unwrap();
+    }
+    std::os::unix::fs::symlink("missing", tmp.join("broken.yml")).expect("create symlink");
+    let cfg_path = tmp.join("config.yml");
+    let jobs = |pattern: &str| -> Result<Vec<String>, String> {
+        std::fs::write(&cfg_path, format!("scrape_config_files: ['{pattern}']\n")).unwrap();
+        let scfgs = load_file(&cfg_path, false, false)
+            .unwrap()
+            .get_scrape_configs()?;
+        Ok(scfgs.into_iter().map(|s| s.job_name).collect())
+    };
+
+    for (pattern, expected) in [
+        ("team1/a.yml", &["team1/a"][..]),
+        ("team1/*.yml", &["team1/a", "team1/b"]),
+        ("team?/a.yml", &["team1/a", "team2/a"]),
+        ("team[12]/[^a].yml", &["team1/b"]),
+        ("jobs\\*.yml", &["jobs*"]),
+        ("team1/a.yml/*", &[]),
+        ("missing?/a.yml", &[]),
+        ("missing.yml", &[]),
+    ] {
+        assert_eq!(jobs(pattern).unwrap(), expected, "{pattern}");
+    }
+    // Like Go, sort by directory name first, although `-` sorts before `/`.
+    assert_eq!(
+        expand_single_dir_glob(tmp.join("team1*/a.yml").to_str().unwrap()).unwrap(),
+        ["team1/a.yml", "team1-b/a.yml"].map(|file| tmp.join(file).to_str().unwrap().to_owned())
+    );
+    assert_eq!(
+        expand_single_dir_glob("Cargo.tom?").unwrap(),
+        ["Cargo.toml"]
+    );
+    for pattern in ["broken.yml", "broke?.yml"] {
+        assert!(jobs(pattern).is_err(), "{pattern}");
+    }
+
+    let quoted = format!("{:?}", tmp.join("jobs[.yml"));
+    assert_eq!(
+        jobs("jobs[.yml"),
+        Err(format!(
+            "error retrieving scrape config files for {quoted}: syntax error in pattern"
+        ))
+    );
+    assert_eq!(
+        generate_checksum(&cfg_path),
+        Err(format!(
+            "error finding files with pattern {quoted}: syntax error in pattern"
+        ))
+    );
+
+    std::fs::write(&cfg_path, "rule_files: ['team?/b.yml']\n").unwrap();
+    let before = generate_checksum(&cfg_path).unwrap();
+    std::fs::write(tmp.join("team1/b.yml"), "groups: []").unwrap();
+    assert_ne!(generate_checksum(&cfg_path).unwrap(), before);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
