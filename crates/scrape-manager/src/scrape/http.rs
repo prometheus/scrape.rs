@@ -240,6 +240,11 @@ impl ReqwestFetcher {
     /// # Errors
     ///
     /// Returns [`ScrapeError`] if `config` fails validation or the HTTP client cannot be built.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `rustls-aws-lc-rs` feature is disabled (and nothing else enables
+    /// `reqwest/rustls`) and no process-wide `rustls::crypto::CryptoProvider` has been installed.
     pub fn new(config: &ScrapeConfig) -> Result<Self, ScrapeError> {
         config.validate()?;
         // `build_client` disables automatic response decompression, keeping `wire_bytes` and
@@ -749,6 +754,7 @@ mod tests {
 
     #[test]
     fn file_reads_are_bounded_by_max_in_flight_only_when_files_are_read() {
+        crate::install_test_crypto_provider();
         let fetcher_for = |yaml: &str| {
             let http: HttpClientConfig = serde_yaml::from_str(yaml).expect("parse");
             let cfg = ScrapeConfig::new("job")
@@ -834,6 +840,7 @@ mod tests {
 
     #[tokio::test]
     async fn reqwest_fetcher_handles_gzip_headers_and_gzip_bomb_limit() {
+        crate::install_test_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
 
@@ -920,6 +927,7 @@ demo_requests_total{instance=\"b\",method=\"POST\"} 40\n\
 
     #[tokio::test]
     async fn body_buffer_pool_wait_does_not_count_against_scrape_timeout() {
+        crate::install_test_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
 
@@ -964,6 +972,7 @@ demo_requests_total{instance=\"b\",method=\"POST\"} 40\n\
 
     #[tokio::test]
     async fn scrape_timestamp_is_taken_before_a_slow_body_is_read() {
+        crate::install_test_crypto_provider();
         const BODY_DELAY: Duration = Duration::from_millis(250);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1031,6 +1040,7 @@ demo_requests_total{instance=\"b\",method=\"POST\"} 40\n\
 
     #[tokio::test]
     async fn reqwest_fetcher_rejects_non_200_bad_encoding_large_content_length_and_timeouts() {
+        crate::install_test_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
 

@@ -1027,6 +1027,12 @@ impl KubernetesPodDiscovery {
     /// In-cluster mode (`api_server: None`) lazily builds its TLS client once using the service
     /// account CA bundle on the first [`KubernetesPodDiscovery::refresh`] call and reuses that
     /// client and connection pool across subsequent polls.
+    ///
+    /// # Panics
+    ///
+    /// When `config.api_server` is `Some(_)`, panics if the `rustls-aws-lc-rs` feature is disabled
+    /// (and nothing else enables `reqwest/rustls`) and no process-wide
+    /// `rustls::crypto::CryptoProvider` has been installed.
     pub fn new(mut config: KubernetesSdConfig) -> Result<Self, DiscoveryError> {
         validate_pod_runner_config(&mut config)?;
         let client = Arc::new(OnceLock::new());
@@ -1095,6 +1101,12 @@ impl KubernetesPodDiscovery {
     /// group from its informer in
     /// [`pod.go`](https://github.com/prometheus/prometheus/blob/v0.315.1/discovery/kubernetes/pod.go#L239)
     /// when a pod leaves the store.
+    ///
+    /// # Panics
+    ///
+    /// In in-cluster mode (`api_server: None`), the first call builds the [`reqwest::Client`]
+    /// lazily and panics if the `rustls-aws-lc-rs` feature is disabled (and nothing else enables
+    /// `reqwest/rustls`) and no process-wide `rustls::crypto::CryptoProvider` has been installed.
     pub async fn refresh(&mut self) -> Result<Vec<TargetGroup>, DiscoveryError> {
         let (base_url, client, effective_http) = self.resolve_endpoint_and_auth()?;
         let namespaces = self.resolve_namespaces()?;
@@ -2119,6 +2131,7 @@ mod tests {
 
     #[test]
     fn in_cluster_auth_ca_and_namespace_validation() {
+        crate::install_test_crypto_provider();
         use std::path::PathBuf;
         use std::sync::atomic::{AtomicU64, Ordering};
 

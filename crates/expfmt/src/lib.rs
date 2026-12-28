@@ -20,6 +20,8 @@ pub mod dto;
 pub mod format;
 // Layer 0 parser implementations remain crate-internal.
 #[allow(dead_code, unused_imports)]
+// NOTE: These items are `pub` so `__bench` can re-export them, and stay unreachable without it.
+#[cfg_attr(not(feature = "__bench"), allow(unreachable_pub))]
 pub(crate) mod parse;
 pub mod protobuf;
 

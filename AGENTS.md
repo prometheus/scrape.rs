@@ -26,6 +26,8 @@ mise run lint
 mise run lint-no-default
 mise run lint-arrow-no-dto
 mise run build
+mise run doc
+mise run doc-no-default
 mise run test
 mise run test-no-default
 ```
@@ -40,15 +42,10 @@ mise run otap-lint
 mise run otap-test
 ```
 
-The Arrow crates accept `>=59, <61`, and `Cargo.lock` stays on Arrow 59. If you touch Arrow code,
-also check Arrow 60, then restore the lockfile with `git checkout Cargo.lock`:
-
-```sh
-mise run arrow-pin 60.2.0
-mise run arrow-check 60.2.0
-mise run lint
-mise run test
-```
+The workspace pins Arrow to a single major version (`59`, matching `otel-arrow-dfe-pdata`), and
+`mise run arrow-check 59` enforces that `Cargo.lock` resolves only Arrow 59. Do not widen Arrow
+to a multi-major range (`>=59, <61`); Cargo resolves the newest major on fresh lockfiles and
+`cargo publish`, breaking `RecordBatch` type identity for Arrow 59 consumers.
 
 Do not use Rust language or std features newer than `rust-version` in `Cargo.toml`. The pinned
 toolchain is far newer than the MSRV, so a feature that compiles locally can still break the
@@ -69,6 +66,8 @@ cd tests/go-harness && go generate ./... && go test ./...
 ```
 
 CI regenerates them and fails if `git diff --exit-code testdata` shows a change.
+
+Add new `tests/go-harness` generators and generated `testdata/` suites only when a change needs full-corpus parity against Go, such as a new parser or an upstream `Test*` suite. For small features built on top of already-verified parsers, write targeted unit tests instead and reuse a few existing fixtures from `testdata/` when real payloads help. When a full-corpus generated suite is genuinely warranted and each expectation is only a line or two, write all entries into a single file like `testdata/config_expected/expectations.json` instead of adding one tiny file per input.
 
 ## Go is the reference
 

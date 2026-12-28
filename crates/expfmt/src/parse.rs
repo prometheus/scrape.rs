@@ -38,13 +38,13 @@ pub use protobufparse::ProtobufParser;
 pub(crate) use protobufparse::{ProtobufParserState, checked_timestamp_millis};
 
 /// Label name under which [`Parser::labels`] stores the metric name.
-pub const METRIC_NAME_LABEL: &str = "__name__";
+pub(crate) const METRIC_NAME_LABEL: &str = "__name__";
 
 /// Label name for the upper bound of a classic histogram bucket, Go's `model.BucketLabel`.
-pub const BUCKET_LABEL: &str = "le";
+pub(crate) const BUCKET_LABEL: &str = "le";
 
 /// Label name for the quantile of a summary sample, Go's `model.QuantileLabel`.
-pub const QUANTILE_LABEL: &str = "quantile";
+pub(crate) const QUANTILE_LABEL: &str = "quantile";
 
 /// Kind of the entry the parser is positioned on after [`Parser::next_entry`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

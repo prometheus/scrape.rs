@@ -65,65 +65,41 @@ run = "mbx clippy --locked -p prometheus-expfmt --all-targets --no-default-featu
 # force both trees into one directory.
 [tasks.otap-lint]
 description = "Check the OTAP compatibility suite with Clippy; extra arguments go to cargo"
-depends = ["otap-pin-arrow"]
+depends = ["otap-arrow-check"]
 usage = 'arg "<cargo_args>" var=#true required=#false help="Extra arguments for cargo clippy"'
 run = 'eval "set -- ${usage_cargo_args:-}"; mbx clippy --manifest-path tests/otap-compat/Cargo.toml --all-targets "$@" -- -D warnings'
 
 [tasks.otap-test]
 description = "Run the OTAP compatibility suite"
-depends = ["otap-pin-arrow"]
+depends = ["otap-arrow-check"]
 run = "mbx test --manifest-path tests/otap-compat/Cargo.toml"
 
-# A fresh resolve here can pick a newer Arrow major for prometheus-expfmt than the one
-# otel-arrow-dfe-pdata uses, and the two `RecordBatch` types stop matching.
-[tasks.otap-pin-arrow]
-description = "Resolve the OTAP compatibility suite to the Arrow version otel-arrow-dfe-pdata uses"
-shell = "bash -c"
-run = '''
-set -euo pipefail
-m=tests/otap-compat/Cargo.toml
-target="$(cargo tree --manifest-path "$m" -p otel-arrow-dfe-pdata --depth 1 -e normal,dev --prefix none --format '{p}' | sed -n -E 's/^arrow-schema v([^ ]+).*/\1/p' | sort -u)"
-if [ -z "$target" ] || [ "$(echo "$target" | wc -l)" -ne 1 ]; then
-  echo "expected one arrow-schema version under otel-arrow-dfe-pdata, got: '${target}'" >&2
-  exit 1
-fi
-ARROW_PIN_MANIFEST="$m" mise run arrow-pin "$target"
-'''
-
-# `cargo update --precise` only pins the first `-p` spec, so each Arrow crate is updated on its
-# own, from every version currently locked.
-[tasks.arrow-pin]
-description = "Rewrite Cargo.lock to an exact Arrow version, such as 60.2.0; do not commit the result"
-usage = 'arg "<version>" help="Exact Arrow version"'
-shell = "bash -c"
-run = '''
-set -euo pipefail
-manifest="${ARROW_PIN_MANIFEST:-Cargo.toml}"
-for crate in arrow-array arrow-data arrow-buffer arrow-schema; do
-  locked="$(cargo tree --manifest-path "$manifest" --all-features -e normal,build,dev --prefix none --format '{p}' | sed -n -E "s/^${crate} v([^ ]+).*/\1/p" | sort -u)"
-  for old in $locked; do
-    if [ "$old" != "${usage_version}" ]; then
-      cargo update --manifest-path "$manifest" -p "${crate}@${old}" --precise "${usage_version}"
-    fi
-  done
-done
-'''
+[tasks.otap-arrow-check]
+description = "Fail unless tests/otap-compat resolves a single Arrow major version"
+env = { ARROW_CHECK_MANIFEST = "tests/otap-compat/Cargo.toml" }
+run = "mise run arrow-check"
 
 [tasks.arrow-check]
 description = "Fail unless Cargo.lock resolves a single Arrow major version, optionally a specific one such as 59"
-usage = 'arg "[expected]" help="Arrow version prefix every Arrow crate must match, such as 59 or 60.2.0"'
+usage = 'arg "[expected]" help="Arrow version prefix every Arrow crate must match, such as 59 or 59.3.2"'
 shell = "bash -c"
 run = '''
 set -euo pipefail
 expected="${usage_expected:-}"
-versions="$(cargo tree --locked --all-features -e normal,build,dev --prefix none --format '{p}' | sed -n -E 's/^arrow(-[a-z-]+)? v([^ ]+).*/\2/p' | sort -u)"
+manifest="${ARROW_CHECK_MANIFEST:-Cargo.toml}"
+lockfile="${manifest%Cargo.toml}Cargo.lock"
+tree_args=(--manifest-path "$manifest" --all-features -e normal,build,dev --prefix none --format '{p}')
+if [ "$manifest" = "Cargo.toml" ]; then
+  tree_args+=(--locked)
+fi
+versions="$(cargo tree "${tree_args[@]}" | sed -n -E 's/^arrow(-[a-z-]+)? v([^ ]+).*/\2/p' | sort -u)"
 if [ -z "$versions" ]; then
   echo "no Arrow crates in the dependency graph" >&2
   exit 1
 fi
-echo "Arrow versions: $(echo "$versions" | tr '\n' ' ')"
+echo "Arrow versions (${lockfile}): $(echo "$versions" | tr '\n' ' ')"
 if [ "$(echo "$versions" | cut -d. -f1 | sort -u | wc -l)" -ne 1 ]; then
-  echo "Cargo.lock resolves more than one Arrow major version" >&2
+  echo "${lockfile} resolves more than one Arrow major version" >&2
   exit 1
 fi
 if [ -n "$expected" ]; then
@@ -136,6 +112,24 @@ if [ -n "$expected" ]; then
 fi
 '''
 
+[tasks.crypto-neutral-check]
+description = "Verify prometheus-scrape-manager builds without rustls-aws-lc-rs and pulls in no crypto provider"
+shell = "bash -c"
+run = '''
+set -euo pipefail
+mbx build --locked -p prometheus-scrape-manager --no-default-features
+mbx build --locked -p prometheus-scrape-manager --no-default-features --features arrow
+for flags in "--no-default-features" "--no-default-features --features arrow"; do
+  # shellcheck disable=SC2086
+  providers="$(cargo tree --locked -e normal --target all -p prometheus-scrape-manager $flags --prefix none --format '{p}' | grep -E '^(aws-lc-rs|aws-lc-sys|ring|openssl-sys|native-tls|rustls-symcrypt) ' || true)"
+  if [ -n "$providers" ]; then
+    echo "unexpected crypto provider in prometheus-scrape-manager ($flags):" >&2
+    echo "$providers" >&2
+    exit 1
+  fi
+done
+'''
+
 [tasks.build-benches]
 description = "Compile benchmarks without running them"
 run = "mbx build --locked --all-features --benches"
@@ -144,13 +138,20 @@ run = "mbx build --locked --all-features --benches"
 description = "Run benchmarks; extra arguments go to cargo, so -p and --bench can narrow the run"
 run = "mbx bench --locked --all-features"
 
+# The doc tasks use plain cargo because `mbx doc` was slower in CI: it compiled
+# aws-lc-sys again, and mbx does not cache rustdoc for a package that contains a
+# symlink, which every crate's LICENSE is. Before switching to mbx, update it to
+# 2.3.0 or later: older versions store environment variable values in plain text
+# in the rustdoc cache.
 [tasks.doc]
-description = "Check workspace rustdoc builds with warnings denied (all features and no default features)"
+description = "Check rustdoc with all features and warnings denied; extra arguments go to cargo"
 env = { RUSTDOCFLAGS = "--deny warnings" }
-run = [
-    "cargo doc --workspace --locked --no-deps --all-features",
-    "cargo doc --workspace --locked --no-deps --no-default-features",
-]
+run = "cargo doc --locked --no-deps --all-features"
+
+[tasks.doc-no-default]
+description = "Check rustdoc without default features and warnings denied; extra arguments go to cargo"
+env = { RUSTDOCFLAGS = "--deny warnings" }
+run = "cargo doc --locked --no-deps --no-default-features"
 
 [tasks.fmt]
 description = "Format the workspace in place, including the OTAP compatibility suite"
@@ -179,7 +180,9 @@ run = [
     # features, so a feature only a dev-dependency enables still compiles. A
     # plain build is what catches that leak.
     "mise run build",
+    "mise run crypto-neutral-check",
     "mise run doc",
+    "mise run doc-no-default",
     "mise run test",
     "mise run test-no-default",
     "mise run otap-lint",

@@ -1,6 +1,8 @@
 //! Conversion of parsed `scrape_configs` jobs into runtime [`ScrapeConfig`]s, and the effect of
 //! the converted HTTP client config on real requests.
 
+mod common;
+
 use std::io::Write;
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
@@ -401,6 +403,7 @@ impl RawScrapeSink for OutcomeSink {
 
 #[tokio::test]
 async fn reqwest_fetcher_new_sends_auth_and_custom_headers() {
+    common::install_crypto_provider();
     let cfg = runtime_job(AUTH_YAML, "auth");
     let (url, server) = serve(vec![ok_response(b"up 1\n")]).await;
 
@@ -416,6 +419,7 @@ async fn reqwest_fetcher_new_sends_auth_and_custom_headers() {
 
 #[tokio::test]
 async fn reqwest_fetcher_with_client_sends_auth_and_custom_headers() {
+    common::install_crypto_provider();
     let cfg = runtime_job(AUTH_YAML, "auth");
     let (url, server) = serve(vec![ok_response(b"up 1\n")]).await;
 
@@ -430,6 +434,7 @@ async fn reqwest_fetcher_with_client_sends_auth_and_custom_headers() {
 
 #[tokio::test]
 async fn scrape_manager_with_reqwest_sends_auth_and_custom_headers() {
+    common::install_crypto_provider();
     let cfg = runtime_job(AUTH_YAML, "auth");
     let (url, server) = serve(vec![ok_response(b"up 1\n")]).await;
 
@@ -448,6 +453,7 @@ async fn scrape_manager_with_reqwest_sends_auth_and_custom_headers() {
 
 #[tokio::test]
 async fn default_http_client_config_adds_no_authorization() {
+    common::install_crypto_provider();
     let cfg = runtime_job("scrape_configs:\n  - job_name: plain\n", "plain");
     let (url, server) = serve(vec![ok_response(b"up 1\n")]).await;
 
@@ -469,6 +475,7 @@ fn temp_file(name: &str, contents: impl AsRef<[u8]>) -> std::path::PathBuf {
 
 #[tokio::test]
 async fn credential_files_are_read_on_every_fetch() {
+    common::install_crypto_provider();
     let token = temp_file("bearer-token", "token-1\n");
     let header = temp_file("header-value", "header-1\n");
     let yaml = format!(
@@ -510,6 +517,7 @@ async fn credential_files_are_read_on_every_fetch() {
 
 #[tokio::test]
 async fn missing_credentials_file_is_an_io_error_at_fetch_time() {
+    common::install_crypto_provider();
     let cfg = runtime_job(
         "scrape_configs:\n  - job_name: missing\n    authorization:\n      credentials_file: /nonexistent/scrape-rs-credentials\n",
         "missing",
@@ -533,6 +541,7 @@ async fn missing_credentials_file_is_an_io_error_at_fetch_time() {
 /// bytes, so none of these configs may fail here.
 #[tokio::test]
 async fn non_ascii_credentials_and_header_values_reach_the_wire_unchanged() {
+    common::install_crypto_provider();
     use base64::Engine as _;
 
     // A byte that is not valid UTF-8, with the white space that `TrimSpace` removes around it.
@@ -591,6 +600,7 @@ async fn non_ascii_credentials_and_header_values_reach_the_wire_unchanged() {
 
 #[tokio::test]
 async fn follow_redirects_setting_reaches_the_client() {
+    common::install_crypto_provider();
     let redirect = || http_response("302 Found", &["Location: /final", "Content-Length: 0"], b"");
     let job = |follow: bool| {
         runtime_job(
@@ -626,6 +636,7 @@ async fn follow_redirects_setting_reaches_the_client() {
 
 #[test]
 fn unsupported_http_client_config_fails_at_construction() {
+    common::install_crypto_provider();
     let oauth2 = runtime_job(
         "scrape_configs:\n  - job_name: oauth\n    oauth2:\n      client_id: id\n      client_secret: secret\n      token_url: http://localhost/token\n",
         "oauth",
@@ -650,6 +661,7 @@ fn unsupported_http_client_config_fails_at_construction() {
 
 #[test]
 fn invalid_inline_header_bytes_fail_at_construction() {
+    common::install_crypto_provider();
     let with_http = |yaml: &str| {
         let http: HttpClientConfig = serde_yaml::from_str(yaml).expect("parse http config");
         ScrapeConfig::new("headers").with_http_client_config(http)
@@ -744,6 +756,7 @@ fn large_body_response(wire: Wire) -> Vec<u8> {
 
 #[tokio::test]
 async fn body_size_limit_bounds_every_response_encoding() {
+    common::install_crypto_provider();
     let job = |limit: &str| {
         runtime_job(
             &format!("scrape_configs:\n  - job_name: sized\n    body_size_limit: {limit}\n"),
@@ -873,6 +886,7 @@ fn released_slow_file_cannot_block_a_late_reader() {
 #[cfg(unix)]
 #[tokio::test]
 async fn slow_credential_file_read_does_not_block_other_tasks() {
+    common::install_crypto_provider();
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -914,6 +928,7 @@ async fn slow_credential_file_read_does_not_block_other_tasks() {
 #[cfg(unix)]
 #[tokio::test]
 async fn slow_credential_file_read_counts_against_scrape_timeout() {
+    common::install_crypto_provider();
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::time::Instant;

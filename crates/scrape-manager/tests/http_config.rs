@@ -14,6 +14,8 @@
 //! Integration tests for Prometheus `HttpClientConfig` secret redaction, `reqwest` client
 //! construction, request header injection, TLS/mTLS, proxy routing, redirects, and HTTP/2 ALPN.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -115,6 +117,7 @@ Wi4p371XqrD1t0g2GlEzPX/LUmu8W75gcC25q8tbO3De79D36OZWBVOQ\n\
 
 #[test]
 fn build_client_rejects_unsupported_runtime_options() {
+    common::install_crypto_provider();
     let mut oauth_http = HttpClientConfig {
         oauth2: Some(OAuth2 {
             client_id: "my-client".to_owned(),
@@ -218,6 +221,7 @@ fn build_client_rejects_unsupported_runtime_options() {
 
 #[test]
 fn atomic_validate_and_secret_redaction_covers_all_types_malformed_urls_and_errors() {
+    common::install_crypto_provider();
     // Failing late checks (for example proxy_config) must not partially normalize bearer_token.
     let mut atomic_cfg = HttpClientConfig {
         bearer_token: Secret::from("my-token"),
@@ -400,6 +404,7 @@ fn atomic_validate_and_secret_redaction_covers_all_types_malformed_urls_and_erro
 
 #[test]
 fn build_client_and_apply_to_request_https_mtls_and_localset() {
+    common::install_crypto_provider();
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -527,6 +532,7 @@ fn build_client_and_apply_to_request_https_mtls_and_localset() {
 
 #[test]
 fn apply_to_request_auth_headers_and_error_paths() {
+    common::install_crypto_provider();
     let dir = TempDir::new("apply-req");
     let tok_file = dir.path().join("token.txt");
     let empty_tok_file = dir.path().join("empty.txt");
@@ -846,6 +852,7 @@ fn apply_to_request_auth_headers_and_error_paths() {
 
 #[test]
 fn tls_files_pem_validation_versions_and_insecure_skip_verify() {
+    common::install_crypto_provider();
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -1139,6 +1146,7 @@ fn tls_files_pem_validation_versions_and_insecure_skip_verify() {
 
 #[test]
 fn proxy_routing_connect_headers_redirects_and_http2() {
+    common::install_crypto_provider();
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 

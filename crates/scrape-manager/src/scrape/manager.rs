@@ -76,6 +76,11 @@ impl ScrapeControl {
     pub fn shutdown(&self) -> bool {
         self.tx.send(ScrapeCommand::Shutdown).is_ok()
     }
+
+    /// Returns `true` once the [`ScrapeManager`] loop reading this channel has exited.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
 }
 
 /// Per-target outcome summary emitted at the end of every scrape attempt.
@@ -225,6 +230,11 @@ impl ScrapeManager<ReqwestFetcher> {
     /// # Errors
     ///
     /// Returns [`ScrapeError`] if `config` fails validation or the HTTP client cannot be built.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `rustls-aws-lc-rs` feature is disabled (and nothing else enables
+    /// `reqwest/rustls`) and no process-wide `rustls::crypto::CryptoProvider` has been installed.
     pub fn with_reqwest(config: ScrapeConfig) -> Result<Self, ScrapeError> {
         let fetcher = ReqwestFetcher::new(&config)?;
         Self::new(config, fetcher)

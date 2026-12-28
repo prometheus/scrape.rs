@@ -29,7 +29,9 @@ mod config;
 mod http;
 mod manager;
 mod pool;
+mod router;
 mod schedule;
+mod target;
 
 pub use config::{
     DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DATA_POINTS_PER_BATCH, DEFAULT_MAX_RETAINED_BODY_BYTES,
@@ -48,4 +50,6 @@ pub use manager::{
 pub use pool::{BodyBufferPool, PooledBodyBuffer};
 #[cfg(feature = "arrow")]
 pub use pool::{DecoderPool, PooledDecoder};
+pub use router::{TargetObserver, TargetRouter};
 pub use schedule::target_offset;
+pub use target::{TargetBuildError, TargetBuildErrorKind, targets_from_group};
