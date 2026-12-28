@@ -95,9 +95,9 @@ Decoding is split into three chained layers so streaming callers pay zero per-sa
 
 `samples::Samples::new(input, &format)` selects a cursor over a complete buffered
 scrape body. It accepts `Format::TEXT` (0.0.4), `TEXT_1_0_0`, OpenMetrics 0.0.1,
-1.0.0, 2.0.0 and 2.0.0-rc. With `dto`, it also accepts `PROTO_DELIM`; without
-`dto`, protobuf returns `samples::DecodeError::UnsupportedFormat` at construction,
-as do unknown formats, non-delimited protobuf, and unsupported OpenMetrics versions.
+1.0.0, 2.0.0 and 2.0.0-rc, and `PROTO_DELIM`, all without the `dto` feature.
+Unknown formats, non-delimited protobuf, and unsupported versions return
+`samples::DecodeError::UnsupportedFormat` at construction.
 HTTP callers can pass the format returned by `format::resolve_scrape_format`.
 
 `next_sample()` borrows one `samples::Sample` at a time, with a scalar or native
@@ -126,7 +126,7 @@ The first malformed-input error is returned once; after either that error or EOF
 all subsequent calls return `Ok(None)` without attempting resynchronization.
 
 `parse` remains crate-private. No Arrow dependency is required, including without
-default features. The existing `protobuf` API remains available with `dto`, and
+default features. The existing `protobuf` API remains available, and
 `protobuf::SampleValue` re-exports the shared `samples::SampleValue` type.
 Integration tests project the existing Go differential fixtures to these public
 sample fields and compare labels, timestamps, float bits, and every histogram field.

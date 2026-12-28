@@ -314,7 +314,6 @@ fn every_openmetrics2_fixture_matches_go() {
     );
 }
 
-#[cfg(feature = "dto")]
 #[test]
 fn every_protobuf_fixture_matches_go() {
     assert_matches_go("protobufparse", &[Format::PROTO_DELIM]);
@@ -1069,17 +1068,6 @@ fn invalid_utf8_in_skipped_metadata_or_exemplars_still_errors_once() {
     }
 }
 
-#[cfg(not(feature = "dto"))]
-#[test]
-fn protobuf_requires_dto_at_construction() {
-    for input in [&b""[..], &b"\x80"[..]] {
-        assert!(matches!(
-            Samples::new(input, &Format::PROTO_DELIM),
-            Err(DecodeError::UnsupportedFormat(_))
-        ));
-    }
-}
-
 #[test]
 fn empty_text_and_openmetrics_eof_are_fused() {
     for format in [Format::TEXT, Format::TEXT_1_0_0] {
@@ -1105,14 +1093,12 @@ fn empty_text_and_openmetrics_eof_are_fused() {
     }
 }
 
-#[cfg(feature = "dto")]
 #[test]
 fn empty_protobuf_is_fused() {
     let mut samples = Samples::new(b"", &Format::PROTO_DELIM).unwrap();
     assert_fused(&mut samples);
 }
 
-#[cfg(feature = "dto")]
 #[test]
 fn malformed_protobuf_errors_once_and_does_not_resume() {
     let valid = include_bytes!("../../../testdata/textparse/TestProtobufParse.pb");

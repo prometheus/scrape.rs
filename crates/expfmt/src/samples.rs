@@ -28,7 +28,6 @@ use std::fmt;
 use std::iter::FusedIterator;
 
 use crate::format::{Format, SampleFormat};
-#[cfg(feature = "dto")]
 use crate::parse::ProtobufParser;
 pub use crate::parse::{CounterResetHint, Histogram, HistogramRef, Span};
 use crate::parse::{
@@ -39,7 +38,7 @@ use crate::parse::{
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum DecodeError {
-    /// The format is unsupported, or requires the disabled `dto` feature.
+    /// The format is malformed or unsupported.
     #[error("unsupported sample format: {0}")]
     UnsupportedFormat(String),
     /// Malformed exposition data. The cursor returns this error only once.
@@ -50,7 +49,8 @@ pub enum DecodeError {
 /// A cursor over a complete scrape body, not an I/O stream.
 ///
 /// Supports Prometheus text 0.0.4 and 1.0.0, OpenMetrics 0.0.1, 1.0.0 and
-/// 2.0.0 (including 2.0.0-rc), and, with `dto`, delimited protobuf.
+/// 2.0.0 (including 2.0.0-rc), and delimited protobuf. It needs no optional
+/// feature, neither `dto` nor `arrow`.
 /// Use [`crate::format::resolve_scrape_format`] to resolve HTTP content types first.
 /// Names are decoded as on the wire, including UTF-8 quoted names; negotiated
 /// name escaping is not reversed, matching Go's `textparse` and `ArrowDecoder`.
@@ -88,7 +88,6 @@ enum Inner<'input> {
         parser: TextParser<'input>,
         labels: LabelsBuffer<'input>,
     },
-    #[cfg(feature = "dto")]
     Protobuf(Box<ProtobufParser<'input>>),
 }
 
@@ -144,14 +143,13 @@ impl<'input> Samples<'input> {
             Some(SampleFormat::OpenMetrics2) => {
                 TextParser::OpenMetrics2(Box::new(OpenMetrics2Parser::new(input)))
             }
-            #[cfg(feature = "dto")]
             Some(SampleFormat::ProtoDelim) => {
                 return Ok(Self {
                     inner: Inner::Protobuf(Box::new(ProtobufParser::new(input))),
                     finished: false,
                 });
             }
-            _ => return Err(DecodeError::UnsupportedFormat(format.as_str().to_owned())),
+            None => return Err(DecodeError::UnsupportedFormat(format.as_str().to_owned())),
         };
         Ok(Self {
             inner: Inner::Text {
@@ -171,7 +169,6 @@ impl<'input> Samples<'input> {
             return Ok(None);
         }
         match &mut self.inner {
-            #[cfg(feature = "dto")]
             Inner::Protobuf(parser) => loop {
                 let entry = match parser.next_entry() {
                     Ok(Some(entry)) => entry,
@@ -265,7 +262,6 @@ impl fmt::Debug for Sample<'_> {
 #[derive(Clone, Copy)]
 enum SampleLabels<'sample> {
     Text(&'sample LabelsBuffer<'sample>),
-    #[cfg(feature = "dto")]
     Protobuf(&'sample ProtobufParser<'sample>),
 }
 
@@ -275,7 +271,6 @@ struct LabelsIter<'sample> {
 
 enum LabelsIterInner<'sample> {
     Text(std::slice::Iter<'sample, (Cow<'sample, str>, Cow<'sample, str>)>),
-    #[cfg(feature = "dto")]
     Protobuf {
         parser: &'sample ProtobufParser<'sample>,
         order: std::slice::Iter<'sample, usize>,
@@ -290,7 +285,6 @@ impl<'sample> Iterator for LabelsIter<'sample> {
             LabelsIterInner::Text(iter) => iter
                 .next()
                 .map(|(name, value)| (name.as_ref(), value.as_ref())),
-            #[cfg(feature = "dto")]
             LabelsIterInner::Protobuf { parser, order } => {
                 order.next().map(|&index| parser.sample_label_at(index))
             }
@@ -300,7 +294,6 @@ impl<'sample> Iterator for LabelsIter<'sample> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         match &self.inner {
             LabelsIterInner::Text(iter) => iter.size_hint(),
-            #[cfg(feature = "dto")]
             LabelsIterInner::Protobuf { order, .. } => order.size_hint(),
         }
     }
@@ -310,7 +303,6 @@ impl ExactSizeIterator for LabelsIter<'_> {
     fn len(&self) -> usize {
         match &self.inner {
             LabelsIterInner::Text(iter) => iter.len(),
-            #[cfg(feature = "dto")]
             LabelsIterInner::Protobuf { order, .. } => order.len(),
         }
     }
@@ -328,7 +320,6 @@ impl<'sample> Sample<'sample> {
     {
         let inner = match self.labels {
             SampleLabels::Text(labels) => LabelsIterInner::Text(labels.as_slice().iter()),
-            #[cfg(feature = "dto")]
             SampleLabels::Protobuf(parser) => LabelsIterInner::Protobuf {
                 parser,
                 order: parser.sample_label_order().iter(),
