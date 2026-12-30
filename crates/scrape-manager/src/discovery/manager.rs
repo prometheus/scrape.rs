@@ -322,6 +322,8 @@ impl DiscoveryManager {
     ///
     /// To reload a running manager, drop the future of `run`, apply the config, and call `run`
     /// again, as below. `run` keeps all of its state on the manager, so discovery loses nothing.
+    /// Each `run` waits 100ms before its first update, so reloads closer together than that send
+    /// nothing until they stop.
     ///
     /// # Scrape jobs
     ///
@@ -348,11 +350,16 @@ impl DiscoveryManager {
     /// provider cannot be built. The manager is then unchanged and can keep running on its
     /// previous config.
     ///
+    /// The settings of an in-cluster Kubernetes provider are not checked here. If they are missing
+    /// or invalid when it starts, this returns `Ok`, and each pass reports the error to
+    /// [`DiscoverySink::on_refresh_error`] until they are fixed.
+    ///
     /// # Panics
     ///
     /// Panics if a new provider needs an HTTP client, the `rustls-aws-lc-rs` feature is disabled
     /// (and nothing else enables `reqwest/rustls`), and no process-wide
-    /// `rustls::crypto::CryptoProvider` has been installed.
+    /// `rustls::crypto::CryptoProvider` has been installed. An in-cluster Kubernetes provider
+    /// builds its client during a pass, so there [`run`](Self::run) panics instead.
     ///
     /// # Example
     ///
@@ -469,7 +476,9 @@ impl DiscoveryManager {
     ///
     /// # Panics
     ///
-    /// Panics if an earlier `run` used a runtime that has since been shut down.
+    /// Panics if an earlier `run` used a runtime that has since been shut down, or if an in-cluster
+    /// Kubernetes provider builds its HTTP client without a crypto provider, as described in
+    /// [`apply_config`](Self::apply_config).
     pub async fn run<S: DiscoverySink>(&mut self, sink: &S) {
         let Self {
             providers,
@@ -2158,8 +2167,11 @@ mod tests {
     }
 
     /// Ported from Prometheus `TestIdenticalConfigurationsAreCoalesced`
-    /// (<https://github.com/prometheus/prometheus/blob/v0.315.1/discovery/manager_test.go#L1182>)
-    /// and `TestDiscovererConfigs` (#L1103), whose job has several groups.
+    /// (<https://github.com/prometheus/prometheus/blob/v0.315.1/discovery/manager_test.go#L1182>).
+    ///
+    /// NOTE: `TestDiscovererConfigs` (#L1103) is skipped. It gives one job two `StaticConfig`s and
+    /// expects two providers, but the `static_configs` of a job are always one provider here, as
+    /// they are in Go for a config loaded from YAML.
     #[tokio::test(start_paused = true)]
     async fn jobs_with_equal_configs_share_one_provider() {
         let mut manager = fast_manager();
@@ -2374,6 +2386,33 @@ mod tests {
         assert_eq!(sink.gaps(), [150, 225].map(Duration::from_millis));
     }
 
+    /// A pass staged during the send of a reload is unsent if `run` is cancelled there, so the send
+    /// that carries it counts towards the throttle.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_staged_during_a_cancelled_reload_send_counts_towards_the_throttle() {
+        let mut manager = DiscoveryManager::new();
+        add_dns_provider(
+            &mut manager,
+            "busy",
+            &["job"],
+            Duration::from_millis(250),
+            Scripted::counting(100),
+        );
+        next_update(&mut manager).await;
+
+        // Sends the reload at 200ms; the next pass lands at 250ms, during that call.
+        apply(&mut manager, &[("job", &dns_sd("busy"))]).unwrap();
+        let stalled = Recorder::slow(1, Duration::from_secs(3600));
+        let _ = tokio::time::timeout(Duration::from_millis(200), manager.run(&stalled)).await;
+        assert_eq!(stalled.updates.borrow().len(), 1);
+        assert!(!manager.pending);
+        assert!(!manager.staged[0].is_empty());
+
+        let sink = Recorder::new(3);
+        run_to_break(&mut manager, &sink).await;
+        assert_eq!(sink.gaps(), [150, 225].map(Duration::from_millis));
+    }
+
     /// The full state a reload asks for must go out again if `run` is cancelled while the sink
     /// works on it, although no pass is unsent.
     #[tokio::test(start_paused = true)]
@@ -2501,9 +2540,9 @@ mod tests {
         );
     }
 
-    /// Adversarial input: 40k jobs with a config each, of which a reload changes one.
+    /// 40k jobs with a config each, of which a reload changes one.
     #[test]
-    fn reloading_many_jobs_does_not_compare_every_pair_of_configs() {
+    fn reloads_many_jobs_and_replaces_only_the_changed_one() {
         const JOBS: usize = 40_000;
         let mut configs: Vec<(String, DiscoveryConfigs)> = (0..JOBS)
             .map(|i| (format!("job-{i}"), dns_sd(&format!("n{i}.example.com"))))

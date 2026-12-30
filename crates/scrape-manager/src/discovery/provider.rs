@@ -423,6 +423,33 @@ scrape_configs:
     }
 
     #[test]
+    fn builds_each_mechanism_with_its_poll_interval() {
+        crate::install_test_crypto_provider();
+        let configs = scrape_configs(
+            r"
+scrape_configs:
+- job_name: a
+  dns_sd_configs: [{names: [a.example.com], type: A, port: 9100, refresh_interval: 7s}]
+  kubernetes_sd_configs: [{role: pod, api_server: 'https://k8s.example:6443'}]
+  static_configs: [{targets: ['h:9100']}]
+",
+        );
+        let intervals: Vec<(&str, Duration)> = plan(&configs)
+            .expect("supported")
+            .iter()
+            .map(|p| (p.config.mechanism(), p.config.build().expect("built").0))
+            .collect();
+        assert_eq!(
+            intervals,
+            [
+                ("dns", Duration::from_secs(7)),
+                ("kubernetes", Duration::from_secs(30)),
+                ("static", Duration::MAX),
+            ]
+        );
+    }
+
+    #[test]
     fn plans_many_jobs_sharing_one_provider() {
         const JOBS: usize = 40_000;
         let base = scrape_configs(
