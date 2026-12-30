@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 
 use prometheus_relabel::ValidationScheme;
 use prometheus_scrape_manager::config::{
-    Config, GlobalConfig, ScrapeProtocol, generate_checksum, load, load_file, load_file_with_env,
+    Config, GlobalConfig, ScrapeProtocol, expand_single_dir_glob, generate_checksum, load,
+    load_file, load_file_with_env,
 };
 use prometheus_scrape_manager::discovery::TargetGroup;
 use prometheus_scrape_manager::http_config::{
@@ -627,6 +628,103 @@ fn test_prometheus_empty_and_global_and_runtime_and_tsdb() {
         ce_xor2.storage.tsdb.unwrap().chunk_encoding.unwrap().floats,
         "xor2"
     );
+}
+
+#[test]
+fn glob_matches_raw_components_in_directory_order() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a-", "a"] {
+        let subdir = dir.path().join(name);
+        std::fs::create_dir(&subdir).unwrap();
+        std::fs::write(subdir.join("targets.json"), "[]").unwrap();
+    }
+
+    let expand =
+        |pattern: &str| expand_single_dir_glob(dir.path().join(pattern).to_str().unwrap()).unwrap();
+    // filepath.Glob orders the parent names first: "a" precedes "a-".
+    let expected = ["a", "a-"].map(|name| {
+        dir.path()
+            .join(name)
+            .join("targets.json")
+            .display()
+            .to_string()
+    });
+    assert_eq!(expand("a*/*.json"), expected);
+    for pattern in ["a*/", "a*//*.json", "a*/./*.json", "a*/../a/*.json"] {
+        assert!(expand(pattern).is_empty(), "{pattern}");
+    }
+    // A literal directory prefix, unlike a globbed directory, is opened directly.
+    assert_eq!(expand("a//./*.json"), [expected[0].clone()]);
+}
+
+#[test]
+fn glob_without_directory_matches_the_working_directory() {
+    // Cargo runs integration tests from the package root.
+    assert_eq!(expand_single_dir_glob("Cargo.t*").unwrap(), ["Cargo.toml"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn glob_opens_drive_relative_prefix() {
+    use std::path::{Component, Prefix};
+
+    let cwd = std::env::current_dir().unwrap();
+    let Some(Component::Prefix(prefix)) = cwd.components().next() else {
+        return;
+    };
+    let drive = match prefix.kind() {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => char::from(drive),
+        _ => return, // A UNC working directory has no drive letter.
+    };
+    assert_eq!(
+        expand_single_dir_glob(&format!("{drive}:Cargo.t*")).unwrap(),
+        [format!("{drive}:Cargo.toml")],
+    );
+}
+
+#[test]
+fn glob_character_classes_and_missing_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["-", "]", "a", "z", "zz"] {
+        std::fs::write(dir.path().join(name), "").unwrap();
+    }
+    let expand = |pattern: &str| expand_single_dir_glob(dir.path().join(pattern).to_str().unwrap());
+    let check = |pattern, names: &[&str]| {
+        let expected: Vec<_> = names
+            .iter()
+            .map(|n| dir.path().join(n).display().to_string())
+            .collect();
+        assert_eq!(expand(pattern).unwrap(), expected, "{pattern}");
+    };
+
+    check("[z-a]", &[]);
+    check("[^z-a]", &["-", "]", "a", "z"]);
+    for pattern in ["[]", "[a-]", "[-]"] {
+        assert_eq!(
+            expand(pattern).unwrap_err(),
+            "syntax error in pattern",
+            "{pattern}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        check(r"[\]]", &["]"]);
+        check(r"[\-]", &["-"]);
+        assert_eq!(expand(r"trailing\").unwrap_err(), "syntax error in pattern");
+    }
+
+    // A non-directory match must not stop the scan before it reaches rack1.
+    std::fs::write(dir.path().join("rack0"), "").unwrap();
+    let rack = dir.path().join("rack1");
+    std::fs::create_dir(&rack).unwrap();
+    let targets = rack.join("targets.json");
+    std::fs::write(&targets, "[]").unwrap();
+    assert_eq!(
+        expand("rack?/*.json").unwrap(),
+        [targets.display().to_string()]
+    );
+    check("missing/*.json", &[]);
+    check("rack?/missing/*.json", &[]);
 }
 
 #[test]

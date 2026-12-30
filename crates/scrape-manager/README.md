@@ -4,7 +4,7 @@ Prometheus target scrape pool management (`scrape`), HTTP/TLS client configurati
 
 ## Quick start
 
-`Scraper` runs service discovery and every scrape job of a Prometheus configuration as one future, without spawning tasks:
+`Scraper` runs service discovery and every scrape job of a Prometheus configuration as one future on the calling task:
 
 ```rust
 use prometheus_scrape_manager::{Scraper, config};
@@ -15,7 +15,9 @@ let shutdown = scraper.shutdown_handle(); // call shutdown.shutdown() to stop
 scraper.run_arrow(&sink).await;           // or run_raw
 ```
 
-It supports `static_configs`, `dns_sd_configs`, and `kubernetes_sd_configs` with `role: pod`, and fails to build on any other mechanism. Jobs that set HTTP client settings (authentication, TLS, proxy) are rejected until scrapes apply them. To lay the pieces out yourself, for example discovery on a coordinator thread and scrape managers on per-core workers, connect `discovery::DiscoveryManager` to one `scrape::ScrapeManager` per job with `scrape::TargetRouter`.
+It supports `static_configs`, `dns_sd_configs`, `file_sd_configs`, and `kubernetes_sd_configs` with `role: pod`, and fails to build on any other mechanism. Jobs that set HTTP client settings (authentication, TLS, proxy) are rejected until scrapes apply them. To lay the pieces out yourself, for example discovery on a coordinator thread and scrape managers on per-core workers, connect `discovery::DiscoveryManager` to one `scrape::ScrapeManager` per job with `scrape::TargetRouter`.
+
+File SD polls JSON and YAML inventories at the configured `refresh_interval` (default `5m`) rather than watching the filesystem.
 
 ## Scrape scheduling modes
 

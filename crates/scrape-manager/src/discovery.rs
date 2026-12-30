@@ -16,6 +16,7 @@
 
 mod discoverer;
 pub mod dns;
+pub mod file;
 pub mod kubernetes;
 mod manager;
 
@@ -25,6 +26,7 @@ use std::time::Duration as StdDuration;
 
 pub use discoverer::{Discoverer, RefreshFuture};
 pub use dns::{DnsDiscovery, DnsRecord, DnsRecordType, DnsSdConfig, ResolvConf};
+pub use file::{FileDiscovery, FileRefresh, FileSdConfig};
 pub use kubernetes::{
     KubernetesAttachMetadataConfig, KubernetesNamespaceDiscovery, KubernetesPodDiscovery,
     KubernetesRole, KubernetesSdConfig, KubernetesSelectorConfig,
@@ -59,6 +61,9 @@ pub enum DiscoveryError {
     /// JSON payload decoding error.
     #[error("JSON decode error: {0}")]
     Json(#[from] serde_json::Error),
+    /// YAML inventory decoding error.
+    #[error("YAML decode error: {0}")]
+    Yaml(String),
 }
 
 impl From<reqwest::Error> for DiscoveryError {
@@ -123,21 +128,26 @@ where
     D: Deserializer<'de>,
 {
     let labels = Option::<LabelSet>::deserialize(deserializer)?.unwrap_or_default();
-    for (name, val) in &labels {
+    validate_label_set(&labels).map_err(serde::de::Error::custom)?;
+    Ok(labels)
+}
+
+fn validate_label_set(labels: &LabelSet) -> Result<(), String> {
+    for (name, val) in labels {
         if !is_valid_label_name(name, ValidationScheme::Utf8) {
-            return Err(serde::de::Error::custom(format!(
+            return Err(format!(
                 "{} is not a valid label name",
                 format_go_quoted(name)
-            )));
+            ));
         }
         if !is_valid_label_value(val) {
-            return Err(serde::de::Error::custom(format!(
+            return Err(format!(
                 "{} is not a valid label value",
                 format_go_quoted(val)
-            )));
+            ));
         }
     }
-    Ok(labels)
+    Ok(())
 }
 
 /// Static target group configuration matching Prometheus `static_configs` entries.
@@ -204,7 +214,7 @@ impl StaticConfig {
 ///
 /// When serialized or deserialized directly with Serde, `TargetGroup` uses the same
 /// `{ "targets": ["host:port", ...], "labels": { ... } }` wire format as Prometheus's
-/// `targetgroup.Group`.
+/// `targetgroup.Group`. Null target entries and null label values deserialize as empty strings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TargetGroup {
     /// Discovered target label sets (each containing at least [`ADDRESS_LABEL`]).
@@ -249,17 +259,24 @@ impl<'de> Deserialize<'de> for TargetGroup {
         #[serde(rename = "TargetGroup", deny_unknown_fields)]
         struct TargetGroupWire {
             #[serde(default, deserialize_with = "deserialize_null_default")]
-            targets: Vec<String>,
-            #[serde(default, deserialize_with = "deserialize_label_set")]
-            labels: LabelSet,
+            targets: Vec<Option<String>>,
+            #[serde(default, deserialize_with = "deserialize_null_default")]
+            labels: BTreeMap<String, Option<String>>,
         }
 
         let raw = TargetGroupWire::deserialize(deserializer)?;
-        Ok(StaticConfig {
-            targets: raw.targets,
-            labels: raw.labels,
-        }
-        .into_target_group(String::new()))
+        let targets = raw
+            .targets
+            .into_iter()
+            .map(Option::unwrap_or_default)
+            .collect();
+        let labels = raw
+            .labels
+            .into_iter()
+            .map(|(name, value)| (name, value.unwrap_or_default()))
+            .collect();
+        validate_label_set(&labels).map_err(serde::de::Error::custom)?;
+        Ok(StaticConfig { targets, labels }.into_target_group(String::new()))
     }
 }
 
@@ -1324,54 +1341,6 @@ impl EurekaSdConfig {
     /// Joins relative file paths with `dir`.
     pub fn set_directory(&mut self, dir: &str) {
         self.http_client_config.set_directory(dir);
-    }
-}
-
-/// File-based service discovery configuration (`discovery/file.SDConfig`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct FileSdConfig {
-    /// List of file path globs ending in `.json`, `.yml`, or `.yaml`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub files: Vec<String>,
-    /// Refresh interval (defaults to `5m`).
-    #[serde(default = "default_refresh_5m")]
-    pub refresh_interval: Duration,
-}
-
-impl Default for FileSdConfig {
-    fn default() -> Self {
-        Self {
-            files: Vec::new(),
-            refresh_interval: default_refresh_5m(),
-        }
-    }
-}
-
-impl FileSdConfig {
-    /// Validates the file SD configuration (`file.SDConfig.UnmarshalYAML`).
-    pub fn validate(&self) -> Result<(), String> {
-        if self.files.is_empty() {
-            return Err(
-                "file service discovery config must contain at least one path name".to_owned(),
-            );
-        }
-        let pat = Regex::new(r"^[^*]*(\*[^/]*)?\.(json|yml|yaml|JSON|YML|YAML)$").unwrap();
-        for name in &self.files {
-            if !pat.is_match(name) {
-                return Err(format!(
-                    "path name {name:?} is not valid for file discovery"
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// Joins relative file paths with `dir`.
-    pub fn set_directory(&mut self, dir: &str) {
-        for f in &mut self.files {
-            *f = join_dir(dir, f);
-        }
     }
 }
 
@@ -3296,7 +3265,7 @@ impl DiscoveryConfigs {
             c.validate()?;
         }
         for c in &self.file_sd_configs {
-            c.validate()?;
+            c.validate().map_err(|e| e.to_string())?;
         }
         for c in &self.gce_sd_configs {
             c.validate()?;

@@ -23,7 +23,7 @@ use futures_util::future::{join_all, select};
 use tokio::sync::mpsc;
 
 use crate::config::{Config, ScrapeConfig as YamlScrapeConfig};
-use crate::discovery::{Discoverer, resolve_static_configs};
+use crate::discovery::{Discoverer, FileDiscovery, FileSdConfig, resolve_static_configs};
 use crate::discovery::{
     DiscoveryConfigs, DiscoveryError, DiscoveryManager, DnsDiscovery, DnsSdConfig,
     KubernetesAttachMetadataConfig, KubernetesNamespaceDiscovery, KubernetesPodDiscovery,
@@ -56,7 +56,7 @@ pub enum ScraperBuildError {
     UnsupportedDiscovery {
         /// Name of the scrape job.
         job: String,
-        /// The YAML key of the mechanism, such as `file_sd_configs`, with the Kubernetes role
+        /// The YAML key of the mechanism, such as `http_sd_configs`, with the Kubernetes role
         /// when the role is the unsupported part.
         mechanism: String,
     },
@@ -112,9 +112,11 @@ pub enum ScraperBuildError {
 /// - `static_configs` of a job form one provider, like Go's `StaticConfig`, whose groups have
 ///   sources `"0"`, `"1"`, and so on.
 /// - `dns_sd_configs` use [`DnsDiscovery`], polled at each config's `refresh_interval`.
+/// - `file_sd_configs` use [`FileDiscovery`], polling JSON and YAML inventories at each config's
+///   `refresh_interval` instead of watching the filesystem.
 /// - `kubernetes_sd_configs` with `role: pod` use [`KubernetesPodDiscovery`], polled every 30s.
-/// - Equal `dns_sd_configs` or `kubernetes_sd_configs` in several jobs share one provider, so
-///   they are polled once, like Go's `registerProviders`.
+/// - Equal `dns_sd_configs`, `file_sd_configs`, or `kubernetes_sd_configs` in several jobs share
+///   one provider, so they are polled once, like Go's `registerProviders`.
 /// - Providers are named `<mechanism>/<n>` like in Go, numbered in creation order across jobs in
 ///   the order of [`Config::get_scrape_configs`]. Go walks the jobs in map order, so its numbers
 ///   can differ between runs. The name reaches [`TargetObserver::on_refresh_error`].
@@ -138,7 +140,8 @@ pub enum ScraperBuildError {
 ///
 /// # Threading
 ///
-/// No task is spawned. `Scraper<O>` is `Send` when `O` is. The `run_*` futures are `Send` when
+/// The discovery and scrape loops run on the calling task; file discovery offloads its blocking
+/// scans. `Scraper<O>` is `Send` when `O` is. The `run_*` futures are `Send` when
 /// `O` is `Send + Sync`, the sink is `Sync`, and the sink's futures are `Send`. Otherwise they run
 /// on a `tokio::task::LocalSet` or the task that owns them, like [`ScrapeManager`]'s own `run_*`
 /// futures.
@@ -235,6 +238,10 @@ impl Scraper {
                     ProviderConfig::Dns(cfg) => (
                         cfg.refresh_interval,
                         Box::new(DnsDiscovery::new(cfg).map_err(discovery_err)?),
+                    ),
+                    ProviderConfig::File(cfg) => (
+                        cfg.refresh_interval.0,
+                        Box::new(FileDiscovery::new(cfg).map_err(discovery_err)?),
                     ),
                     ProviderConfig::Kubernetes(cfg) => (
                         KUBERNETES_REFRESH_INTERVAL,
@@ -388,6 +395,7 @@ impl Discoverer for StaticDiscovery {
 enum ProviderConfig {
     Static(Vec<TargetGroup>),
     Dns(DnsSdConfig),
+    File(FileSdConfig),
     Kubernetes(Box<KubernetesSdConfig>),
 }
 
@@ -412,6 +420,9 @@ fn plan_providers(
         for cfg in &sd.dns_sd_configs {
             planner.add_dns(job, cfg);
         }
+        for cfg in &sd.file_sd_configs {
+            planner.add_file(job, cfg);
+        }
         for cfg in &sd.kubernetes_sd_configs {
             planner.add_kubernetes(job, cfg);
         }
@@ -422,6 +433,7 @@ fn plan_providers(
         }
         // NOTE: `check_supported` rejects every other mechanism, so these are all a job can have.
         if sd.dns_sd_configs.is_empty()
+            && sd.file_sd_configs.is_empty()
             && sd.kubernetes_sd_configs.is_empty()
             && sd.static_configs.is_empty()
         {
@@ -435,7 +447,7 @@ fn plan_providers(
 #[derive(Default)]
 struct Planner {
     planned: Vec<PlannedProvider>,
-    /// Indexes into `planned` of the DNS and Kubernetes providers, keyed by a hash of their config,
+    /// Indexes into `planned` of DNS, file, and Kubernetes providers, keyed by a hash of their config,
     /// so finding an equal config does not scan every provider.
     shared: HashMap<u64, Vec<usize>>,
     hasher: RandomState,
@@ -454,6 +466,15 @@ impl Planner {
             .hasher
             .hash_one(("dns", names, refresh_interval, record_type, port));
         self.share(job, "dns", key, ProviderConfig::Dns(cfg.clone()));
+    }
+
+    fn add_file(&mut self, job: &str, cfg: &FileSdConfig) {
+        let FileSdConfig {
+            files,
+            refresh_interval,
+        } = cfg;
+        let key = self.hasher.hash_one(("file", files, refresh_interval.0));
+        self.share(job, "file", key, ProviderConfig::File(cfg.clone()));
     }
 
     fn add_kubernetes(&mut self, job: &str, cfg: &KubernetesSdConfig) {
@@ -548,7 +569,7 @@ fn check_supported(job: &str, sd: &DiscoveryConfigs) -> Result<(), ScraperBuildE
         ecs_sd_configs,
         elasticache_sd_configs,
         eureka_sd_configs,
-        file_sd_configs,
+        file_sd_configs: _,
         gce_sd_configs,
         hetzner_sd_configs,
         http_sd_configs,
@@ -588,7 +609,6 @@ fn check_supported(job: &str, sd: &DiscoveryConfigs) -> Result<(), ScraperBuildE
         ("ecs_sd_configs", ecs_sd_configs.is_empty()),
         ("elasticache_sd_configs", elasticache_sd_configs.is_empty()),
         ("eureka_sd_configs", eureka_sd_configs.is_empty()),
-        ("file_sd_configs", file_sd_configs.is_empty()),
         ("gce_sd_configs", gce_sd_configs.is_empty()),
         ("hetzner_sd_configs", hetzner_sd_configs.is_empty()),
         ("http_sd_configs", http_sd_configs.is_empty()),
@@ -723,6 +743,31 @@ scrape_configs:
         assert_eq!(
             summary(&planned),
             [("static/0", vec!["a"]), ("static/1", vec!["b"])]
+        );
+    }
+
+    #[test]
+    fn shares_equal_file_configs() {
+        let configs = scrape_configs(
+            r"
+scrape_configs:
+- job_name: a
+  file_sd_configs: [{files: ['targets.json'], refresh_interval: 30s}]
+- job_name: b
+  file_sd_configs:
+  - {files: ['targets.json'], refresh_interval: 30s}
+  - {files: ['targets.json'], refresh_interval: 60s}
+  - {files: ['other.json'], refresh_interval: 30s}
+",
+        );
+        let planned = plan_providers(&configs).expect("supported");
+        assert_eq!(
+            summary(&planned),
+            [
+                ("file/0", vec!["a", "b"]),
+                ("file/1", vec!["b"]),
+                ("file/2", vec!["b"]),
+            ]
         );
     }
 
@@ -882,10 +927,6 @@ scrape_configs:
     #[test]
     fn rejects_unsupported_mechanisms() {
         for (yaml, mechanism) in [
-            (
-                "file_sd_configs: [{files: ['targets.json']}]",
-                "file_sd_configs",
-            ),
             (
                 "consul_sd_configs: [{server: 'localhost:8500'}]",
                 "consul_sd_configs",

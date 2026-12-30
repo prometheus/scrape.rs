@@ -25,11 +25,76 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use prometheus_scrape_manager::http_config::{
     Authorization, BasicAuth, Header, Headers, HttpClientConfig, HttpConfigError, OAuth2,
-    ProxyConfig, Secret, TlsConfig, TlsVersion,
+    ProxyConfig, Secret, TlsConfig, TlsVersion, clean_path, join_dir,
 };
 use reqwest::header::AUTHORIZATION;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+
+#[test]
+fn config_paths_are_cleaned_lexically() {
+    assert_eq!(join_dir("config", ""), "");
+    assert_eq!(clean_path(""), ".");
+    assert_eq!(clean_path("a/.."), ".");
+    assert_eq!(
+        clean_path("a/../../.."),
+        ["..", ".."].join(std::path::MAIN_SEPARATOR_STR)
+    );
+    assert_eq!(
+        join_dir("config/./sd", "../certs//ca.pem"),
+        ["config", "certs", "ca.pem"].join(std::path::MAIN_SEPARATOR_STR)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_config_paths_keep_backslashes() {
+    assert_eq!(
+        join_dir("/etc", r"sd/targets\?.yml"),
+        r"/etc/sd/targets\?.yml"
+    );
+    assert_eq!(join_dir("/etc", "/sd/./targets.yml"), "/sd/./targets.yml");
+    assert_eq!(clean_path("/../../sd"), "/sd");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_config_paths_keep_drives_and_shares() {
+    for (dir, path, expected) in [
+        (r"C:\tmp", "targets.yml", r"C:\tmp\targets.yml"),
+        (r"C:\tmp", "D:/sd/./targets.yml", "D:/sd/./targets.yml"),
+        (r"C:\tmp", r"\??\C:\targets.yml", r"\??\C:\targets.yml"),
+        (r"C:\tmp", r"\\host", r"\\host"),
+        ("C:", "sd/targets.yml", r"C:sd\targets.yml"),
+        (".", "C:", r".\C:"),
+        (r"C:\tmp\", r"\sd\targets.yml", r"C:\tmp\sd\targets.yml"),
+        (r"\", r"\a\b", r"\a\b"),
+        (r"\", r"??\sd", r"\.\??\sd"),
+        ("/", "??", r"\.\??"),
+    ] {
+        assert_eq!(join_dir(dir, path), expected, "join_dir({dir:?}, {path:?})");
+    }
+
+    for (path, expected) in [
+        ("C:", "C:."),
+        (r"C:\tmp/..\../sd", r"C:\sd"),
+        (r"//host/share/../sd", r"\\host\share\sd"),
+        ("//host", r"\\host"),
+        (r"\\i\..\c$", r"\c$"),
+        (r"\??\UNC\host\share\..\sd", r"\??\UNC\host\share\sd"),
+        (r"\\.\uNc\host\share\..\sd", r"\\.\uNc\host\share\sd"),
+        (r"\\?\C:/a/../b", r"\\?\C:\b"),
+        (r"\??\C:\a\..\b", r"\??\C:\b"),
+        (r"/??/C:/a/../b", r"\??\C:\b"),
+        (r"\??\C:", r"\??\C:."),
+        (r"/??/C:", r"/??/C:."),
+        ("foo:bar", "foo:bar"),
+        ("a/../c:/sd", r".\c:\sd"),
+        ("/a/../??/sd", r"\.\??\sd"),
+    ] {
+        assert_eq!(clean_path(path), expected, "clean_path({path:?})");
+    }
+}
 
 struct TempDir(PathBuf);
 

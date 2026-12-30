@@ -16,12 +16,13 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use prometheus_scrape_manager::config::load;
+use prometheus_scrape_manager::config::{load, load_file};
 use prometheus_scrape_manager::scrape::{
     FetchedScrape, RawScrapeSink, ScrapeError, ScrapeTarget, TargetBuildError, TargetObserver,
 };
@@ -97,8 +98,16 @@ async fn scrapes_every_job_from_a_config_and_shuts_down() {
     common::install_crypto_provider();
     let (a, mut a_paths) = serve().await;
     let (b, mut b_paths) = serve().await;
-    let config = load(
-        &format!(
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("targets.json"),
+        format!(r#"[{{"targets":["{b}","{b}"]}}]"#),
+    )
+    .unwrap();
+    let path = dir.path().join("prometheus.yml");
+    fs::write(
+        &path,
+        format!(
             r"
 global: {{scrape_interval: 1s, scrape_timeout: 1s}}
 scrape_configs:
@@ -112,14 +121,14 @@ scrape_configs:
 - job_name: api
   metrics_path: /api/metrics
   params: {{format: [text]}}
-  static_configs:
-  - targets: ['{b}', '{b}']
+  file_sd_configs:
+  - files: ['targets.json']
 - job_name: empty
 "
         ),
-        false,
     )
-    .expect("valid config");
+    .unwrap();
+    let config = load_file(&path, false, false).expect("valid config");
 
     let scraper = Scraper::from_config(&config).expect("builds");
     let sink = Recorder {
