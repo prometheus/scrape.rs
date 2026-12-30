@@ -923,6 +923,7 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                 while in_flight.len() < max_in_flight
                     && let Some(due) = schedule.pop_due(now)
                 {
+                    #[cfg(feature = "metrics")]
                     if let Some(since) = due.since_last_start {
                         self.recorder.interval(since);
                     }

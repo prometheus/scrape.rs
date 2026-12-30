@@ -16,6 +16,8 @@
 
 #![cfg(feature = "metrics")]
 
+mod common;
+
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
@@ -36,8 +38,9 @@ use prometheus_scrape_manager::scrape::{
     TargetRouter,
 };
 
-/// Answers every target immediately, failing those whose host is `big` with
-/// [`ScrapeError::BodyTooLarge`].
+/// Answers every target immediately. Host `big` fails with [`ScrapeError::BodyTooLarge`], host
+/// `down` with [`ScrapeError::UnexpectedStatus`], and host `garbled` answers a body no parser
+/// accepts.
 struct InstantFetcher;
 
 impl TargetFetcher for InstantFetcher {
@@ -46,10 +49,12 @@ impl TargetFetcher for InstantFetcher {
         target: &ScrapeTarget,
         pool: &BodyBufferPool,
     ) -> Result<FetchedScrape, ScrapeError> {
-        if target.url().host_str() == Some("big") {
-            return Err(ScrapeError::BodyTooLarge { limit_bytes: 1 });
-        }
-        let payload = b"up_metric 1\n";
+        let payload: &[u8] = match target.url().host_str() {
+            Some("big") => return Err(ScrapeError::BodyTooLarge { limit_bytes: 1 }),
+            Some("down") => return Err(ScrapeError::UnexpectedStatus { status: 503 }),
+            Some("garbled") => b"up_metric{{{ 1\n",
+            _ => b"up_metric 1\n",
+        };
         let mut body = pool.acquire(payload.len()).await;
         body.extend_from_slice(payload);
         Ok(FetchedScrape {
@@ -497,38 +502,221 @@ async fn target_router_counts_targets_it_cannot_build() {
     assert_eq!(failed("absent"), 0.0);
 }
 
-/// `Scraper::with_metrics` attaches the scrape metrics to every job and to its router.
+/// Serves a fixed text exposition on every loopback connection.
+async fn serve() -> std::net::SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let body = "up_test 1\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    addr
+}
+
+/// Shuts the scraper down after its first successful scrape.
+struct StopAfterFirstScrape(std::sync::Mutex<Option<prometheus_scrape_manager::ShutdownHandle>>);
+
+impl RawScrapeSink for StopAfterFirstScrape {
+    async fn on_raw_scrape(
+        &self,
+        _target: &ScrapeTarget,
+        result: Result<FetchedScrape, ScrapeError>,
+    ) -> ControlFlow<()> {
+        result.expect("scrape succeeds");
+        if let Some(handle) = self.0.lock().expect("lock").take() {
+            handle.shutdown();
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// `Scraper::with_metrics` attaches the scrape metrics to every job and to its router, and the
+/// discovery metrics to its discovery manager.
 #[tokio::test]
 async fn scraper_with_metrics_records_every_job() {
+    common::install_crypto_provider();
+    let addr = serve().await;
+    // A relabeled `__address__` that is not a valid host fails to build.
     let config = prometheus_scrape_manager::config::load(
-        "scrape_configs:\n- job_name: a\n- job_name: b\n  scrape_interval: 15s\n",
+        &format!(
+            r"
+global: {{scrape_interval: 1s, scrape_timeout: 1s}}
+scrape_configs:
+- job_name: a
+  static_configs: [{{targets: ['{addr}', 'bad:1']}}]
+  relabel_configs:
+  - source_labels: [__address__]
+    regex: 'bad:1'
+    target_label: __address__
+    replacement: 'user@bad:1'
+- job_name: b
+  scrape_interval: 15s
+"
+        ),
         false,
     )
     .expect("config");
     let mut registry = Registry::default();
     let scrape_metrics = ScrapeMetrics::register(&mut registry);
     let discovery_metrics = DiscoveryMetrics::register(&mut registry);
-    let _scraper = prometheus_scrape_manager::Scraper::from_config(&config)
+    let scraper = prometheus_scrape_manager::Scraper::from_config(&config)
         .expect("scraper")
         .with_metrics(&scrape_metrics, &discovery_metrics);
+    let sink = StopAfterFirstScrape(std::sync::Mutex::new(Some(scraper.shutdown_handle())));
+    tokio::time::timeout(Duration::from_secs(10), scraper.run_raw(&sink))
+        .await
+        .expect("run returns after shutdown");
+
     let out = exposition(&registry);
-    for job in ["a", "b"] {
-        for family in [
-            "prometheus_target_scrape_pool_sync_total",
-            "prometheus_target_sync_failed_total",
-        ] {
-            assert_eq!(
-                sample(&out, &format!(r#"{family}{{scrape_job="{job}"}}"#)),
-                0.0
-            );
-        }
-    }
-    for interval in ["1m0s", "15s"] {
+    // Router: one target of `a` fails to build.
+    assert_eq!(
+        sample(
+            &out,
+            r#"prometheus_target_sync_failed_total{scrape_job="a"}"#
+        ),
+        1.0
+    );
+    assert_eq!(
+        sample(
+            &out,
+            r#"prometheus_target_sync_failed_total{scrape_job="b"}"#
+        ),
+        0.0
+    );
+    // Scrape managers: `a` synced its one valid target and scraped it.
+    assert_eq!(
+        sample(
+            &out,
+            r#"prometheus_target_scrape_pool_targets{scrape_job="a"}"#
+        ),
+        1.0
+    );
+    assert!(sample(&out, "prometheus_target_scrape_duration_seconds_count") >= 1.0);
+    for interval in ["1s", "15s"] {
         assert!(
             has_sample(&out, &format!(r#"interval="{interval}""#)),
             "{interval} in\n{out}"
         );
     }
+    // Discovery manager, under the name `scrape`.
+    assert_eq!(
+        sample(
+            &out,
+            r#"prometheus_sd_discovered_targets{config="a",name="scrape"}"#
+        ),
+        2.0
+    );
+    assert!(sample(&out, r#"prometheus_sd_updates_total{name="scrape"}"#) >= 1.0);
+    assert_eq!(
+        sample(
+            &out,
+            r#"prometheus_sd_refresh_failures_total{config="a",mechanism="static"}"#
+        ),
+        0.0
+    );
+}
+
+/// Only [`ScrapeError::BodyTooLarge`] counts as exceeding the body size limit on the raw path.
+#[tokio::test]
+async fn raw_scrape_errors_are_observed() {
+    let mut registry = Registry::default();
+    let metrics = ScrapeMetrics::register(&mut registry);
+    let manager = ScrapeManager::new(ScrapeConfig::new("node"), InstantFetcher)
+        .expect("manager")
+        .with_metrics(&metrics);
+    for host in ["a", "down", "big"] {
+        let _ = manager.scrape_once_raw(&target(host)).await;
+    }
+    let out = exposition(&registry);
+    assert_eq!(
+        sample(&out, "prometheus_target_scrape_duration_seconds_count"),
+        3.0
+    );
+    assert_eq!(
+        sample(
+            &out,
+            "prometheus_target_scrapes_exceeded_body_size_limit_total"
+        ),
+        1.0
+    );
+}
+
+/// Every outcome of `scrape_once_arrow` is observed, and only [`ScrapeError::BodyTooLarge`]
+/// counts as exceeding the body size limit.
+#[cfg(feature = "arrow")]
+#[tokio::test]
+async fn arrow_scrape_outcomes_are_observed() {
+    use prometheus_expfmt::arrow::OtapMetricRecords;
+    use prometheus_scrape_manager::scrape::ArrowScrapeSink;
+
+    struct Continue;
+    impl ArrowScrapeSink for Continue {
+        async fn on_batch(
+            &self,
+            _target: &ScrapeTarget,
+            _scrape_timestamp_ms: i64,
+            _records: OtapMetricRecords,
+        ) -> ControlFlow<()> {
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut registry = Registry::default();
+    let metrics = ScrapeMetrics::register(&mut registry);
+    let manager = ScrapeManager::new(ScrapeConfig::new("node"), InstantFetcher)
+        .expect("manager")
+        .with_metrics(&metrics);
+    let mut up = Vec::new();
+    for host in ["a", "garbled", "big", "down"] {
+        let ControlFlow::Continue(report) =
+            manager.scrape_once_arrow(&target(host), &Continue).await
+        else {
+            panic!("{host} stopped the manager");
+        };
+        up.push((host, report.up, report.wire_bytes > 0));
+    }
+    // `garbled` fails while decoding, `big` and `down` while fetching.
+    assert_eq!(
+        up,
+        [
+            ("a", true, true),
+            ("garbled", false, true),
+            ("big", false, false),
+            ("down", false, false),
+        ]
+    );
+    let out = exposition(&registry);
+    assert_eq!(
+        sample(&out, "prometheus_target_scrape_duration_seconds_count"),
+        4.0
+    );
+    assert_eq!(
+        sample(
+            &out,
+            "prometheus_target_scrapes_exceeded_body_size_limit_total"
+        ),
+        1.0
+    );
 }
 
 /// A sink that stops the manager from `on_batch` still gets its scrape observed.
@@ -696,7 +884,7 @@ async fn discovery_records_prometheus_sd_metrics() {
         sample(
             &out,
             &format!(
-                r#"prometheus_sd_refresh_failures_total{{mechanism="{mechanism}",config="{config}"}}"#
+                r#"prometheus_sd_refresh_failures_total{{config="{config}",mechanism="{mechanism}"}}"#
             ),
         )
     };
@@ -708,12 +896,12 @@ async fn discovery_records_prometheus_sd_metrics() {
             !has_sample(
                 &out,
                 &format!(
-                    r#"prometheus_sd_refresh_failures_total{{mechanism="static",config="{job}"}}"#
+                    r#"prometheus_sd_refresh_failures_total{{config="{job}",mechanism="static"}}"#
                 )
             ) && !has_sample(
                 &out,
                 &format!(
-                    r#"prometheus_sd_refresh_failures_total{{mechanism="failing",config="{job}"}}"#
+                    r#"prometheus_sd_refresh_failures_total{{config="{job}",mechanism="failing"}}"#
                 )
             ),
             "{job} in\n{out}"
@@ -910,7 +1098,7 @@ async fn discovery_series_start_at_zero_and_are_removed_on_request() {
 
     assert!(has_sample(
         &out,
-        r#"prometheus_sd_refresh_failures_total{mechanism="dns",config="removed"}"#
+        r#"prometheus_sd_refresh_failures_total{config="removed",mechanism="dns"}"#
     ));
 
     let mut manager = DiscoveryManager::new().with_metrics(&metrics, "scrape");
@@ -957,7 +1145,7 @@ async fn discovery_series_start_at_zero_and_are_removed_on_request() {
     assert_eq!(
         sample(
             &out,
-            r#"prometheus_sd_refresh_failures_total{mechanism="dns",config="kept"}"#
+            r#"prometheus_sd_refresh_failures_total{config="kept",mechanism="dns"}"#
         ),
         2.0
     );
@@ -1066,4 +1254,42 @@ async fn discovery_managers_share_one_set_of_families() {
         ),
         2.0
     );
+}
+
+/// The refresh failure series carries no manager name. Removing a job from one manager keeps
+/// the series another manager with the same job still writes.
+#[tokio::test(start_paused = true)]
+async fn remove_config_keeps_refresh_failures_another_manager_shares() {
+    let mut registry = Registry::default();
+    let metrics = DiscoveryMetrics::register(&mut registry);
+    for name in ["scrape", "notify"] {
+        let mut manager = DiscoveryManager::new().with_metrics(&metrics, name);
+        manager.add_provider(
+            "dns/0",
+            ["job"],
+            Duration::from_secs(1),
+            Scripted::new("dns", vec![Err("boom".to_owned())]),
+        );
+        let run = tokio::time::timeout(Duration::from_secs(5), manager.run(&NeverSent));
+        assert!(run.await.is_err(), "run returned without a send");
+    }
+    let failures = r#"prometheus_sd_refresh_failures_total{config="job",mechanism="dns"}"#;
+    let before = sample(&exposition(&registry), failures);
+    assert!(before > 0.0, "{before}");
+
+    metrics.remove_config("notify", "job");
+    let out = exposition(&registry);
+    assert_eq!(sample(&out, failures), before);
+    assert!(!has_sample(&out, r#"config="job",name="notify""#), "{out}");
+    assert!(has_sample(
+        &out,
+        r#"prometheus_sd_discovered_targets{config="job",name="scrape"}"#
+    ));
+    // Removing an unknown manager name changes nothing.
+    metrics.remove_config("other", "job");
+    assert_eq!(sample(&exposition(&registry), failures), before);
+
+    metrics.remove_config("scrape", "job");
+    let out = exposition(&registry);
+    assert!(!has_sample(&out, r#"config="job""#), "{out}");
 }

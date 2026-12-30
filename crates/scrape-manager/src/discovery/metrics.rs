@@ -56,11 +56,12 @@ struct ConfigNameLabels {
     name: String,
 }
 
+/// Field order is the sorted label order `client_golang` writes.
 #[cfg(feature = "metrics")]
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-struct MechanismConfigLabels {
-    mechanism: String,
+struct ConfigMechanismLabels {
     config: String,
+    mechanism: String,
 }
 
 #[cfg(feature = "metrics")]
@@ -89,12 +90,16 @@ pub struct DiscoveryMetrics {
     delayed_updates: Family<NameLabels, Counter>,
     sent_updates: Family<NameLabels, Counter>,
     last_update: Family<ConfigNameLabels, Gauge<f64, AtomicU64>>,
-    refresh_failures: Family<MechanismConfigLabels, Counter>,
+    refresh_failures: Family<ConfigMechanismLabels, Counter>,
     refresh_duration: Family<MechanismLabels, Histogram>,
-    /// Every `mechanism` label value recorded so far, so [`DiscoveryMetrics::remove_config`] can
-    /// find the refresh failure series of a job without being told its mechanism.
-    mechanisms: Arc<Mutex<BTreeSet<String>>>,
+    /// The manager names that resolved each refresh failure series, by `config` and then
+    /// `mechanism`. The series carries no `name` label, so managers that share a config share
+    /// it, and [`DiscoveryMetrics::remove_config`] deletes it only once no manager is left.
+    refresh_owners: Arc<Mutex<RefreshOwners>>,
 }
+
+#[cfg(feature = "metrics")]
+type RefreshOwners = BTreeMap<String, BTreeMap<String, BTreeSet<String>>>;
 
 #[cfg(feature = "metrics")]
 impl DiscoveryMetrics {
@@ -152,12 +157,13 @@ impl DiscoveryMetrics {
             last_update,
             refresh_failures,
             refresh_duration,
-            mechanisms: Arc::default(),
+            refresh_owners: Arc::default(),
         }
     }
 
     /// Deletes the series of scrape job `config` in the manager called `name`, and its refresh
-    /// failure series for every mechanism, like the `DeleteLabelValues` calls of Prometheus
+    /// failure series for every mechanism once no other manager name recorded them, like the
+    /// `DeleteLabelValues` calls of Prometheus
     /// [`Manager.ApplyConfig`](https://github.com/prometheus/prometheus/blob/v0.315.1/discovery/manager.go#L262-L298)
     /// for a job a reload dropped.
     ///
@@ -172,15 +178,26 @@ impl DiscoveryMetrics {
         };
         self.discovered_targets.remove(&labels);
         self.last_update.remove(&labels);
-        let mechanisms = self
-            .mechanisms
+        let mut owners = self
+            .refresh_owners
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        for mechanism in mechanisms.iter() {
-            self.refresh_failures.remove(&MechanismConfigLabels {
-                mechanism: mechanism.clone(),
+        let Some(mechanisms) = owners.get_mut(config) else {
+            return;
+        };
+        mechanisms.retain(|mechanism, names| {
+            names.remove(name);
+            if !names.is_empty() {
+                return true;
+            }
+            self.refresh_failures.remove(&ConfigMechanismLabels {
                 config: config.to_owned(),
+                mechanism: mechanism.clone(),
             });
+            false
+        });
+        if mechanisms.is_empty() {
+            owners.remove(config);
         }
     }
 }
@@ -246,20 +263,23 @@ impl DiscoveryRecorder {
         let Some((metrics, name)) = metrics else {
             return Self::default();
         };
-        let mut mechanisms = metrics
-            .mechanisms
+        let mut owners = metrics
+            .refresh_owners
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let providers = providers
             .map(|(mechanism, config)| {
-                if !mechanisms.contains(mechanism) {
-                    mechanisms.insert(mechanism.to_owned());
-                }
+                owners
+                    .entry(config.to_owned())
+                    .or_default()
+                    .entry(mechanism.to_owned())
+                    .or_default()
+                    .insert(name.clone());
                 ProviderMetrics {
                     failures: metrics.refresh_failures.get_or_create_owned(
-                        &MechanismConfigLabels {
-                            mechanism: mechanism.to_owned(),
+                        &ConfigMechanismLabels {
                             config: config.to_owned(),
+                            mechanism: mechanism.to_owned(),
                         },
                     ),
                     duration: metrics
@@ -270,7 +290,7 @@ impl DiscoveryRecorder {
                 }
             })
             .collect();
-        drop(mechanisms);
+        drop(owners);
         let jobs = jobs
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -296,6 +316,19 @@ impl DiscoveryRecorder {
                 providers,
                 jobs,
             }),
+        }
+    }
+
+    /// Whether metrics are recorded, so the caller reads the clock for refresh durations only
+    /// then.
+    pub(crate) const fn enabled(&self) -> bool {
+        #[cfg(feature = "metrics")]
+        {
+            self.inner.is_some()
+        }
+        #[cfg(not(feature = "metrics"))]
+        {
+            false
         }
     }
 

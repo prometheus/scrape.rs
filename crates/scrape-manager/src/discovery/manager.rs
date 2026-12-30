@@ -328,6 +328,7 @@ impl DiscoveryManager {
         // nothing sits in a local queue that returning or
         // cancelling `run` would discard, even though the discoverer has already advanced its
         // own state (`KubernetesPodDiscovery::last_sources`) to match.
+        let timed = recorder.enabled();
         let mut drivers: SelectAll<_> = providers
             .iter_mut()
             .enumerate()
@@ -342,11 +343,13 @@ impl DiscoveryManager {
                 let state = (idx, ticker, &mut provider.discoverer);
                 Box::pin(stream::unfold(
                     state,
-                    |(idx, mut ticker, discoverer)| async move {
+                    move |(idx, mut ticker, discoverer)| async move {
                         ticker.tick().await;
-                        let started = Instant::now();
+                        // Read the clock only when metrics are recorded.
+                        let started = timed.then(Instant::now);
                         let pass = discoverer.refresh().await;
-                        Some(((idx, pass, started.elapsed()), (idx, ticker, discoverer)))
+                        let took = started.map_or(Duration::ZERO, |s| s.elapsed());
+                        Some(((idx, pass, took), (idx, ticker, discoverer)))
                     },
                 ))
             })
