@@ -224,13 +224,16 @@ mod arrow {
     use std::io::Write;
     use std::ops::ControlFlow;
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use prometheus_expfmt::arrow::OtapMetricRecords;
     use prometheus_expfmt::dto;
     use prometheus_expfmt::format::DEFAULT_PROTO_FIRST_SCRAPE_PROTOCOLS;
-    use prometheus_scrape_manager::scrape::{ArrowScrapeSink, ManagerStats, ScrapeReport};
+    use prometheus_scrape_manager::scrape::{
+        ArrowScrapeSink, BodyBufferPool, ManagerStats, ScrapeReport, TargetFetcher,
+    };
     use prost::Message;
 
     use super::*;
@@ -440,6 +443,49 @@ mod arrow {
             assert!(report.up, "{report:?}");
             assert_eq!(report.format_warning, None);
             assert!(batches.is_empty());
+        }
+    }
+
+    /// Returns an empty body in the format the target declared, unlike `ReqwestFetcher`.
+    struct EmptyFetcher(Format);
+
+    impl TargetFetcher for EmptyFetcher {
+        async fn fetch(
+            &self,
+            _target: &ScrapeTarget,
+            pool: &BodyBufferPool,
+        ) -> Result<FetchedScrape, ScrapeError> {
+            Ok(FetchedScrape {
+                body: pool.acquire(0).await,
+                format: self.0.clone(),
+                format_warning: None,
+                scrape_timestamp_ms: 1_700_000_000_000,
+                fetch_duration: Duration::ZERO,
+                wire_bytes: 0,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_body_from_a_custom_fetcher_reports_the_target_up() {
+        let target = ScrapeTarget::parse("http://127.0.0.1:1/metrics").expect("target");
+        for format in [
+            Format::TEXT,
+            Format::OPEN_METRICS_0_0_1,
+            Format::OPEN_METRICS_1_0_0,
+            Format::PROTO_DELIM,
+        ] {
+            let manager = ScrapeManager::new(ScrapeConfig::new("a"), EmptyFetcher(format.clone()))
+                .expect("manager");
+            let sink = Batches::default();
+            let ControlFlow::Continue(report) = manager.scrape_once_arrow(&target, &sink).await
+            else {
+                panic!("the sink never breaks");
+            };
+            assert!(report.up, "{format:?}: {report:?}");
+            assert_eq!(report.data_points_decoded, 0);
+            assert!(sink.0.lock().unwrap().is_empty());
+            assert_eq!(manager.stats().total_decoders_created, 0);
         }
     }
 }

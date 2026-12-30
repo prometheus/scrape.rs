@@ -516,6 +516,12 @@ impl<F: TargetFetcher> ScrapeManager<F> {
             }
         }
 
+        // Go skips an empty body before it picks a parser, so OpenMetrics needs no `# EOF` here:
+        // https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/scrape.go#L1782-L1787
+        if fetched.body.is_empty() {
+            return ControlFlow::Continue((0, 0, Ok(())));
+        }
+
         let scrape_timestamp_ms = fetched.scrape_timestamp_ms;
         let format = fetched.format;
         let mut body_lease = Some(fetched.body);

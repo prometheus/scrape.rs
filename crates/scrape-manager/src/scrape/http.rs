@@ -104,7 +104,8 @@ impl From<reqwest::Error> for ScrapeError {
 pub struct FetchedScrape {
     /// Uncompressed exposition bytes stored in a pooled reusable `Vec<u8>`.
     pub body: PooledBodyBuffer,
-    /// Negotiated exposition wire [`Format`], or [`Format::TEXT`] when `body` is empty.
+    /// Negotiated exposition wire [`Format`]. [`ReqwestFetcher`] sets [`Format::TEXT`] when `body`
+    /// is empty.
     pub format: Format,
     /// `Content-Type` problem that [`ScrapeConfig::fallback_scrape_protocol`] resolved.
     pub format_warning: Option<ScrapeFormatWarning>,
