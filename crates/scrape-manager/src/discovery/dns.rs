@@ -150,7 +150,7 @@ fn deserialize_record_type<'de, D: Deserializer<'de>>(deserializer: D) -> Result
 }
 
 /// DNS service discovery configuration matching Prometheus `discovery/dns.SDConfig`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DnsSdConfig {
     /// DNS domain names to query.

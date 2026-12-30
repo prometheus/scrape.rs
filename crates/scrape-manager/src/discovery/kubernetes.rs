@@ -169,7 +169,7 @@ impl<'de> Deserialize<'de> for KubernetesRole {
 }
 
 /// Namespace discovery filtering options matching Prometheus `kubernetes.NamespaceDiscovery`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct KubernetesNamespaceDiscovery {
     /// Includes the pod's own in-cluster namespace.
@@ -192,7 +192,7 @@ impl KubernetesNamespaceDiscovery {
 }
 
 /// Resource label/field selector matching Prometheus `kubernetes.SelectorConfig`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct KubernetesSelectorConfig {
     /// Kubernetes role to which this selector applies.
@@ -213,7 +213,7 @@ pub struct KubernetesSelectorConfig {
 }
 
 /// Optional metadata attachment flags matching Prometheus `kubernetes.AttachMetadataConfig`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct KubernetesAttachMetadataConfig {
     /// Attaches node labels and annotations (`__meta_kubernetes_node_*`) and filters pods
@@ -244,7 +244,7 @@ impl KubernetesAttachMetadataConfig {
 /// Kubernetes service discovery configuration matching Prometheus `kubernetes.SDConfig`.
 ///
 /// [`fmt::Debug`] and [`serde::Serialize`] redact passwords embedded in `api_server` to `"xxxxx"`.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KubernetesSdConfig {
     /// Kubernetes API server URL. If omitted, in-cluster environment variables are used.

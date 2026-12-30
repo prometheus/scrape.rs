@@ -18,6 +18,7 @@ mod discoverer;
 pub mod dns;
 pub mod kubernetes;
 mod manager;
+mod provider;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -31,6 +32,7 @@ pub use kubernetes::{
 };
 pub use manager::{DEFAULT_UPDATE_INTERVAL, DiscoveryManager, DiscoverySink};
 pub use prometheus_relabel::{ADDRESS_LABEL, LabelSet, ValidationScheme};
+pub use provider::ApplyConfigError;
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -205,7 +207,7 @@ impl StaticConfig {
 /// When serialized or deserialized directly with Serde, `TargetGroup` uses the same
 /// `{ "targets": ["host:port", ...], "labels": { ... } }` wire format as Prometheus's
 /// `targetgroup.Group`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TargetGroup {
     /// Discovered target label sets (each containing at least [`ADDRESS_LABEL`]).
     pub targets: Vec<LabelSet>,
