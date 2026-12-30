@@ -296,6 +296,52 @@ impl<'a> ProtobufParser<'a> {
         2 + fields as u64
     }
 
+    /// Calls `f` with the name suffix and the `le` or `quantile` label of each series Go's
+    /// parser returns for the current metric, in Go's order ([`getMagicName`] and
+    /// [`getMagicLabel`]). These are the series [`Self::go_sample_count`] counts.
+    ///
+    /// [`getMagicName`]: https://github.com/prometheus/prometheus/blob/v0.315.1/model/textparse/protobufparse.go#L675-L690
+    /// [`getMagicLabel`]: https://github.com/prometheus/prometheus/blob/v0.315.1/model/textparse/protobufparse.go#L694-L720
+    #[cfg(feature = "arrow")]
+    pub(crate) fn try_for_each_go_series<E>(
+        &self,
+        mut f: impl FnMut(&'static str, Option<(&'static str, &str)>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let metric = &self.metric;
+        let (bound_label, suffix) = match self.kind() {
+            pb::MetricType::Summary => ("quantile", ""),
+            pb::MetricType::Histogram | pb::MetricType::GaugeHistogram
+                if !is_native_histogram(&metric.histogram) =>
+            {
+                ("le", "_bucket")
+            }
+            _ => return f("", None),
+        };
+        f("_count", None)?;
+        f("_sum", None)?;
+        let mut bound = |value: f64| {
+            let mut formatted = FloatBuf::default();
+            // A FloatBuf fits every f64.
+            let _ = format_openmetrics_float(value, &mut formatted);
+            f(suffix, Some((bound_label, formatted.as_str())))
+        };
+        if bound_label == "quantile" {
+            return metric
+                .summary
+                .quantile
+                .iter()
+                .try_for_each(|quantile| bound(quantile.quantile));
+        }
+        for bucket in &metric.histogram.bucket {
+            bound(bucket.upper_bound)?;
+            if bucket.upper_bound == f64::INFINITY {
+                return Ok(());
+            }
+        }
+        // Go adds a `+Inf` bucket when there is none.
+        bound(f64::INFINITY)
+    }
+
     /// The next exemplar of the current histogram and its labels, without copying them. Same
     /// exemplars as [`Parser::exemplar`].
     pub(crate) fn next_histogram_exemplar(

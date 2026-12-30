@@ -27,7 +27,7 @@ mod promparse;
 mod protobufparse;
 pub(crate) mod protowire;
 
-pub(crate) use float::parse_go_float;
+pub(crate) use float::{FloatBuf, normalize_float_value, parse_go_float};
 pub use om2parse::OpenMetrics2Parser;
 pub(crate) use om2parse::OpenMetrics2ParserState;
 pub use omparse::OpenMetricsParser;

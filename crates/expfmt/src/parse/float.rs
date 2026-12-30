@@ -58,13 +58,13 @@ fn underscores_ok(raw: &[u8]) -> bool {
 
 /// Fixed-size buffer so float formatting in `labels()` does not allocate.
 #[derive(Default)]
-pub(super) struct FloatBuf {
+pub(crate) struct FloatBuf {
     bytes: [u8; 32],
     len: usize,
 }
 
 impl FloatBuf {
-    pub(super) fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         std::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
     }
 }
@@ -92,6 +92,13 @@ pub(super) fn common_openmetrics_float(value: f64) -> Option<&'static str> {
         _ if value.is_nan() => Some("NaN"),
         _ => None,
     }
+}
+
+/// Go's `normalizeFloatsInLabelValues` on the value of an `le` or `quantile` label: writes the
+/// OpenMetrics form of `value` to `out`, or returns `false` when `value` is not a float and stays
+/// as is.
+pub(crate) fn normalize_float_value(value: &str, out: &mut FloatBuf) -> bool {
+    parse_go_float(value).is_some_and(|parsed| format_openmetrics_float(parsed, out).is_ok())
 }
 
 /// Go's `labels.FormatOpenMetricsFloat`: `strconv.FormatFloat(v, 'g', -1, 64)` plus `.0`.

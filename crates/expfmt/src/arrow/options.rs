@@ -18,6 +18,8 @@ use std::time::Duration;
 
 use arrow_schema::ArrowError;
 
+use super::LabelLimitError;
+use super::LabelLimits;
 use crate::parse::ParseError;
 
 /// Default upper bound on data points emitted per [`super::OtapMetricRecords`] chunk in
@@ -150,6 +152,7 @@ pub enum UntypedPolicy {
 
 /// Options controlling [`super::ArrowDecoder::decode`] and [`super::ArrowDecoder::decode_stream`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DecodeOptions {
     /// Default timestamp in milliseconds since the Unix epoch applied to samples that omit an
     /// explicit wire timestamp. When `None`, untimestamped samples leave `time_unix_nano` unset.
@@ -168,6 +171,9 @@ pub struct DecodeOptions {
     /// staleness tracking (`false` by default, matching Go Prometheus's
     /// `track_timestamps_staleness` scrape option).
     pub track_timestamps_staleness: bool,
+    /// Per-series [`LabelLimits`]. A series over a limit fails the decode with
+    /// [`DecodeError::LabelLimit`].
+    pub label_limits: LabelLimits,
 }
 
 impl Default for DecodeOptions {
@@ -189,6 +195,7 @@ impl DecodeOptions {
             unit_suffix_policy: UnitSuffixPolicy::Keep,
             untyped_policy: UntypedPolicy::Gauge,
             track_timestamps_staleness: false,
+            label_limits: LabelLimits::new(),
         }
     }
 
@@ -236,6 +243,13 @@ impl DecodeOptions {
     #[must_use]
     pub const fn with_track_timestamps_staleness(mut self, track: bool) -> Self {
         self.track_timestamps_staleness = track;
+        self
+    }
+
+    /// Sets [`DecodeOptions::label_limits`].
+    #[must_use]
+    pub const fn with_label_limits(mut self, limits: LabelLimits) -> Self {
+        self.label_limits = limits;
         self
     }
 }
@@ -343,6 +357,10 @@ pub enum DecodeError {
         /// Offending label name.
         label: String,
     },
+
+    /// A series exceeded one of [`DecodeOptions::label_limits`].
+    #[error(transparent)]
+    LabelLimit(#[from] LabelLimitError),
 
     /// A protobuf native histogram failed the checks Prometheus applies before storing it, Go's
     /// `Histogram.Validate`, or used a schema the decoder cannot map to OTAP. OpenMetrics 2.0

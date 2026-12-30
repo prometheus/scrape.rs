@@ -22,6 +22,7 @@
 mod columns;
 mod family;
 mod intern;
+mod limits;
 mod native;
 mod options;
 mod proto;
@@ -30,6 +31,8 @@ mod schema;
 mod staleness;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_limits;
 #[cfg(test)]
 mod tests_om2;
 #[cfg(all(test, feature = "dto"))]
@@ -56,6 +59,8 @@ use self::columns::{
 };
 use self::family::{CurrentFamily, FamilyAssembly, SeriesRole};
 use self::intern::StringInterner;
+use self::limits::Text;
+pub use self::limits::{LabelLimitError, LabelLimits};
 use self::native::{NativeView, invalid_histogram, push_exponential};
 pub use self::options::{
     CounterSuffixPolicy, DECODE_BUDGET_DURATION_CHECK_INTERVAL, DEFAULT_DECODE_BUDGET_MAX_BYTES,
@@ -1445,6 +1450,9 @@ impl ArrowDecoder {
                 Entry::Comment => {}
                 Entry::Histogram => {
                     self.samples_scraped += 1;
+                    if opts.label_limits.is_enabled() {
+                        self.check_series_label_limits(parser, opts)?;
+                    }
                     if let Some(batch) = self.ingest_native_histogram::<CHUNKED, TRACKED>(
                         parser,
                         tracker,
@@ -1466,6 +1474,9 @@ impl ArrowDecoder {
                 }
                 Entry::Series if parser.begin_composite() => {
                     self.samples_scraped += parser.composite_samples();
+                    if opts.label_limits.is_enabled() {
+                        self.check_composite_label_limits(parser, opts)?;
+                    }
                     if let Some(batch) = self.ingest_composite::<CHUNKED, TRACKED>(
                         parser,
                         tracker,
@@ -1479,6 +1490,9 @@ impl ArrowDecoder {
                 Entry::Series => {
                     if !replayed {
                         self.samples_scraped += 1;
+                        if opts.label_limits.is_enabled() {
+                            self.check_series_label_limits(parser, opts)?;
+                        }
                     }
                     let (raw_name, name_offset) = {
                         let (rn, _, _, _, _) = parser.raw_series_parts();
@@ -1714,6 +1728,74 @@ impl ArrowDecoder {
         self.current_family.unit.clear();
         self.current_family.unit.extend_from_slice(unescaped);
         self.current_family.has_unit = true;
+        Ok(())
+    }
+
+    /// Checks the labels of the current text series against [`DecodeOptions::label_limits`].
+    ///
+    /// Like the parsers' `labels`, it measures `le` on a histogram and `quantile` on a summary
+    /// after Go's `normalizeFloatsInLabelValues`, so `le="1"` counts as `1.0`.
+    fn check_series_label_limits(
+        &mut self,
+        parser: &ActiveParser<'_>,
+        opts: &DecodeOptions,
+    ) -> Result<(), DecodeError> {
+        let (raw_name, label_spans, full_input, _, _) = parser.raw_series_parts();
+        // Normalizing changes only the length of a value, so it is skipped without a value
+        // length limit.
+        let float_label = match parser.metric_type().1 {
+            _ if opts.label_limits.label_value_length_limit.is_none() => None,
+            MetricType::Histogram => Some(crate::parse::BUCKET_LABEL),
+            MetricType::Summary => Some(crate::parse::QUANTILE_LABEL),
+            _ => None,
+        };
+        // An escaped label name is never `le` or `quantile`, and a value with an escape is not
+        // a float, so it stays escaped and is measured unescaped.
+        let labels = label_spans.iter().map(|span| {
+            let name = &full_input[span.name_start..span.name_end];
+            let value = &full_input[span.val_start..span.val_end];
+            let value = if float_label.is_some_and(|label| name == label.as_bytes())
+                && !value.contains(&b'\\')
+            {
+                Text::float_label(value)
+            } else {
+                Text::escaped(value)
+            };
+            (Text::escaped(name), value)
+        });
+        opts.label_limits.check(
+            Text::escaped(raw_name),
+            labels,
+            None,
+            &mut self.unescape_buf,
+        )?;
+        Ok(())
+    }
+
+    /// Checks each flat series Go explodes the current composite value into, in Go's order,
+    /// against [`DecodeOptions::label_limits`].
+    fn check_composite_label_limits(
+        &mut self,
+        parser: &ActiveParser<'_>,
+        opts: &DecodeOptions,
+    ) -> Result<(), DecodeError> {
+        let ActiveParser::OpenMetrics2(om2) = parser else {
+            unreachable!("only OpenMetrics 2.0 lines have composite values")
+        };
+        let labels = om2
+            .composite_line_labels()
+            .map(|(name, value)| (Text::plain(name.as_bytes()), Text::plain(value.as_bytes())));
+        let limits = &opts.label_limits;
+        let scan = limits.scan(labels.clone(), &mut self.unescape_buf);
+        for (name, injected) in om2.composite_series() {
+            limits.check_scanned(
+                Text::plain(name.as_bytes()),
+                labels.clone(),
+                scan,
+                injected,
+                &mut self.unescape_buf,
+            )?;
+        }
         Ok(())
     }
 

@@ -819,3 +819,43 @@ fn sample_limit_reaches_the_runtime_scrape_config() {
     let scfg = &cfg.get_scrape_configs().expect("scrape configs")[0];
     assert_eq!(scfg.to_runtime_scrape_config().sample_limit, None);
 }
+
+#[cfg(feature = "arrow")]
+#[test]
+fn label_limits_reach_the_runtime_decode_options() {
+    use std::num::NonZeroUsize;
+
+    use prometheus_expfmt::arrow::LabelLimits;
+
+    let cfg = load(
+        "global:\n  label_limit: 30\n  label_name_length_limit: 200\n\
+         scrape_configs:\n\
+         - job_name: inherits\n\
+         - job_name: own\n  label_value_length_limit: 18446744073709551615\n",
+        false,
+    )
+    .expect("config");
+    let limits: Vec<_> = cfg
+        .get_scrape_configs()
+        .expect("scrape configs")
+        .iter()
+        .map(|s| s.to_runtime_scrape_config().decode_options.label_limits)
+        .collect();
+    let global = LabelLimits::new()
+        .with_label_limit(NonZeroUsize::new(30))
+        .with_label_name_length_limit(NonZeroUsize::new(200));
+    assert_eq!(
+        limits,
+        [
+            global,
+            global.with_label_value_length_limit(NonZeroUsize::new(usize::MAX)),
+        ]
+    );
+
+    let cfg = load("scrape_configs:\n- job_name: unlimited\n", false).expect("config");
+    let scfg = &cfg.get_scrape_configs().expect("scrape configs")[0];
+    assert_eq!(
+        scfg.to_runtime_scrape_config().decode_options.label_limits,
+        LabelLimits::new()
+    );
+}
