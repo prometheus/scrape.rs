@@ -1,0 +1,18 @@
+type "h" histogram
+series "h" 401c000000000000 - "__name__"="h"
+st 100000
+histogram "h" - int schema=-53 count=2 sum=4008000000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:2] pos=[1,0] neg_spans=[] neg=[] custom=[3ff0000000000000] "__name__"="h"
+exemplar 3fe0000000000000 - "id"="a"
+exemplar 4008000000000000 - "id"="b"
+st 100000
+type "g" histogram
+histogram "g" - int schema=-53 count=1 sum=3ff0000000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:1] pos=[1] neg_spans=[] neg=[] custom=[] "__name__"="g"
+exemplar 3ff0000000000000 - "id"="c"
+st 200000
+type "gh" gaugehistogram
+series "gh_bucket{le=\"+Inf\"}" 3ff0000000000000 - "__name__"="gh_bucket" "le"="+Inf"
+st 0
+series "gh_gcount" 3ff0000000000000 - "__name__"="gh_gcount"
+st 0
+series "gh_gsum" 3ff0000000000000 - "__name__"="gh_gsum"
+st 0

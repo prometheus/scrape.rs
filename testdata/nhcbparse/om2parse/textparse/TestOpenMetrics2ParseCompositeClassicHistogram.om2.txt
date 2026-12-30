@@ -1,0 +1,4 @@
+help "req_duration" "Request duration histogram."
+type "req_duration" histogram
+histogram "req_duration" - int schema=-53 count=3 sum=4018000000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:3] pos=[1,0,0] neg_spans=[] neg=[] custom=[3fb999999999999a,3ff0000000000000] "__name__"="req_duration"
+st 0

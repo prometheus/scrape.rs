@@ -1,0 +1,34 @@
+type "quoted" histogram
+histogram "quoted{a=\"q\\\"b\\\\s\\nn\\tt\\a\\b\\f\\v\\r\\x01\\x7f\\u00a0\\u0085é\"}" - int schema=-53 count=2 sum=4008000000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:2] pos=[1,0] neg_spans=[] neg=[] custom=[3ff0000000000000] "__name__"="quoted" "a"="q\"b\\s\x0an\x09t\x07\x08\x0c\x0b\x0d\x01\x7f é"
+type "names" histogram
+histogram "names{\"9a\"=\"w\",_a_9=\"x\",\"a.b\"=\"y\"}" - int schema=-53 count=1 sum=3ff0000000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:1] pos=[1] neg_spans=[] neg=[] custom=[] "9a"="w" "__name__"="names" "_a_9"="x" "a.b"="y"
+type "mismatch" histogram
+type "negative_count" histogram
+type "no_count" histogram
+histogram "no_count" - int schema=-53 count=2 sum=3ff0000000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:2] pos=[1,0] neg_spans=[] neg=[] custom=[3ff0000000000000] "__name__"="no_count"
+type "only_count" histogram
+histogram "only_count" - int schema=-53 count=3 sum=0000000000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:1] pos=[3] neg_spans=[] neg=[] custom=[] "__name__"="only_count"
+type "bad_le" histogram
+series "bad_le_bucket{le=\"x\"}" 3ff0000000000000 - "__name__"="bad_le_bucket" "le"="x"
+series "bad_le_bucket{le=\"NaN\"}" 3ff0000000000000 - "__name__"="bad_le_bucket" "le"="NaN"
+series "bad_le_bucket" 3ff0000000000000 - "__name__"="bad_le_bucket"
+histogram "bad_le" - int schema=-53 count=1 sum=0000000000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:1] pos=[1] neg_spans=[] neg=[] custom=[] "__name__"="bad_le"
+type "interrupted" histogram
+histogram "interrupted" - int schema=-53 count=1 sum=0000000000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:1] pos=[1] neg_spans=[] neg=[] custom=[] "__name__"="interrupted"
+series "other" 4014000000000000 - "__name__"="other"
+series "interrupted" 401c000000000000 - "__name__"="interrupted"
+histogram "interrupted" - int schema=-53 count=1 sum=4000000000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:1] pos=[1] neg_spans=[] neg=[] custom=[] "__name__"="interrupted"
+type "not_cumulative" histogram
+type "after_rejected" histogram
+histogram "after_rejected" - int schema=-53 count=1 sum=0000000000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:1] pos=[1] neg_spans=[] neg=[] custom=[] "__name__"="after_rejected"
+type "timestamps" histogram
+histogram "timestamps" 3000 int schema=-53 count=1 sum=0000000000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:1] pos=[1] neg_spans=[] neg=[] custom=[] "__name__"="timestamps"
+series "next_series" 3ff0000000000000 3000 "__name__"="next_series"
+type "floats" histogram
+histogram "floats" - float schema=-53 count=3ff8000000000000 sum=4000000000000000 zero_threshold=0000000000000000 zero_count=0000000000000000 hint=0 pos_spans=[0:2] pos=[3fe0000000000000,3ff0000000000000] neg_spans=[] neg=[] custom=[3ff0000000000000] "__name__"="floats"
+type "unsorted" histogram
+histogram "unsorted" - int schema=-53 count=6 sum=0000000000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:4] pos=[2,0,-1,0] neg_spans=[] neg=[] custom=[3ff0000000000000,4014000000000000,4024000000000000] "__name__"="unsorted"
+type "sparse" histogram
+histogram "sparse" - int schema=-53 count=4 sum=0000000000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[4:1] pos=[4] neg_spans=[] neg=[] custom=[3ff0000000000000,4000000000000000,4008000000000000,4010000000000000,4014000000000000,4018000000000000] "__name__"="sparse"
+type "gauge_like" gauge
+series "gauge_like_bucket{le=\"1\"}" 3ff0000000000000 - "__name__"="gauge_like_bucket" "le"="1"

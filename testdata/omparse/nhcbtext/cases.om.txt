@@ -1,0 +1,28 @@
+type "h" histogram
+series "h_bucket{le=\"1\"}" 3ff0000000000000 - "__name__"="h_bucket" "le"="1.0"
+exemplar 3fe0000000000000 - "id"="a"
+st 100000
+series "h_bucket{le=\"+Inf\"}" 4000000000000000 - "__name__"="h_bucket" "le"="+Inf"
+exemplar 4008000000000000 - "id"="b"
+st 100000
+series "h" 401c000000000000 - "__name__"="h"
+st 100000
+series "h_count" 4000000000000000 - "__name__"="h_count"
+st 100000
+series "h_sum" 4008000000000000 - "__name__"="h_sum"
+st 100000
+type "g" histogram
+series "g_bucket{le=\"+Inf\"}" 3ff0000000000000 - "__name__"="g_bucket" "le"="+Inf"
+exemplar 3ff0000000000000 - "id"="c"
+st 200000
+series "g_count" 3ff0000000000000 - "__name__"="g_count"
+st 200000
+series "g_sum" 3ff0000000000000 - "__name__"="g_sum"
+st 200000
+type "gh" gaugehistogram
+series "gh_bucket{le=\"+Inf\"}" 3ff0000000000000 - "__name__"="gh_bucket" "le"="+Inf"
+st 0
+series "gh_gcount" 3ff0000000000000 - "__name__"="gh_gcount"
+st 0
+series "gh_gsum" 3ff0000000000000 - "__name__"="gh_gsum"
+st 0

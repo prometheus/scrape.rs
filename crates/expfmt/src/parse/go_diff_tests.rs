@@ -12,15 +12,15 @@
 // limitations under the License.
 
 //! Compares Layer 0 parser output with Go's `textparse` output stored in `testdata/promparse`,
-//! `testdata/omparse`, `testdata/om2parse`, and `testdata/protobufparse`.
+//! `testdata/omparse`, `testdata/om2parse`, `testdata/protobufparse`, and `testdata/nhcbparse`.
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::{
-    Entry, HistogramRef, LabelsBuffer, OpenMetrics2Parser, OpenMetricsParser, ParseError, Parser,
-    PromParser, Span,
+    Entry, HistogramRef, LabelsBuffer, NhcbParser, OpenMetrics2Parser, OpenMetricsParser,
+    ParseError, Parser, PromParser, Span,
 };
 
 fn quote(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -238,6 +238,19 @@ fn matches_go_openmetricsparse_output() {
 fn matches_go_openmetrics2parse_output() {
     assert_matches_go("om2parse", |input| {
         render(OpenMetrics2Parser::new(input), true)
+    });
+}
+
+#[test]
+fn matches_go_nhcbparse_output() {
+    assert_matches_go("nhcbparse/promparse", |input| {
+        render(NhcbParser::new(PromParser::new(input)), false)
+    });
+    assert_matches_go("nhcbparse/omparse", |input| {
+        render(NhcbParser::new(OpenMetricsParser::new(input)), true)
+    });
+    assert_matches_go("nhcbparse/om2parse", |input| {
+        render(NhcbParser::new(OpenMetrics2Parser::new(input)), true)
     });
 }
 

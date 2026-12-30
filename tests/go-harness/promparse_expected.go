@@ -37,6 +37,9 @@ var promParseInputs = []string{
 	"textparse/alltypes.237mfs.prom.txt",
 	"textparse/alltypes.237mfs.nometa.prom.txt",
 	"expfmt/text",
+	"textparse/TestNHCBNotCorruptMetricNameAfterRead.prom.txt",
+	"textparse/createTestPromHistogram.prom.txt",
+	"nhcbtext/cases.prom.txt",
 }
 
 // writePromParseExpected runs textparse.NewPromParser on each input and writes

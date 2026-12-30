@@ -1,0 +1,11 @@
+help "something" "Histogram with _created between buckets and summary"
+type "something" histogram
+histogram "something" - int schema=-53 count=18 sum=4113d2d59999999a zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:3] pos=[1,14,-13] neg_spans=[] neg=[] custom=[0000000000000000,3ff0000000000000] "__name__"="something"
+exemplar c000000000000000 - "id"="something-test"
+exemplar 3fe0000000000000 - "id"="something-test"
+exemplar 4020000000000000 - "id"="something-test"
+st 0
+histogram "something{a=\"b\"}" - int schema=-53 count=9 sum=40e4916000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:3] pos=[8,-8,1] neg_spans=[] neg=[] custom=[0000000000000000,3ff0000000000000] "__name__"="something" "a"="b"
+exemplar 0000000000000000 123321 "id"="something-test"
+exemplar 54c249ad2594c37d 123000 "id"="something-test"
+st 0

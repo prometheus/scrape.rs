@@ -1,0 +1,7 @@
+help "test_histogram_seconds" "Just a test histogram"
+type "test_histogram_seconds" histogram
+histogram "test_histogram_seconds" - int schema=-53 count=10 sum=4059000000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:1] pos=[10] neg_spans=[] neg=[] custom=[4024000000000000] "__name__"="test_histogram_seconds"
+help "different_metric" "Just a different metric"
+type "different_metric" histogram
+histogram "different_metric" - int schema=-53 count=5 sum=4049000000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:1] pos=[5] neg_spans=[] neg=[] custom=[4024000000000000] "__name__"="different_metric"
+comment "# EOF"

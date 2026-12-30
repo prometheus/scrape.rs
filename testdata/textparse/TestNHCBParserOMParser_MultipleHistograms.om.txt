@@ -1,0 +1,13 @@
+# HELP something Histogram with _created between buckets and summary
+# TYPE something histogram
+something_count 18
+something_sum 324789.4
+something_bucket{le="0.0"} 1 # {id="something-test"} -2.0
+something_bucket{le="1.0"} 16 # {id="something-test"} 0.5
+something_bucket{le="+Inf"} 18 # {id="something-test"} 8
+something_count{a="b"} 9
+something_sum{a="b"} 42123.0
+something_bucket{a="b",le="0.0"} 8 # {id="something-test"} 0.0 123.321
+something_bucket{a="b",le="1.0"} 8
+something_bucket{a="b",le="+Inf"} 9 # {id="something-test"} 2e100 123.000
+# EOF

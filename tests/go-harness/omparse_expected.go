@@ -28,26 +28,16 @@ import (
 var omParseInputGlobs = []string{
 	"textparse/*.om.txt",
 	"omerrors/*.om.txt",
+	"nhcbtext/*.om.txt",
 }
 
 // writeOMParseExpected writes each input's entries to testdata/omparse/, with
 // _created lines skipped and a start timestamp per series.
 func writeOMParseExpected(outRoot string) ([]string, error) {
-	var inputs []string
-	for _, glob := range omParseInputGlobs {
-		matches, err := filepath.Glob(filepath.Join(outRoot, glob))
-		if err != nil {
-			return nil, fmt.Errorf("glob %s: %w", glob, err)
-		}
-		for _, match := range matches {
-			rel, err := filepath.Rel(outRoot, match)
-			if err != nil {
-				return nil, err
-			}
-			inputs = append(inputs, filepath.ToSlash(rel))
-		}
+	inputs, err := globInputs(outRoot, omParseInputGlobs)
+	if err != nil {
+		return nil, err
 	}
-	sort.Strings(inputs)
 
 	var written []string
 	for _, input := range inputs {
@@ -61,4 +51,24 @@ func writeOMParseExpected(outRoot string) ([]string, error) {
 		written = append(written, "omparse/"+input)
 	}
 	return written, nil
+}
+
+// globInputs returns the files under outRoot that match globs, relative to outRoot and sorted.
+func globInputs(outRoot string, globs []string) ([]string, error) {
+	var inputs []string
+	for _, glob := range globs {
+		matches, err := filepath.Glob(filepath.Join(outRoot, glob))
+		if err != nil {
+			return nil, fmt.Errorf("glob %s: %w", glob, err)
+		}
+		for _, match := range matches {
+			rel, err := filepath.Rel(outRoot, match)
+			if err != nil {
+				return nil, err
+			}
+			inputs = append(inputs, filepath.ToSlash(rel))
+		}
+	}
+	sort.Strings(inputs)
+	return inputs, nil
 }

@@ -1,0 +1,20 @@
+help "test_histogram_seconds" "Just a test histogram"
+type "test_histogram_seconds" histogram
+series "test_histogram_seconds_count" 4024000000000000 - "__name__"="test_histogram_seconds_count"
+st 0
+series "test_histogram_seconds_sum" 4059000000000000 - "__name__"="test_histogram_seconds_sum"
+st 0
+series "test_histogram_seconds_bucket{le=\"10\"}" 4024000000000000 - "__name__"="test_histogram_seconds_bucket" "le"="10.0"
+st 0
+series "test_histogram_seconds_bucket{le=\"+Inf\"}" 4024000000000000 - "__name__"="test_histogram_seconds_bucket" "le"="+Inf"
+st 0
+help "different_metric" "Just a different metric"
+type "different_metric" histogram
+series "different_metric_count" 4014000000000000 - "__name__"="different_metric_count"
+st 0
+series "different_metric_sum" 4049000000000000 - "__name__"="different_metric_sum"
+st 0
+series "different_metric_bucket{le=\"10\"}" 4014000000000000 - "__name__"="different_metric_bucket" "le"="10.0"
+st 0
+series "different_metric_bucket{le=\"+Inf\"}" 4014000000000000 - "__name__"="different_metric_bucket" "le"="+Inf"
+st 0

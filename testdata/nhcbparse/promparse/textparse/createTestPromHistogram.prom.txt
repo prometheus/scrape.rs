@@ -1,0 +1,3 @@
+help "test_histogram1" "Test histogram 1"
+type "test_histogram1" histogram
+histogram "test_histogram1" 1234568 int schema=-53 count=175 sum=3f4b22279eab7b5d zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:4] pos=[2,0,10,147] neg_spans=[] neg=[] custom=[bf400e6afcce1c56,bf398f1d3ed527e1,bf330164840e1716] "__name__"="test_histogram1"

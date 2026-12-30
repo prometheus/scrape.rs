@@ -1,0 +1,85 @@
+help "request_duration_seconds" "Request duration."
+type "request_duration_seconds" histogram
+unit "request_duration_seconds" "seconds"
+histogram "request_duration_seconds{handler=\"/api/query\"}" - int schema=-53 count=8421 sum=40934a0000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:10] pos=[120,320,1100,1670,-1320,-990,-650,-190,-50,-9] neg_spans=[] neg=[] custom=[3f747ae147ae147b,3f847ae147ae147b,3f9999999999999a,3fa999999999999a,3fb999999999999a,3fd0000000000000,3fe0000000000000,3ff0000000000000,4004000000000000,4014000000000000,4024000000000000] "__name__"="request_duration_seconds" "handler"="/api/query"
+st 0
+histogram "request_duration_seconds{handler=\"/api/write\"}" - int schema=-53 count=4210 sum=4080026666666666 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:9] pos=[80,152,556,512,100,-1100,-220,-55,-20] neg_spans=[] neg=[] custom=[3f747ae147ae147b,3f847ae147ae147b,3f9999999999999a,3fa999999999999a,3fb999999999999a,3fd0000000000000,3fe0000000000000,3ff0000000000000,4004000000000000,4014000000000000,4024000000000000] "__name__"="request_duration_seconds" "handler"="/api/write"
+st 0
+histogram "request_duration_seconds{handler=\"/api/health\"}" - int schema=-53 count=120000 sum=404819999999999a zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:4] pos=[119800,-119620,-161,-18] neg_spans=[] neg=[] custom=[3f747ae147ae147b,3f847ae147ae147b,3f9999999999999a,3fa999999999999a,3fb999999999999a,3fd0000000000000,3fe0000000000000,3ff0000000000000,4004000000000000,4014000000000000,4024000000000000] "__name__"="request_duration_seconds" "handler"="/api/health"
+st 0
+histogram "request_duration_seconds{handler=\"/api/admin\"}" - int schema=-53 count=312 sum=4053b9999999999a zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:9] pos=[10,22,46,2,-20,-25,-22,-10,-2] neg_spans=[] neg=[] custom=[3f747ae147ae147b,3f847ae147ae147b,3f9999999999999a,3fa999999999999a,3fb999999999999a,3fd0000000000000,3fe0000000000000,3ff0000000000000,4004000000000000,4014000000000000,4024000000000000] "__name__"="request_duration_seconds" "handler"="/api/admin"
+st 0
+help "response_size_bytes" "Response size."
+type "response_size_bytes" histogram
+unit "response_size_bytes" "bytes"
+histogram "response_size_bytes{handler=\"/api/query\"}" - int schema=-53 count=8421 sum=41c8c406e0000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:8] pos=[120,600,840,1140,0,-2150,-480,-69] neg_spans=[] neg=[] custom=[4060000000000000,4080000000000000,40a0000000000000,40c0000000000000,40e0000000000000,4100000000000000,4120000000000000,4140000000000000] "__name__"="response_size_bytes" "handler"="/api/query"
+st 0
+histogram "response_size_bytes{handler=\"/api/write\"}" - int schema=-53 count=4210 sum=41a9643e80000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:8] pos=[80,220,820,480,-800,-520,-255,-20] neg_spans=[] neg=[] custom=[4060000000000000,4080000000000000,40a0000000000000,40c0000000000000,40e0000000000000,4100000000000000,4120000000000000,4140000000000000] "__name__"="response_size_bytes" "handler"="/api/write"
+st 0
+histogram "response_size_bytes{handler=\"/api/health\"}" - int schema=-53 count=120000 sum=41724f8000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:2] pos=[119000,-118000] neg_spans=[] neg=[] custom=[4060000000000000,4080000000000000,40a0000000000000,40c0000000000000,40e0000000000000,4100000000000000,4120000000000000,4140000000000000] "__name__"="response_size_bytes" "handler"="/api/health"
+st 0
+help "db_query_duration_seconds" "Database query duration."
+type "db_query_duration_seconds" histogram
+unit "db_query_duration_seconds" "seconds"
+histogram "db_query_duration_seconds" - int schema=-53 count=482910 sum=40a860cccccccccd zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:7] pos=[120000,140000,-195000,-32000,-29000,-3200,-690] neg_spans=[] neg=[] custom=[3f50624dd2f1a9fc,3f747ae147ae147b,3f847ae147ae147b,3fa999999999999a,3fb999999999999a,3fe0000000000000,3ff0000000000000] "__name__"="db_query_duration_seconds"
+st 0
+help "cache_lookup_duration_seconds" "Cache lookup duration."
+type "cache_lookup_duration_seconds" histogram
+unit "cache_lookup_duration_seconds" "seconds"
+histogram "cache_lookup_duration_seconds{cache=\"lru\"}" - int schema=-53 count=921830 sum=40458ccccccccccd zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:6] pos=[300000,180000,-350000,-120000,-8200,-1770] neg_spans=[] neg=[] custom=[3eb0c6f7a0b5ed8d,3ee4f8b588e368f1,3f1a36e2eb1c432d,3f50624dd2f1a9fc,3f847ae147ae147b,3fb999999999999a] "__name__"="cache_lookup_duration_seconds" "cache"="lru"
+st 0
+histogram "cache_lookup_duration_seconds{cache=\"arc\"}" - int schema=-53 count=312500 sum=4032666666666666 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:5] pos=[120000,40000,-132000,-24000,-3500] neg_spans=[] neg=[] custom=[3eb0c6f7a0b5ed8d,3ee4f8b588e368f1,3f1a36e2eb1c432d,3f50624dd2f1a9fc,3f847ae147ae147b,3fb999999999999a] "__name__"="cache_lookup_duration_seconds" "cache"="arc"
+st 0
+help "queue_wait_seconds" "Queue wait time."
+type "queue_wait_seconds" histogram
+unit "queue_wait_seconds" "seconds"
+histogram "queue_wait_seconds" - int schema=-53 count=18234 sum=408cca6666666666 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:6] pos=[2100,4200,-500,-2200,-3170,-426] neg_spans=[] neg=[] custom=[3f50624dd2f1a9fc,3f847ae147ae147b,3fb999999999999a,3ff0000000000000,4024000000000000,404e000000000000] "__name__"="queue_wait_seconds"
+st 0
+help "gc_duration_seconds" "GC duration summary."
+type "gc_duration_seconds" summary
+unit "gc_duration_seconds" "seconds"
+series "gc_duration_seconds_count" 40b2d50000000000 - "__name__"="gc_duration_seconds_count"
+st 0
+series "gc_duration_seconds_sum" 4028cccccccccccd - "__name__"="gc_duration_seconds_sum"
+st 0
+series "gc_duration_secondsÿquantileÿ0.5" 3f62d77318fc5048 - "__name__"="gc_duration_seconds" "quantile"="0.5"
+st 0
+series "gc_duration_secondsÿquantileÿ0.9" 3f8096bb98c7e282 - "__name__"="gc_duration_seconds" "quantile"="0.9"
+st 0
+series "gc_duration_secondsÿquantileÿ0.99" 3f8db22d0e560419 - "__name__"="gc_duration_seconds" "quantile"="0.99"
+st 0
+series "gc_duration_secondsÿquantileÿ1.0" 3f9ff2e48e8a71de - "__name__"="gc_duration_seconds" "quantile"="1.0"
+st 0
+help "allocation_duration_seconds" "Allocation duration summary."
+type "allocation_duration_seconds" summary
+unit "allocation_duration_seconds" "seconds"
+series "allocation_duration_seconds_countÿpoolÿsmall" 41cbbef760000000 - "__name__"="allocation_duration_seconds_count" "pool"="small"
+st 0
+series "allocation_duration_seconds_sumÿpoolÿsmall" 4061c9999999999a - "__name__"="allocation_duration_seconds_sum" "pool"="small"
+st 0
+series "allocation_duration_secondsÿpoolÿsmallÿquantileÿ0.5" 3f1f75104d551d69 - "__name__"="allocation_duration_seconds" "pool"="small" "quantile"="0.5"
+st 0
+series "allocation_duration_secondsÿpoolÿsmallÿquantileÿ0.9" 3f364840e1719f80 - "__name__"="allocation_duration_seconds" "pool"="small" "quantile"="0.9"
+st 0
+series "allocation_duration_secondsÿpoolÿsmallÿquantileÿ0.99" 3f4dd1a21ea35936 - "__name__"="allocation_duration_seconds" "pool"="small" "quantile"="0.99"
+st 0
+series "allocation_duration_seconds_countÿpoolÿmedium" 416b159800000000 - "__name__"="allocation_duration_seconds_count" "pool"="medium"
+st 0
+series "allocation_duration_seconds_sumÿpoolÿmedium" 4055066666666666 - "__name__"="allocation_duration_seconds_sum" "pool"="medium"
+st 0
+series "allocation_duration_secondsÿpoolÿmediumÿquantileÿ0.5" 3f3adea897635e74 - "__name__"="allocation_duration_seconds" "pool"="medium" "quantile"="0.5"
+st 0
+series "allocation_duration_secondsÿpoolÿmediumÿquantileÿ0.9" 3f53a92a30553261 - "__name__"="allocation_duration_seconds" "pool"="medium" "quantile"="0.9"
+st 0
+series "allocation_duration_secondsÿpoolÿmediumÿquantileÿ0.99" 3f6bda5119ce075f - "__name__"="allocation_duration_seconds" "pool"="medium" "quantile"="0.99"
+st 0
+series "allocation_duration_seconds_countÿpoolÿlarge" 408a000000000000 - "__name__"="allocation_duration_seconds_count" "pool"="large"
+st 0
+series "allocation_duration_seconds_sumÿpoolÿlarge" 4035b33333333333 - "__name__"="allocation_duration_seconds_sum" "pool"="large"
+st 0
+series "allocation_duration_secondsÿpoolÿlargeÿquantileÿ0.5" 3f613404ea4a8c15 - "__name__"="allocation_duration_seconds" "pool"="large" "quantile"="0.5"
+st 0
+series "allocation_duration_secondsÿpoolÿlargeÿquantileÿ0.9" 3f813404ea4a8c15 - "__name__"="allocation_duration_seconds" "pool"="large" "quantile"="0.9"
+st 0
+series "allocation_duration_secondsÿpoolÿlargeÿquantileÿ0.99" 3f93a92a30553261 - "__name__"="allocation_duration_seconds" "pool"="large" "quantile"="0.99"
+st 0

@@ -1,0 +1,4 @@
+type "http_request_duration_seconds" histogram
+unit "http_request_duration_seconds" "seconds"
+histogram "http_request_duration_seconds" - int schema=-53 count=3 sum=4018000000000000 zero_threshold=0000000000000000 zero_count=0 hint=0 pos_spans=[0:3] pos=[1,0,0] neg_spans=[] neg=[] custom=[3fb999999999999a,3fe0000000000000] "__name__"="http_request_duration_seconds"
+st 0
