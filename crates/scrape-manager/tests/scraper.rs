@@ -169,6 +169,110 @@ scrape_configs:
     );
 }
 
+/// Serves `first` as HTTP SD target groups until `switch` is set, and `rest` after that.
+async fn serve_http_sd(
+    first: String,
+    rest: String,
+    switch: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let body = if switch.load(std::sync::atomic::Ordering::SeqCst) {
+                rest.clone()
+            } else {
+                first.clone()
+            };
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn scrapes_targets_from_http_sd_as_they_change() {
+    common::install_crypto_provider();
+    let (a, mut a_paths) = serve().await;
+    let (b, _b_paths) = serve().await;
+    // NOTE: the endpoint replaces `a` with `b` only once `a` has been scraped, so the test does
+    // not depend on where in its interval the first scrape of `a` lands.
+    let switch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sd = serve_http_sd(
+        format!(r#"[{{"targets": ["{a}"], "labels": {{"rack": "r1"}}}}]"#),
+        format!(r#"[{{"targets": ["{b}"], "labels": {{"rack": "r2"}}}}]"#),
+        switch.clone(),
+    )
+    .await;
+    tokio::spawn(async move {
+        if a_paths.recv().await.is_some() {
+            switch.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let sd_url = format!("http://{sd}/targets?job=node");
+    let config = load(
+        &format!(
+            r"
+global: {{scrape_interval: 1s, scrape_timeout: 1s}}
+scrape_configs:
+- job_name: node
+  http_sd_configs:
+  - url: '{sd_url}'
+    refresh_interval: 200ms
+  relabel_configs:
+  - source_labels: [__meta_url]
+    target_label: sd_url
+"
+        ),
+        false,
+    )
+    .expect("valid config");
+
+    let scraper = Scraper::from_config(&config).expect("builds");
+    let sink = Recorder {
+        want: 2,
+        shutdown: Mutex::new(Some(scraper.shutdown_handle())),
+        seen: Mutex::new(BTreeMap::new()),
+    };
+    tokio::time::timeout(Duration::from_secs(10), scraper.run_raw(&sink))
+        .await
+        .expect("run returns after shutdown");
+
+    let seen = sink.seen.into_inner().expect("lock");
+    let labels = |addr: SocketAddr, rack: &str| {
+        BTreeMap::from([
+            ("instance".to_owned(), addr.to_string()),
+            ("job".to_owned(), "node".to_owned()),
+            ("rack".to_owned(), rack.to_owned()),
+            ("sd_url".to_owned(), sd_url.clone()),
+        ])
+    };
+    assert_eq!(
+        seen,
+        BTreeMap::from([
+            (format!("http://{a}/metrics"), labels(a, "r1")),
+            (format!("http://{b}/metrics"), labels(b, "r2")),
+        ])
+    );
+}
+
 #[tokio::test]
 async fn returns_at_once_without_scrape_jobs() {
     let config = load("", false).expect("valid config");
