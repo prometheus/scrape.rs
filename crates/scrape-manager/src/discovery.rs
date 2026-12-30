@@ -16,6 +16,7 @@
 
 mod discoverer;
 pub mod dns;
+mod http;
 pub mod kubernetes;
 mod manager;
 
@@ -25,6 +26,7 @@ use std::time::Duration as StdDuration;
 
 pub use discoverer::{Discoverer, RefreshFuture};
 pub use dns::{DnsDiscovery, DnsRecord, DnsRecordType, DnsSdConfig, ResolvConf};
+pub use http::HttpDiscovery;
 pub use kubernetes::{
     KubernetesAttachMetadataConfig, KubernetesNamespaceDiscovery, KubernetesPodDiscovery,
     KubernetesRole, KubernetesSdConfig, KubernetesSelectorConfig,
@@ -59,6 +61,15 @@ pub enum DiscoveryError {
     /// JSON payload decoding error.
     #[error("JSON decode error: {0}")]
     Json(#[from] serde_json::Error),
+    /// An HTTP discovery endpoint answered with a status other than `200 OK`.
+    #[error("server returned HTTP status {0}")]
+    HttpStatus(reqwest::StatusCode),
+    /// An HTTP discovery endpoint answered with a `Content-Type` that is not JSON.
+    #[error("unsupported content type {0:?}")]
+    UnsupportedContentType(String),
+    /// An HTTP discovery response contained a `null` target group.
+    #[error("nil target group item found")]
+    NilTargetGroup,
 }
 
 impl From<reqwest::Error> for DiscoveryError {

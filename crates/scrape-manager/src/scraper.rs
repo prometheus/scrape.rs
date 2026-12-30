@@ -25,9 +25,10 @@ use tokio::sync::mpsc;
 use crate::config::{Config, ScrapeConfig as YamlScrapeConfig};
 use crate::discovery::{Discoverer, resolve_static_configs};
 use crate::discovery::{
-    DiscoveryConfigs, DiscoveryError, DiscoveryManager, DnsDiscovery, DnsSdConfig,
-    KubernetesAttachMetadataConfig, KubernetesNamespaceDiscovery, KubernetesPodDiscovery,
-    KubernetesRole, KubernetesSdConfig, KubernetesSelectorConfig, RefreshFuture, TargetGroup,
+    DiscoveryConfigs, DiscoveryError, DiscoveryManager, DnsDiscovery, DnsSdConfig, HttpDiscovery,
+    HttpSdConfig, KubernetesAttachMetadataConfig, KubernetesNamespaceDiscovery,
+    KubernetesPodDiscovery, KubernetesRole, KubernetesSdConfig, KubernetesSelectorConfig,
+    RefreshFuture, TargetGroup,
 };
 use crate::http_config::{HttpClientConfig, HttpConfigError};
 #[cfg(feature = "arrow")]
@@ -112,8 +113,10 @@ pub enum ScraperBuildError {
 /// - `static_configs` of a job form one provider, like Go's `StaticConfig`, whose groups have
 ///   sources `"0"`, `"1"`, and so on.
 /// - `dns_sd_configs` use [`DnsDiscovery`], polled at each config's `refresh_interval`.
+/// - `http_sd_configs` use [`HttpDiscovery`], polled at each config's `refresh_interval`.
 /// - `kubernetes_sd_configs` with `role: pod` use [`KubernetesPodDiscovery`], polled every 30s.
-/// - Equal `dns_sd_configs` or `kubernetes_sd_configs` in several jobs share one provider, so
+/// - Equal `dns_sd_configs`, `http_sd_configs`, or `kubernetes_sd_configs` in several jobs share
+///   one provider, so
 ///   they are polled once, like Go's `registerProviders`.
 /// - Providers are named `<mechanism>/<n>` like in Go, numbered in creation order across jobs in
 ///   the order of [`Config::get_scrape_configs`]. Go walks the jobs in map order, so its numbers
@@ -235,6 +238,10 @@ impl Scraper {
                     ProviderConfig::Dns(cfg) => (
                         cfg.refresh_interval,
                         Box::new(DnsDiscovery::new(cfg).map_err(discovery_err)?),
+                    ),
+                    ProviderConfig::Http(cfg) => (
+                        cfg.refresh_interval.0,
+                        Box::new(HttpDiscovery::new(*cfg).map_err(discovery_err)?),
                     ),
                     ProviderConfig::Kubernetes(cfg) => (
                         KUBERNETES_REFRESH_INTERVAL,
@@ -388,6 +395,7 @@ impl Discoverer for StaticDiscovery {
 enum ProviderConfig {
     Static(Vec<TargetGroup>),
     Dns(DnsSdConfig),
+    Http(Box<HttpSdConfig>),
     Kubernetes(Box<KubernetesSdConfig>),
 }
 
@@ -412,6 +420,11 @@ fn plan_providers(
         for cfg in &sd.dns_sd_configs {
             planner.add_dns(job, cfg);
         }
+        // NOTE: Go orders a job's mechanisms by YAML key, so `http` sits between `dns` and
+        // `kubernetes`.
+        for cfg in &sd.http_sd_configs {
+            planner.add_http(job, cfg);
+        }
         for cfg in &sd.kubernetes_sd_configs {
             planner.add_kubernetes(job, cfg);
         }
@@ -422,6 +435,7 @@ fn plan_providers(
         }
         // NOTE: `check_supported` rejects every other mechanism, so these are all a job can have.
         if sd.dns_sd_configs.is_empty()
+            && sd.http_sd_configs.is_empty()
             && sd.kubernetes_sd_configs.is_empty()
             && sd.static_configs.is_empty()
         {
@@ -454,6 +468,23 @@ impl Planner {
             .hasher
             .hash_one(("dns", names, refresh_interval, record_type, port));
         self.share(job, "dns", key, ProviderConfig::Dns(cfg.clone()));
+    }
+
+    fn add_http(&mut self, job: &str, cfg: &HttpSdConfig) {
+        // Destructured without `..` so that a new field must be hashed or explicitly left out.
+        let HttpSdConfig {
+            url,
+            refresh_interval,
+            // NOTE: left out of the key for the same reason as in `add_kubernetes`.
+            http_client_config: _,
+        } = cfg;
+        let key = self.hasher.hash_one(("http", url, refresh_interval.0));
+        self.share(
+            job,
+            "http",
+            key,
+            ProviderConfig::Http(Box::new(cfg.clone())),
+        );
     }
 
     fn add_kubernetes(&mut self, job: &str, cfg: &KubernetesSdConfig) {
@@ -551,7 +582,7 @@ fn check_supported(job: &str, sd: &DiscoveryConfigs) -> Result<(), ScraperBuildE
         file_sd_configs,
         gce_sd_configs,
         hetzner_sd_configs,
-        http_sd_configs,
+        http_sd_configs: _,
         ionos_sd_configs,
         kuma_sd_configs,
         lightsail_sd_configs,
@@ -591,7 +622,6 @@ fn check_supported(job: &str, sd: &DiscoveryConfigs) -> Result<(), ScraperBuildE
         ("file_sd_configs", file_sd_configs.is_empty()),
         ("gce_sd_configs", gce_sd_configs.is_empty()),
         ("hetzner_sd_configs", hetzner_sd_configs.is_empty()),
-        ("http_sd_configs", http_sd_configs.is_empty()),
         ("ionos_sd_configs", ionos_sd_configs.is_empty()),
         ("kuma_sd_configs", kuma_sd_configs.is_empty()),
         ("lightsail_sd_configs", lightsail_sd_configs.is_empty()),
@@ -751,6 +781,43 @@ scrape_configs:
         );
     }
 
+    #[test]
+    fn shares_equal_http_configs_and_orders_them_between_dns_and_kubernetes() {
+        let configs = scrape_configs(
+            r"
+scrape_configs:
+- job_name: a
+  static_configs: [{targets: ['h:9100']}]
+  kubernetes_sd_configs: [{role: pod, api_server: 'https://k8s.example:6443'}]
+  http_sd_configs: [{url: 'http://127.0.0.1:8080/sd?job=a'}]
+  dns_sd_configs: [{names: [nodes.example.com], type: A, port: 9100}]
+- job_name: b
+  http_sd_configs:
+  - {url: 'http://127.0.0.1:8080/sd?job=a'}
+  - {url: 'http://127.0.0.1:8080/sd?job=a', refresh_interval: 15s}
+  - {url: 'http://127.0.0.1:8080/sd?job=b'}
+  - {url: 'http://127.0.0.1:8080/sd?job=a', basic_auth: {username: u, password: p}}
+",
+        );
+        let planned = plan_providers(&configs).expect("supported");
+        assert_eq!(
+            summary(&planned),
+            [
+                ("dns/0", vec!["a"]),
+                ("http/1", vec!["a", "b"]),
+                ("kubernetes/2", vec!["a"]),
+                ("static/3", vec!["a"]),
+                ("http/4", vec!["b"]),
+                ("http/5", vec!["b"]),
+                ("http/6", vec!["b"]),
+            ]
+        );
+        let ProviderConfig::Http(cfg) = &planned[4].config else {
+            panic!("expected an HTTP provider");
+        };
+        assert_eq!(cfg.refresh_interval.0, Duration::from_secs(15));
+    }
+
     /// Plans only the `kubernetes_sd_configs` of `configs`, keeping the [`Planner`]'s buckets.
     fn plan_kubernetes(configs: &[YamlScrapeConfig]) -> Planner {
         let mut planner = Planner::default();
@@ -891,8 +958,8 @@ scrape_configs:
                 "consul_sd_configs",
             ),
             (
-                "http_sd_configs: [{url: 'http://sd.example/targets'}]",
-                "http_sd_configs",
+                "eureka_sd_configs: [{server: 'http://eureka.example:8761/eureka'}]",
+                "eureka_sd_configs",
             ),
         ] {
             let configs = scrape_configs(&format!(
@@ -962,19 +1029,42 @@ scrape_configs:
     }
 
     #[test]
-    fn builds_dns_and_kubernetes_providers() {
+    fn builds_dns_http_and_kubernetes_providers() {
         crate::install_test_crypto_provider();
         let configs = scrape_configs(
             r"
 scrape_configs:
 - job_name: dns
   dns_sd_configs: [{names: [nodes.example.com], type: A, port: 9100}]
+- job_name: http
+  http_sd_configs: [{url: 'http://127.0.0.1:8080/sd', basic_auth: {username: u, password: p}}]
 - job_name: pods
   kubernetes_sd_configs: [{role: pod, api_server: 'https://k8s.example:6443'}]
 ",
         );
         let scraper = Scraper::from_scrape_configs(&configs).expect("builds");
-        assert_eq!(scraper.managers.len(), 2);
+        assert_eq!(scraper.managers.len(), 3);
+    }
+
+    #[test]
+    fn reports_http_sd_client_errors_against_the_job() {
+        crate::install_test_crypto_provider();
+        let configs = scrape_configs(
+            r"
+scrape_configs:
+- job_name: a
+  http_sd_configs:
+  - url: 'http://127.0.0.1:8080/sd'
+    oauth2: {client_id: id, client_secret: s, token_url: 'http://127.0.0.1:8081/token'}
+",
+        );
+        let err = Scraper::from_scrape_configs(&configs)
+            .err()
+            .expect("oauth2 is rejected");
+        assert!(
+            matches!(&err, ScraperBuildError::Discovery { job, .. } if job == "a"),
+            "{err:?}"
+        );
     }
 
     #[test]
