@@ -306,7 +306,8 @@ impl Config {
                 )
             })?;
             for filename in fs {
-                let content = std::fs::read_to_string(&filename).map_err(|e| e.to_string())?;
+                let content = std::fs::read_to_string(&filename)
+                    .map_err(|e| format!("{}: {e}", format_go_quoted(&filename)))?;
                 let preprocessed = preprocess_yaml_tags(&content)?;
                 let val: serde_yaml::Value =
                     serde_yaml::from_str(&preprocessed).map_err(|e| format!("{filename}: {e}"))?;

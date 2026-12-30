@@ -721,8 +721,10 @@ fn test_prometheus_scrape_config_files_and_rule_files_patterns() {
         expand_single_dir_glob("Cargo.tom?").unwrap(),
         ["Cargo.toml"]
     );
+    let broken = format!("{:?}: ", tmp.join("broken.yml"));
     for pattern in ["broken.yml", "broke?.yml"] {
-        assert!(jobs(pattern).is_err(), "{pattern}");
+        let err = jobs(pattern).expect_err(pattern);
+        assert!(err.starts_with(&broken), "{pattern}: {err}");
     }
 
     let quoted = format!("{:?}", tmp.join("jobs[.yml"));
