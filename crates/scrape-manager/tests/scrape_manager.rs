@@ -753,3 +753,274 @@ async fn cooperative_arrow_decode_reports_partial_errors_reclaims_pools_on_break
     assert_eq!(stats.scrapes_succeeded, 2);
     assert_eq!(stats.scrapes_failed, 2);
 }
+
+#[cfg(feature = "arrow")]
+#[tokio::test(start_paused = true)]
+async fn sample_limit_counts_prometheus_samples_and_fails_the_scrape() {
+    use std::num::NonZeroU64;
+
+    use prometheus_expfmt::arrow::{DecodeOptions, OtapMetricRecords, UntypedPolicy};
+    use prometheus_scrape_manager::scrape::{ArrowScrapeSink, ScrapeReport};
+
+    struct BodyFetcher(Vec<u8>, Format);
+
+    impl TargetFetcher for BodyFetcher {
+        async fn fetch(
+            &self,
+            _target: &ScrapeTarget,
+            pool: &BodyBufferPool,
+        ) -> Result<FetchedScrape, ScrapeError> {
+            let mut body = pool.acquire(self.0.len()).await;
+            body.extend_from_slice(&self.0);
+            Ok(FetchedScrape {
+                body,
+                format: self.1.clone(),
+                scrape_timestamp_ms: 1_700_000_000_000,
+                fetch_duration: Duration::from_millis(1),
+                wire_bytes: self.0.len(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct CountingSink {
+        points: Mutex<usize>,
+    }
+
+    impl ArrowScrapeSink for CountingSink {
+        async fn on_batch(
+            &self,
+            _target: &ScrapeTarget,
+            _ts_ms: i64,
+            records: OtapMetricRecords,
+        ) -> ControlFlow<()> {
+            *self.points.lock().unwrap() += records.num_data_points();
+            ControlFlow::Continue(())
+        }
+    }
+
+    async fn scrape(
+        body: &str,
+        format: Format,
+        limit: Option<u64>,
+        points_per_batch: usize,
+    ) -> (ScrapeReport, usize) {
+        scrape_with(body, format, limit, points_per_batch, DecodeOptions::new()).await
+    }
+
+    async fn scrape_with(
+        body: &str,
+        format: Format,
+        limit: Option<u64>,
+        points_per_batch: usize,
+        decode_options: DecodeOptions,
+    ) -> (ScrapeReport, usize) {
+        let cfg = ScrapeConfig::new("limits")
+            .with_scheduling(SchedulingMode::sequential())
+            .with_max_data_points_per_batch(points_per_batch)
+            .with_decode_options(decode_options)
+            .with_sample_limit(limit.map(|l| NonZeroU64::new(l).expect("non-zero limit")));
+        let manager =
+            ScrapeManager::new(cfg, BodyFetcher(body.as_bytes().to_vec(), format)).expect("cfg");
+        let target = ScrapeTarget::parse("http://10.0.0.1:9100/metrics").unwrap();
+        let sink = CountingSink::default();
+        let ControlFlow::Continue(report) = manager.scrape_once_arrow(&target, &sink).await else {
+            panic!("unexpected break");
+        };
+        let points = *sink.points.lock().unwrap();
+        (report, points)
+    }
+
+    // A classic histogram is one data point but 5 Go samples: 3 buckets, `_sum` and `_count`.
+    // Together with the gauge the scrape has 6 samples in 2 data points.
+    let hist = "# TYPE g gauge\ng 1\n\
+        # TYPE h histogram\n\
+        h_bucket{le=\"1\"} 1\nh_bucket{le=\"2\"} 2\nh_bucket{le=\"+Inf\"} 3\n\
+        h_sum 4\nh_count 3\n";
+    for limit in [None, Some(6), Some(u64::MAX)] {
+        let (report, points) = scrape(hist, Format::TEXT, limit, 0).await;
+        assert!(report.up, "limit {limit:?}: {:?}", report.error);
+        assert_eq!((report.data_points_decoded, points), (2, 2), "{limit:?}");
+    }
+    let (report, points) = scrape(hist, Format::TEXT, Some(5), 0).await;
+    assert!(!report.up);
+    assert_eq!(report.error.as_deref(), Some("sample limit exceeded"));
+    assert_eq!(
+        (report.data_points_decoded, report.batches_emitted, points),
+        (0, 0, 0)
+    );
+
+    // A limit crossed in a later chunk keeps the earlier chunks, which are tentative, and
+    // delivers no chunk after it.
+    let mut gauges = String::from("# TYPE g gauge\n");
+    for i in 0..10 {
+        gauges.push_str(&format!("g{{i=\"{i}\"}} {i}\n"));
+    }
+    let (report, points) = scrape(&gauges, Format::TEXT, Some(10), 2).await;
+    assert!(report.up, "{:?}", report.error);
+    assert_eq!((report.data_points_decoded, points), (10, 10));
+    let (report, points) = scrape(&gauges, Format::TEXT, Some(5), 2).await;
+    assert!(!report.up);
+    assert_eq!(report.error.as_deref(), Some("sample limit exceeded"));
+    assert_eq!(
+        (report.batches_emitted, report.data_points_decoded, points),
+        (2, 4, 4)
+    );
+
+    // Decoding goes on after the limit, so a later parse error wins, as in Go.
+    let mut missing_eof = String::from("# TYPE g gauge\n");
+    for i in 0..10 {
+        missing_eof.push_str(&format!("g{{i=\"{i}\"}} {i}\n"));
+    }
+    let (report, _) = scrape(&missing_eof, Format::OPEN_METRICS_1_0_0, Some(5), 2).await;
+    assert!(!report.up);
+    let err = report.error.expect("error");
+    assert!(err.starts_with("failed to decode"), "{err}");
+    let (report, points) = scrape(
+        &format!("{missing_eof}# EOF\n"),
+        Format::OPEN_METRICS_1_0_0,
+        Some(5),
+        2,
+    )
+    .await;
+    assert_eq!(report.error.as_deref(), Some("sample limit exceeded"));
+    assert_eq!(
+        (report.batches_emitted, report.data_points_decoded, points),
+        (2, 4, 4)
+    );
+
+    // Dropped untyped samples still count. The decode step that crosses the limit returns
+    // `DecodeStep::Done` without a chunk, and the scrape still fails.
+    let untyped = "a 1\nb 2\nc 3\n";
+    let drop_untyped = DecodeOptions::new().with_untyped_policy(UntypedPolicy::Drop);
+    let (report, points) = scrape_with(untyped, Format::TEXT, Some(3), 0, drop_untyped).await;
+    assert!(report.up, "{:?}", report.error);
+    assert_eq!((report.batches_emitted, points), (0, 0));
+    let (report, points) = scrape_with(untyped, Format::TEXT, Some(2), 0, drop_untyped).await;
+    assert!(!report.up);
+    assert_eq!(report.error.as_deref(), Some("sample limit exceeded"));
+    assert_eq!((report.batches_emitted, points), (0, 0));
+}
+
+// Ports the scrape outcomes of Go's `sample_limit` tests at v0.315.1. Their staleness and
+// relabeling assertions have no counterpart in `ScrapeManager`, see the PR body.
+#[cfg(feature = "arrow")]
+#[tokio::test(start_paused = true)]
+async fn sample_limit_matches_go_scrape_loop_tests() {
+    use std::num::NonZeroU64;
+
+    use prometheus_expfmt::arrow::OtapMetricRecords;
+    use prometheus_scrape_manager::scrape::ArrowScrapeSink;
+
+    struct QueueFetcher(Mutex<Vec<(String, Format)>>);
+
+    impl TargetFetcher for QueueFetcher {
+        async fn fetch(
+            &self,
+            _target: &ScrapeTarget,
+            pool: &BodyBufferPool,
+        ) -> Result<FetchedScrape, ScrapeError> {
+            let (bytes, format) = self.0.lock().unwrap().remove(0);
+            let mut body = pool.acquire(bytes.len()).await;
+            body.extend_from_slice(bytes.as_bytes());
+            Ok(FetchedScrape {
+                body,
+                format,
+                scrape_timestamp_ms: 1_700_000_000_000,
+                fetch_duration: Duration::from_millis(1),
+                wire_bytes: bytes.len(),
+            })
+        }
+    }
+
+    struct NullSink;
+
+    impl ArrowScrapeSink for NullSink {
+        async fn on_batch(
+            &self,
+            _target: &ScrapeTarget,
+            _ts_ms: i64,
+            _records: OtapMetricRecords,
+        ) -> ControlFlow<()> {
+            ControlFlow::Continue(())
+        }
+    }
+
+    async fn errors(limit: u64, scrapes: &[(&str, Format)]) -> Vec<Option<String>> {
+        let cfg = ScrapeConfig::new("limits")
+            .with_scheduling(SchedulingMode::sequential())
+            .with_sample_limit(NonZeroU64::new(limit));
+        let queue = scrapes.iter().map(|(b, f)| ((*b).to_owned(), f.clone()));
+        let fetcher = QueueFetcher(Mutex::new(queue.collect()));
+        let manager = ScrapeManager::new(cfg, fetcher).expect("cfg");
+        let target = ScrapeTarget::parse("http://10.0.0.1:9100/metrics").unwrap();
+        let mut out = Vec::new();
+        for _ in scrapes {
+            let ControlFlow::Continue(report) = manager.scrape_once_arrow(&target, &NullSink).await
+            else {
+                panic!("unexpected break");
+            };
+            assert_eq!(report.up, report.error.is_none());
+            out.push(report.error);
+        }
+        out
+    }
+
+    let exceeded = Some("sample limit exceeded".to_owned());
+
+    // testScrapeLoopAppendSampleLimit, first scrape.
+    let got = errors(1, &[("metric_a 1\nmetric_b 1\nmetric_c 1\n", Format::TEXT)]).await;
+    assert_eq!(got, std::slice::from_ref(&exceeded));
+
+    // testScrapeLoopAppendSampleLimitWithDisappearingSeries: the limit applies to each scrape.
+    let got = errors(
+        4,
+        &[
+            ("metric_a 1\nmetric_b 1\nmetric_c 1\n", Format::TEXT),
+            (
+                "metric_a 1\nmetric_b 1\nmetric_c 1\nmetric_d 1\nmetric_e 1\nmetric_f 1\n",
+                Format::TEXT,
+            ),
+            ("metric_a 1\nmetric_b 1\n", Format::TEXT),
+        ],
+    )
+    .await;
+    assert_eq!(got, [None, exceeded.clone(), None]);
+
+    // testScrapeLoopAppendSampleLimitReplaceAllSamples.
+    let got = errors(
+        4,
+        &[
+            (
+                "metric_a 1\nmetric_b 1\nmetric_c 1\nmetric_d 1\n",
+                Format::TEXT,
+            ),
+            (
+                "metric_e 1\nmetric_f 1\nmetric_g 1\nmetric_h 1\n",
+                Format::TEXT,
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(got, [None, None]);
+
+    // TestAppendWithSampleLimitAndNativeHistogram: a native histogram is one sample.
+    const NATIVE: &str = "{count:6,sum:12.1,schema:0,zero_threshold:0.001,zero_count:2,\
+        positive_spans:[0:3],positive_buckets:[1,2,1],negative_spans:[],negative_buckets:[]}";
+    let two = format!(
+        "# TYPE foo gauge\nfoo 1\n# TYPE my_histogram1 histogram\nmy_histogram1 {NATIVE}\n# EOF\n"
+    );
+    let three = format!(
+        "# TYPE foo gauge\nfoo 1\n# TYPE my_histogram1 histogram\nmy_histogram1 {NATIVE}\n\
+         # TYPE my_histogram2 histogram\nmy_histogram2 {NATIVE}\n# EOF\n"
+    );
+    let got = errors(
+        2,
+        &[
+            (two.as_str(), Format::OPEN_METRICS_2_0_0),
+            (three.as_str(), Format::OPEN_METRICS_2_0_0),
+        ],
+    )
+    .await;
+    assert_eq!(got, [None, exceeded]);
+}

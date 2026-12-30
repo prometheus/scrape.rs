@@ -269,6 +269,33 @@ impl<'a> ProtobufParser<'a> {
         self.state
     }
 
+    /// The number of samples Go's scrape loop counts in `scrape_samples_scraped` for the
+    /// current metric, with native histogram scraping on, which the decoder always does, and
+    /// classic histograms neither kept next to native ones nor converted to NHCB, the scrape
+    /// config defaults.
+    ///
+    /// The decoder reads a summary or histogram as one entry, while Go's parser returns
+    /// `_count`, `_sum` and one series per quantile or bucket, up to and including the first
+    /// `+Inf` bucket, or a synthetic `+Inf` bucket when there is none. A native histogram is
+    /// one sample.
+    pub(crate) fn go_sample_count(&self) -> u64 {
+        let metric = &self.metric;
+        let fields = match self.kind() {
+            pb::MetricType::Summary => metric.summary.quantile.len(),
+            pb::MetricType::Histogram | pb::MetricType::GaugeHistogram
+                if !is_native_histogram(&metric.histogram) =>
+            {
+                let buckets = &metric.histogram.bucket;
+                buckets
+                    .iter()
+                    .position(|bucket| bucket.upper_bound == f64::INFINITY)
+                    .map_or(buckets.len() + 1, |inf| inf + 1)
+            }
+            _ => return 1,
+        };
+        2 + fields as u64
+    }
+
     /// The next exemplar of the current histogram and its labels, without copying them. Same
     /// exemplars as [`Parser::exemplar`].
     pub(crate) fn next_histogram_exemplar(

@@ -136,7 +136,8 @@ impl ArrowDecoder {
         let mut entries = 0usize;
 
         loop {
-            let entry = if CHUNKED && *pending_series {
+            let replayed = CHUNKED && *pending_series;
+            let entry = if replayed {
                 // Replays the series or histogram that did not fit the last batch.
                 *pending_series = false;
                 parser.current_entry().unwrap_or(Entry::Comment)
@@ -165,6 +166,9 @@ impl ArrowDecoder {
                 // `start_proto_family` already read the unit and type of the message.
                 Entry::Unit | Entry::Type | Entry::Comment => {}
                 Entry::Series | Entry::Histogram => {
+                    if !replayed {
+                        self.samples_scraped += parser.go_sample_count();
+                    }
                     // The parser returns one series per summary, its `_count` series, as the
                     // decoder resets it with `skip_entry_bytes`.
                     let row = if entry == Entry::Histogram && is_exponential(parser) {

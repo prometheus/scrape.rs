@@ -171,7 +171,8 @@ pub trait RawScrapeSink {
 ///
 /// Because [`ArrowScrapeSink::on_batch`] streams decoded chunks incrementally to bound scratch
 /// memory, a multi-chunk scrape can fail on a later chunk (for example, on malformed trailing
-/// syntax or a missing OpenMetrics `# EOF`). Chunks delivered to `on_batch` are therefore
+/// syntax or a missing OpenMetrics `# EOF`), or exceed [`ScrapeConfig::sample_limit`] after
+/// earlier chunks were delivered. Chunks delivered to `on_batch` are therefore
 /// tentative until [`ArrowScrapeSink::on_scrape_complete`] observes `report.up == true`. Sinks
 /// that require transactional Prometheus scrape semantics (matching Go `app.Commit()` /
 /// `app.Rollback()`) should stage per-scrape batches and discard the `report.batches_emitted`
@@ -538,6 +539,18 @@ impl<F: TargetFetcher> ScrapeManager<F> {
         let max_bytes = base_budget.max_bytes.max(1);
         let max_duration = base_budget.max_duration;
 
+        // NOTE: Like Go's `limitAppender`, an exceeded `sample_limit` does not stop the scrape
+        // loop. Decoding continues to the end without delivering more batches, so a later parse
+        // error still takes precedence over the limit, as in Go's `scrapeLoopAppender.append`:
+        // https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/scrape.go#L2062-L2068
+        // The check runs after each decode step, so the chunk returned by the step that crosses
+        // the limit is dropped too, even if all its samples are under the limit.
+        // TODO(#57): Past the limit Go's `limitAppender` only parses, but this still interns
+        // labels and builds Arrow chunks just to drop them, and a build error such as
+        // `DecodeError::TimestampOverflow` replaces the limit error. A parse-only mode in
+        // `ArrowDecoder` would fix both while keeping the full `samples_scraped` count.
+        let sample_limit = self.config.sample_limit;
+        let mut sample_limit_exceeded = false;
         let mut decoded_points = 0_u64;
         let mut batches_emitted = 0_usize;
         let mut slice_start_pos = 0_usize;
@@ -579,6 +592,11 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                     .expect("decoder stays Some until cursor is_done");
                 dec.step_decode(&mut guard.cursor, body, step_budget)
             };
+            if let Some(limit) = sample_limit
+                && guard.cursor.samples_scraped() > limit.get()
+            {
+                sample_limit_exceeded = true;
+            }
 
             let records = match step {
                 Ok(DecodeStep::Pending) => {
@@ -613,10 +631,10 @@ impl<F: TargetFetcher> ScrapeManager<F> {
             }
 
             let pts = records.num_data_points();
-            decoded_points = decoded_points.saturating_add(pts as u64);
             slice_entries = slice_entries.saturating_add(pts.max(1));
 
-            if !records.is_empty() {
+            if !sample_limit_exceeded && !records.is_empty() {
+                decoded_points = decoded_points.saturating_add(pts as u64);
                 batches_emitted += 1;
                 if sink
                     .on_batch(target, scrape_timestamp_ms, records)
@@ -642,7 +660,12 @@ impl<F: TargetFetcher> ScrapeManager<F> {
 
         guard.release();
         drop(body_lease);
-        ControlFlow::Continue((decoded_points, batches_emitted, Ok(())))
+        let result = if sample_limit_exceeded {
+            Err(ScrapeError::SampleLimitExceeded)
+        } else {
+            Ok(())
+        };
+        ControlFlow::Continue((decoded_points, batches_emitted, result))
     }
 
     async fn run_once_with<'a, Exec, Fut>(
