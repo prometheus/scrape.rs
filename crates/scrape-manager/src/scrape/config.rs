@@ -451,13 +451,13 @@ impl ScrapeConfig {
         self
     }
 
-    /// Validates interval, timeout, and pool invariants.
+    /// Validates interval, timeout, protocol, and pool invariants.
     ///
     /// # Errors
     ///
     /// Returns [`ScrapeError::InvalidConfig`] if `job_name` is empty, `scrape_interval` or
-    /// `scrape_timeout` is zero, `scrape_timeout > scrape_interval`, or a concurrent pool size
-    /// exceeds `max_in_flight`.
+    /// `scrape_timeout` is zero, `scrape_timeout > scrape_interval`, `scrape_protocols` is empty,
+    /// or a concurrent pool size exceeds `max_in_flight`.
     pub fn validate(&self) -> Result<(), ScrapeError> {
         if self.job_name.trim().is_empty() {
             return Err(ScrapeError::InvalidConfig(
@@ -491,6 +491,11 @@ impl ScrapeConfig {
                 "scrape_timeout ({:?}) must not exceed scrape_interval ({:?})",
                 self.scrape_timeout, self.scrape_interval
             )));
+        }
+        if self.scrape_protocols.is_empty() {
+            return Err(ScrapeError::InvalidConfig(
+                "scrape_protocols cannot be empty".to_owned(),
+            ));
         }
         if reqwest::header::HeaderValue::from_str(&self.user_agent).is_err() {
             return Err(ScrapeError::InvalidConfig(format!(
@@ -554,6 +559,14 @@ mod tests {
     }
 
     #[test]
+    fn new_job_requests_the_default_protocols() {
+        assert_eq!(
+            ScrapeConfig::new("job").scrape_protocols,
+            DEFAULT_SCRAPE_PROTOCOLS
+        );
+    }
+
+    #[test]
     fn scheduling_mode_and_config_validation_cover_edge_cases() {
         let one = NonZeroUsize::MIN;
         let two = NonZeroUsize::new(2).unwrap();
@@ -581,6 +594,7 @@ mod tests {
             ScrapeConfig::new("job")
                 .with_scrape_interval(Duration::from_secs(5))
                 .with_scrape_timeout(Duration::from_secs(6)),
+            ScrapeConfig::new("job").with_scrape_protocols([]),
             ScrapeConfig::new("job").with_user_agent("bad\r\nheader"),
             ScrapeConfig::new("job")
                 .with_scheduling(SchedulingMode::concurrent_with_pools(one, two, one)),
