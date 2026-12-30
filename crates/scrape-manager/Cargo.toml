@@ -39,6 +39,8 @@ url = { workspace = true }
 
 [dev-dependencies]
 benchfmt = { workspace = true }
+prometheus-expfmt = { workspace = true, features = ["dto"] }
+prost = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

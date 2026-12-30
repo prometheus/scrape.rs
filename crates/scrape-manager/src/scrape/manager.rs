@@ -23,6 +23,7 @@ use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 #[cfg(feature = "arrow")]
 use prometheus_expfmt::arrow::{DecodeBudget, DecodeCursor, DecodeStep, OtapMetricRecords};
+use prometheus_expfmt::format::ScrapeFormatWarning;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
 
@@ -105,6 +106,9 @@ pub struct ScrapeReport {
     pub batches_emitted: usize,
     /// Error description when `up == false`.
     pub error: Option<String>,
+    /// `Content-Type` problem that [`ScrapeConfig::fallback_scrape_protocol`] resolved. It does
+    /// not fail the scrape.
+    pub format_warning: Option<ScrapeFormatWarning>,
 }
 
 /// Point-in-time counter and pool memory snapshot from [`ScrapeManager::stats`].
@@ -363,19 +367,28 @@ impl<F: TargetFetcher> ScrapeManager<F> {
         let started_ms = current_timestamp_ms();
         self.counters.started.fetch_add(1, Ordering::Relaxed);
 
-        let fetched = match self.fetcher.fetch(target, &self.body_pool).await {
+        let mut fetched = match self.fetcher.fetch(target, &self.body_pool).await {
             Ok(ok) => ok,
             Err(err) => {
                 self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                let (wire_bytes, uncompressed_bytes) = match err {
+                    ScrapeError::ContentType {
+                        wire_bytes,
+                        uncompressed_bytes,
+                        ..
+                    } => (wire_bytes, uncompressed_bytes),
+                    _ => (0, 0),
+                };
                 let report = ScrapeReport {
                     up: false,
                     scrape_timestamp_ms: started_ms,
                     duration: started.elapsed(),
-                    wire_bytes: 0,
-                    uncompressed_bytes: 0,
+                    wire_bytes,
+                    uncompressed_bytes,
                     data_points_decoded: 0,
                     batches_emitted: 0,
                     error: Some(err.to_string()),
+                    format_warning: None,
                 };
                 if sink
                     .on_scrape_complete(target, report.clone())
@@ -391,6 +404,7 @@ impl<F: TargetFetcher> ScrapeManager<F> {
         let wire_bytes = fetched.wire_bytes;
         let uncompressed_bytes = fetched.uncompressed_bytes();
         let scrape_timestamp_ms = fetched.scrape_timestamp_ms;
+        let format_warning = fetched.format_warning.take();
 
         let decode_outcome = self
             .decode_fetched_cooperatively(target, fetched, sink)
@@ -412,6 +426,7 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                     data_points_decoded: points,
                     batches_emitted: batches,
                     error: None,
+                    format_warning,
                 }
             }
             ControlFlow::Continue((points, batches, Err(err))) => {
@@ -425,6 +440,7 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                     data_points_decoded: points,
                     batches_emitted: batches,
                     error: Some(err.to_string()),
+                    format_warning,
                 }
             }
         };
@@ -498,6 +514,12 @@ impl<F: TargetFetcher> ScrapeManager<F> {
             fn drop(&mut self) {
                 self.release();
             }
+        }
+
+        // Go skips an empty body before it picks a parser, so OpenMetrics needs no `# EOF` here:
+        // https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/scrape.go#L1782-L1787
+        if fetched.body.is_empty() {
+            return ControlFlow::Continue((0, 0, Ok(())));
         }
 
         let scrape_timestamp_ms = fetched.scrape_timestamp_ms;

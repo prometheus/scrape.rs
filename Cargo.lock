@@ -1151,6 +1151,7 @@ dependencies = [
  "futures-util",
  "prometheus-expfmt",
  "prometheus-relabel",
+ "prost",
  "regex",
  "reqwest",
  "rustls",

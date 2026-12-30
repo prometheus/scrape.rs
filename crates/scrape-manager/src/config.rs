@@ -19,6 +19,7 @@ use std::fmt;
 use std::path::Path;
 
 use base64::Engine as _;
+use prometheus_expfmt::format;
 use prometheus_relabel::{Config as RelabelConfig, TargetPopulateConfig, ValidationScheme};
 use regex::Regex;
 use serde::de;
@@ -96,17 +97,15 @@ impl ScrapeProtocol {
         }
     }
 
-    /// Returns the `Accept` header media type corresponding to this protocol.
-    pub const fn header_media_type(&self) -> &'static str {
+    /// Returns the [`format::ScrapeProtocol`] that negotiates this protocol.
+    const fn to_format_protocol(self) -> format::ScrapeProtocol {
         match self {
-            Self::PrometheusProto => {
-                "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited"
-            }
-            Self::OpenMetricsText0_0_1 => "application/openmetrics-text;version=0.0.1",
-            Self::OpenMetricsText1_0_0 => "application/openmetrics-text;version=1.0.0",
-            Self::OpenMetricsText2_0_0 => "application/openmetrics-text;version=2.0.0",
-            Self::PrometheusText0_0_4 => "text/plain;version=0.0.4",
-            Self::PrometheusText1_0_0 => "text/plain;version=1.0.0",
+            Self::PrometheusProto => format::ScrapeProtocol::PrometheusProto,
+            Self::OpenMetricsText0_0_1 => format::ScrapeProtocol::OpenMetricsText0_0_1,
+            Self::OpenMetricsText1_0_0 => format::ScrapeProtocol::OpenMetricsText1_0_0,
+            Self::OpenMetricsText2_0_0 => format::ScrapeProtocol::OpenMetricsText2_0_0,
+            Self::PrometheusText0_0_4 => format::ScrapeProtocol::PrometheusText0_0_4,
+            Self::PrometheusText1_0_0 => format::ScrapeProtocol::PrometheusText1_0_0,
         }
     }
 }
@@ -366,7 +365,8 @@ pub struct GlobalConfig {
     /// Default timeout for a single scrape request.
     #[serde(skip_serializing_if = "Duration::is_zero")]
     pub scrape_timeout: Duration,
-    /// Default ordered list of scrape negotiation protocols.
+    /// Default ordered list of scrape negotiation protocols. `None` when unset, like in Go, so
+    /// each job picks its default from its own `scrape_native_histograms`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -470,7 +470,7 @@ impl Default for GlobalConfig {
         Self {
             scrape_interval: Duration::from_mins(1),
             scrape_timeout: Duration::from_secs(10),
-            scrape_protocols: Some(DEFAULT_SCRAPE_PROTOCOLS.to_vec()),
+            scrape_protocols: None,
             evaluation_interval: Duration::from_mins(1),
             rule_query_offset: Duration::ZERO,
             query_log_file: String::new(),
@@ -602,13 +602,6 @@ impl GlobalConfig {
         if self.extra_scrape_metrics.is_none() {
             self.extra_scrape_metrics = default.extra_scrape_metrics;
         }
-        if self.scrape_protocols.is_none() {
-            if self.scrape_native_histograms == Some(true) {
-                self.scrape_protocols = Some(DEFAULT_PROTO_FIRST_SCRAPE_PROTOCOLS.to_vec());
-            } else {
-                self.scrape_protocols = default.scrape_protocols;
-            }
-        }
         if self.metric_name_escaping_scheme == "allow-utf-8"
             && self.metric_name_validation_scheme != ValidationScheme::Utf8
         {
@@ -697,7 +690,8 @@ pub struct ScrapeConfig {
         deserialize_with = "deserialize_opt_raw_scrape_protocols"
     )]
     pub scrape_protocols: Option<Vec<ScrapeProtocol>>,
-    /// Fallback scrape protocol when the target's `Content-Type` header is missing or empty.
+    /// Fallback scrape protocol when the target's `Content-Type` header is missing, invalid, or
+    /// unsupported.
     #[serde(
         skip_serializing_if = "String::is_empty",
         deserialize_with = "deserialize_string_or_scalar"
@@ -1000,27 +994,24 @@ impl ScrapeConfig {
         if self.extra_scrape_metrics.is_none() {
             self.extra_scrape_metrics = global.extra_scrape_metrics;
         }
+        if self.scrape_native_histograms.is_none() {
+            self.scrape_native_histograms = global.scrape_native_histograms;
+        }
 
         if let Some(raw_sps) = self.raw_scrape_protocols.take() {
             let parsed = validate_accept_scrape_protocols(&raw_sps)
                 .map_err(|e| format!("{e} for scrape config with job name {:?}", self.job_name))?;
             self.scrape_protocols = Some(parsed);
         } else if self.scrape_protocols.is_none() {
-            if self.scrape_native_histograms == Some(true) {
-                self.scrape_protocols = Some(DEFAULT_PROTO_FIRST_SCRAPE_PROTOCOLS.to_vec());
-            } else if self.scrape_native_histograms == Some(false)
-                && global.scrape_protocols.as_deref() == Some(DEFAULT_PROTO_FIRST_SCRAPE_PROTOCOLS)
-            {
-                self.scrape_protocols = Some(DEFAULT_SCRAPE_PROTOCOLS.to_vec());
-            } else if let Some(ref global_sps) = global.scrape_protocols {
-                self.scrape_protocols = Some(global_sps.clone());
+            // An explicit global list wins over the job's own `scrape_native_histograms`:
+            // https://github.com/prometheus/prometheus/blob/v0.315.1/config/config.go#L966-L979
+            self.scrape_protocols = Some(if let Some(ref global_sps) = global.scrape_protocols {
+                global_sps.clone()
+            } else if self.scrape_native_histograms == Some(true) {
+                DEFAULT_PROTO_FIRST_SCRAPE_PROTOCOLS.to_vec()
             } else {
-                self.scrape_protocols = Some(DEFAULT_SCRAPE_PROTOCOLS.to_vec());
-            }
-        }
-
-        if self.scrape_native_histograms.is_none() {
-            self.scrape_native_histograms = global.scrape_native_histograms;
+                DEFAULT_SCRAPE_PROTOCOLS.to_vec()
+            });
         }
 
         if !self.fallback_scrape_protocol.is_empty() {
@@ -1117,6 +1108,9 @@ impl ScrapeConfig {
     }
 
     /// Converts this parsed [`ScrapeConfig`] into a runtime [`crate::scrape::ScrapeConfig`] for [`crate::scrape::ScrapeManager`].
+    ///
+    /// Call it on a config returned by [`load`] or [`load_file`], which reject an unknown
+    /// `fallback_scrape_protocol`. Here, an unknown one is the same as none.
     pub fn to_runtime_scrape_config(&self) -> crate::scrape::ScrapeConfig {
         let mut cfg = crate::scrape::ScrapeConfig::new(self.job_name.clone());
         if !self.scrape_interval.is_zero() {
@@ -1130,20 +1124,16 @@ impl ScrapeConfig {
             cfg.max_body_bytes = usize::try_from(self.body_size_limit.0).unwrap_or(usize::MAX);
         }
         if let Some(ref protos) = self.scrape_protocols {
-            cfg.enable_open_metrics = protos.iter().any(|p| {
-                matches!(
-                    p,
-                    ScrapeProtocol::OpenMetricsText0_0_1
-                        | ScrapeProtocol::OpenMetricsText1_0_0
-                        | ScrapeProtocol::OpenMetricsText2_0_0
-                )
-            });
+            cfg.scrape_protocols = protos.iter().map(|p| p.to_format_protocol()).collect();
         }
+        cfg.fallback_scrape_protocol = ScrapeProtocol::parse(&self.fallback_scrape_protocol)
+            .ok()
+            .map(ScrapeProtocol::to_format_protocol);
         cfg.escaping_scheme = match self.metric_name_escaping_scheme.as_str() {
-            "underscores" => prometheus_expfmt::format::EscapingScheme::EscapeUnderscores,
-            "dots" => prometheus_expfmt::format::EscapingScheme::EscapeDots,
-            "values" => prometheus_expfmt::format::EscapingScheme::EscapeValues,
-            _ => prometheus_expfmt::format::EscapingScheme::AllowUtf8,
+            "underscores" => format::EscapingScheme::EscapeUnderscores,
+            "dots" => format::EscapingScheme::EscapeDots,
+            "values" => format::EscapingScheme::EscapeValues,
+            _ => format::EscapingScheme::AllowUtf8,
         };
         cfg
     }
@@ -3248,6 +3238,92 @@ impl Sha256 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_scrape_protocols_depend_on_global_and_native_histograms() {
+        const TEXT: &[ScrapeProtocol] = &[ScrapeProtocol::PrometheusText0_0_4];
+        const TEXT_YAML: &str = "scrape_protocols: [PrometheusText0.0.4]";
+        const PROTO_FIRST_YAML: &str = "scrape_protocols: [PrometheusProto, OpenMetricsText1.0.0, \
+             OpenMetricsText0.0.1, PrometheusText1.0.0, PrometheusText0.0.4]";
+        const NATIVE: &str = "scrape_native_histograms: true";
+        const NO_NATIVE: &str = "scrape_native_histograms: false";
+
+        // Expected lists come from running `config.Load` of Prometheus v0.315.1.
+        let cases = [
+            ("", "", DEFAULT_SCRAPE_PROTOCOLS),
+            ("", NATIVE, DEFAULT_PROTO_FIRST_SCRAPE_PROTOCOLS),
+            (NATIVE, "", DEFAULT_PROTO_FIRST_SCRAPE_PROTOCOLS),
+            (NATIVE, NO_NATIVE, DEFAULT_SCRAPE_PROTOCOLS),
+            (TEXT_YAML, NATIVE, TEXT),
+            (
+                PROTO_FIRST_YAML,
+                NO_NATIVE,
+                DEFAULT_PROTO_FIRST_SCRAPE_PROTOCOLS,
+            ),
+        ];
+        for (global, job, expected) in cases {
+            let cfg = load(
+                &format!("global: {{{global}}}\nscrape_configs:\n- job_name: a\n  {job}\n"),
+                false,
+            )
+            .expect("valid config");
+            assert_eq!(
+                cfg.scrape_configs[0].scrape_protocols.as_deref(),
+                Some(expected),
+                "global={global:?} job={job:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn to_runtime_scrape_config_carries_protocols_and_fallback() {
+        let cfg = load(
+            r"
+scrape_configs:
+- job_name: all
+  scrape_protocols: [PrometheusText0.0.4, PrometheusProto, OpenMetricsText2.0.0, OpenMetricsText1.0.0, OpenMetricsText0.0.1, PrometheusText1.0.0]
+  fallback_scrape_protocol: PrometheusText1.0.0
+- job_name: defaults
+",
+            false,
+        )
+        .expect("valid config");
+
+        let all = cfg.scrape_configs[0].to_runtime_scrape_config();
+        let names: Vec<_> = all.scrape_protocols.iter().map(|p| p.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "PrometheusText0.0.4",
+                "PrometheusProto",
+                "OpenMetricsText2.0.0",
+                "OpenMetricsText1.0.0",
+                "OpenMetricsText0.0.1",
+                "PrometheusText1.0.0",
+            ]
+        );
+        assert_eq!(
+            all.fallback_scrape_protocol,
+            Some(format::ScrapeProtocol::PrometheusText1_0_0)
+        );
+
+        let defaults = cfg.scrape_configs[1].to_runtime_scrape_config();
+        assert_eq!(defaults.scrape_protocols, format::DEFAULT_SCRAPE_PROTOCOLS);
+        assert_eq!(defaults.fallback_scrape_protocol, None);
+    }
+
+    #[test]
+    fn to_runtime_scrape_config_carries_the_escaping_scheme() {
+        for name in ["allow-utf-8", "underscores", "dots", "values"] {
+            let cfg = load(
+                &format!("scrape_configs:\n- job_name: a\n  metric_name_escaping_scheme: {name}\n"),
+                false,
+            )
+            .expect("valid config");
+            let runtime = cfg.scrape_configs[0].to_runtime_scrape_config();
+            assert_eq!(runtime.escaping_scheme.as_str(), name);
+        }
+    }
 
     #[test]
     fn to_target_populate_config_carries_the_fields_populate_labels_reads() {

@@ -64,6 +64,10 @@ jobs:
         run: mise run lint
       - name: Run clippy (no default features)
         run: mise run lint-no-default
+      # prometheus-scrape-manager's [dev-dependencies] turn on dto for the whole
+      # workspace, so only a run with -p checks prometheus-expfmt without it.
+      - name: Run clippy (prometheus-expfmt, no features)
+        run: mise run lint-no-default -p prometheus-expfmt
       - name: Run clippy (arrow without dto)
         run: mise run lint-arrow-no-dto
       # The clippy and test steps pass --all-targets or build test harnesses,

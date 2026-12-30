@@ -39,8 +39,7 @@ pub use config::{
     DEFAULT_USER_AGENT, SchedulingMode, ScrapeConfig, ScrapeTarget, SequentialSchedule,
 };
 pub use http::{
-    FetchedScrape, ReqwestFetcher, ScrapeError, TargetFetcher, build_accept_header,
-    format_scrape_timeout_seconds, resolve_scrape_format,
+    FetchedScrape, ReqwestFetcher, ScrapeError, TargetFetcher, format_scrape_timeout_seconds,
 };
 #[cfg(feature = "arrow")]
 pub use manager::ArrowScrapeSink;

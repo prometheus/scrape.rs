@@ -65,6 +65,7 @@ impl TargetFetcher for BenchFetcher {
         Ok(FetchedScrape {
             body,
             format: Format::TEXT,
+            format_warning: None,
             scrape_timestamp_ms: 1_700_000_000_000,
             wire_bytes: self.payload.len(),
             fetch_duration: self.header_wait,

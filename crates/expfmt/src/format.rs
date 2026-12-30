@@ -25,9 +25,9 @@
 //! mirror `config.ScrapeProtocol` and `scrape.acceptHeader`, and [`resolve_scrape_format`]
 //! mirrors the `fallback_scrape_protocol` handling of `textparse.extractMediaType`.
 //!
-//! `crates/scrape-manager` keeps its own `config::ScrapeProtocol` and scrape HTTP helpers today;
-//! those should converge on this module in a follow-up. Keeping `ScrapeProtocol` here avoids
-//! making `otel-arrow` depend on the scrape manager's HTTP and YAML stack. Unifying the two needs
+//! `crates/scrape-manager` negotiates with these helpers but keeps its own
+//! `config::ScrapeProtocol` for YAML parsing. Keeping `ScrapeProtocol` here avoids making
+//! `otel-arrow` depend on the scrape manager's HTTP and YAML stack. Unifying the two needs
 //! an optional `serde` feature on this crate and alignment with the `v0.315.1` config testdata
 //! (`OpenMetricsText2.0.0-rc`).
 

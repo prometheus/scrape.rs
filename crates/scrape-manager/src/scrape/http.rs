@@ -18,7 +18,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use flate2::bufread::GzDecoder;
 #[cfg(feature = "arrow")]
 use prometheus_expfmt::arrow::DecodeError;
-use prometheus_expfmt::format::{EscapingScheme, FMT_TEXT, Format, FormatType, response_format};
+use prometheus_expfmt::format::{
+    Format, ResolvedScrapeFormat, ScrapeFormatError, ScrapeFormatWarning, ScrapeProtocol,
+    accept_header, resolve_scrape_format,
+};
 use reqwest::header::{
     ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT,
 };
@@ -59,6 +62,18 @@ pub enum ScrapeError {
         /// Raw `Content-Encoding` header value.
         encoding: String,
     },
+    /// Response `Content-Type` is missing, invalid, or unsupported, and
+    /// [`ScrapeConfig::fallback_scrape_protocol`] is not set. The body was read before the scrape
+    /// failed.
+    #[error("{error}")]
+    ContentType {
+        /// Why the `Content-Type` cannot be used, with the message of Prometheus.
+        error: ScrapeFormatError,
+        /// Compressed (wire) byte count of the body.
+        wire_bytes: usize,
+        /// Uncompressed byte count of the body.
+        uncompressed_bytes: usize,
+    },
     /// Scrape exceeded [`ScrapeConfig::scrape_timeout`].
     #[error("scrape timed out after {timeout:?}")]
     TimedOut {
@@ -89,8 +104,11 @@ impl From<reqwest::Error> for ScrapeError {
 pub struct FetchedScrape {
     /// Uncompressed exposition bytes stored in a pooled reusable `Vec<u8>`.
     pub body: PooledBodyBuffer,
-    /// Negotiated exposition wire [`Format`].
+    /// Negotiated exposition wire [`Format`]. [`ReqwestFetcher`] sets [`Format::TEXT`] when `body`
+    /// is empty.
     pub format: Format,
+    /// `Content-Type` problem that [`ScrapeConfig::fallback_scrape_protocol`] resolved.
+    pub format_warning: Option<ScrapeFormatWarning>,
     /// Unix epoch timestamp in milliseconds recorded when the scrape started, before the request was sent.
     pub scrape_timestamp_ms: i64,
     /// End-to-end HTTP request + body read wall-clock duration.
@@ -122,31 +140,6 @@ pub trait TargetFetcher {
     ) -> impl Future<Output = Result<FetchedScrape, ScrapeError>>;
 }
 
-/// Builds a Prometheus-compatible `Accept` header value for text and OpenMetrics scraping.
-///
-/// Mirrors Prometheus `scrape.acceptHeader`: appends `;escaping=<scheme>` exclusively to `1.0.0`
-/// protocols (`application/openmetrics-text;version=1.0.0` and `text/plain;version=1.0.0`) and
-/// omits it on legacy `0.0.1` and `0.0.4` media types.
-#[must_use]
-pub fn build_accept_header(enable_open_metrics: bool, escaping: EscapingScheme) -> String {
-    let esc = escaping.as_str();
-    if enable_open_metrics {
-        format!(
-            "application/openmetrics-text;version=1.0.0;escaping={esc};q=0.7,\
-             application/openmetrics-text;version=0.0.1;q=0.6,\
-             text/plain;version=1.0.0;escaping={esc};q=0.5,\
-             text/plain;version=0.0.4;q=0.4,\
-             */*;q=0.3"
-        )
-    } else {
-        format!(
-            "text/plain;version=1.0.0;escaping={esc};q=0.7,\
-             text/plain;version=0.0.4;q=0.6,\
-             */*;q=0.5"
-        )
-    }
-}
-
 /// Formats `timeout` in seconds for the `X-Prometheus-Scrape-Timeout-Seconds` request header,
 /// trimming trailing fractional zeros to match Go `strconv.FormatFloat(..., 'f', -1, 64)`.
 #[must_use]
@@ -162,38 +155,12 @@ pub fn format_scrape_timeout_seconds(timeout: Duration) -> String {
     format!("{secs}.{frac}")
 }
 
-/// Resolves a response `Content-Type` header into a [`Format`], falling back to
-/// Prometheus classic text (`text/plain; version=0.0.4; charset=utf-8`) when `Content-Type` is
-/// omitted or unrecognized, and supplying `charset=utf-8` when omitted on OpenMetrics 1.0/0.0.1.
-#[must_use]
-pub fn resolve_scrape_format(content_type: Option<&str>) -> Format {
-    let Some(raw) = content_type.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Format::from(FMT_TEXT);
-    };
-    let parsed = response_format(raw);
-    if parsed.format_type() != FormatType::Unknown {
-        return parsed;
-    }
-
-    // Non-compliant OpenMetrics exporters occasionally omit `charset=utf-8`; retry with it before
-    // falling back to Prometheus text `0.0.4`.
-    let lower = raw.to_ascii_lowercase();
-    if lower.starts_with("application/openmetrics-text") && !lower.contains("charset=") {
-        let with_charset = format!("{raw}; charset=utf-8");
-        let retried = response_format(&with_charset);
-        if retried.format_type() != FormatType::Unknown {
-            return retried;
-        }
-    }
-
-    Format::from(FMT_TEXT)
-}
-
 /// Production [`TargetFetcher`] backed by a shared [`reqwest::Client`].
 #[derive(Clone, Debug)]
 pub struct ReqwestFetcher {
     client: reqwest::Client,
     accept_header: HeaderValue,
+    fallback_scrape_protocol: Option<ScrapeProtocol>,
     timeout_header: HeaderValue,
     user_agent: HeaderValue,
     scrape_timeout: Duration,
@@ -241,7 +208,7 @@ impl ReqwestFetcher {
         config: &ScrapeConfig,
     ) -> Result<Self, ScrapeError> {
         config.validate()?;
-        let accept_raw = build_accept_header(config.enable_open_metrics, config.escaping_scheme);
+        let accept_raw = accept_header(&config.scrape_protocols, config.escaping_scheme);
         let accept_header = HeaderValue::from_str(&accept_raw)
             .map_err(|err| ScrapeError::InvalidConfig(format!("invalid Accept header: {err}")))?;
         let timeout_raw = format_scrape_timeout_seconds(config.scrape_timeout);
@@ -253,6 +220,7 @@ impl ReqwestFetcher {
         Ok(Self {
             client,
             accept_header,
+            fallback_scrape_protocol: config.fallback_scrape_protocol,
             timeout_header,
             user_agent,
             scrape_timeout: config.scrape_timeout,
@@ -310,13 +278,6 @@ impl TargetFetcher for ReqwestFetcher {
                 limit_bytes: self.max_body_bytes,
             });
         }
-
-        let format = resolve_scrape_format(
-            response
-                .headers()
-                .get(CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok()),
-        );
 
         let cap_hint = match (encoding, content_length) {
             (BodyEncoding::Identity, Some(len)) => usize::try_from(len)
@@ -380,9 +341,25 @@ impl TargetFetcher for ReqwestFetcher {
 
         let fetch_duration = header_elapsed.saturating_add(body_started.elapsed());
 
+        // Go accepts an empty body without looking at its `Content-Type`:
+        // https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/scrape.go#L1782-L1787
+        // Only the text format is valid without any content, OpenMetrics requires `# EOF`.
+        let (format, format_warning) = if body.is_empty() {
+            (Format::TEXT, None)
+        } else {
+            let resolved = resolve_content_type(response.headers(), self.fallback_scrape_protocol)
+                .map_err(|error| ScrapeError::ContentType {
+                    error,
+                    wire_bytes,
+                    uncompressed_bytes: body.len(),
+                })?;
+            (resolved.format, resolved.warning)
+        };
+
         Ok(FetchedScrape {
             body,
             format,
+            format_warning,
             scrape_timestamp_ms,
             fetch_duration,
             wire_bytes,
@@ -396,6 +373,19 @@ fn map_reqwest_error(err: reqwest::Error, timeout: Duration) -> ScrapeError {
     } else {
         ScrapeError::from(err)
     }
+}
+
+/// Resolves the format of a response from its first `Content-Type` header.
+fn resolve_content_type(
+    headers: &HeaderMap,
+    fallback: Option<ScrapeProtocol>,
+) -> Result<ResolvedScrapeFormat, ScrapeFormatError> {
+    // Lossy, so that a value with non-ASCII bytes is reported as invalid rather than missing.
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .map(|value| String::from_utf8_lossy(value.as_bytes()));
+    // OpenMetrics 2.0 stays off, like Go without `--enable-feature=openmetrics2`.
+    resolve_scrape_format(content_type.as_deref(), fallback, false)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -620,40 +610,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn accept_header_respects_openmetrics_and_escaping() {
-        let om = build_accept_header(true, EscapingScheme::EscapeUnderscores);
-        assert_eq!(
-            om,
-            "application/openmetrics-text;version=1.0.0;escaping=underscores;q=0.7,\
-             application/openmetrics-text;version=0.0.1;q=0.6,\
-             text/plain;version=1.0.0;escaping=underscores;q=0.5,\
-             text/plain;version=0.0.4;q=0.4,\
-             */*;q=0.3"
-        );
-
-        let utf8 = build_accept_header(false, EscapingScheme::AllowUtf8);
-        assert_eq!(
-            utf8,
-            "text/plain;version=1.0.0;escaping=allow-utf-8;q=0.7,\
-             text/plain;version=0.0.4;q=0.6,\
-             */*;q=0.5"
-        );
-    }
-
-    #[test]
-    fn resolve_format_handles_missing_and_bare_openmetrics_headers() {
-        assert_eq!(
-            resolve_scrape_format(None).format_type(),
-            FormatType::TextPlain
-        );
-        assert_eq!(
-            resolve_scrape_format(Some("application/openmetrics-text; version=1.0.0"))
-                .format_type(),
-            FormatType::OpenMetrics
-        );
-    }
-
     #[tokio::test]
     async fn reqwest_fetcher_handles_gzip_headers_and_gzip_bomb_limit() {
         crate::install_test_crypto_provider();
@@ -716,7 +672,7 @@ demo_requests_total{instance=\"b\",method=\"POST\"} 40\n\
         let target = ScrapeTarget::parse(&format!("http://{addr}/metrics")).expect("target");
 
         let ok = fetcher.fetch(&target, &pool).await.expect("first fetch ok");
-        assert_eq!(ok.format.format_type(), FormatType::OpenMetrics);
+        assert_eq!(ok.format, Format::OPEN_METRICS_1_0_0);
         assert!(
             ok.body
                 .as_slice()
