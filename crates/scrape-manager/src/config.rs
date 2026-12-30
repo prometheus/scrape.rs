@@ -1613,9 +1613,6 @@ pub struct RemoteWriteConfig {
     /// Whether to send native histograms over remote write.
     #[serde(skip_serializing_if = "is_false")]
     pub send_native_histograms: bool,
-    /// Whether to round sample timestamps to milliseconds.
-    #[serde(skip_serializing_if = "is_false")]
-    pub round_digits_milliseconds: bool,
     /// Whether to resolve the endpoint host on each connection and dial a random address.
     #[serde(skip_serializing_if = "is_false")]
     pub round_robin_dns: bool,
@@ -1664,7 +1661,6 @@ impl Default for RemoteWriteConfig {
             name: String::new(),
             send_exemplars: false,
             send_native_histograms: false,
-            round_digits_milliseconds: false,
             round_robin_dns: false,
             protobuf_message: "prometheus.WriteRequest".to_owned(),
             failed_request_logging: false,
@@ -1686,7 +1682,6 @@ const REMOTE_WRITE_OWN_FIELDS: &[&str] = &[
     "name",
     "send_exemplars",
     "send_native_histograms",
-    "round_digits_milliseconds",
     "round_robin_dns",
     "protobuf_message",
     "failed_request_logging",

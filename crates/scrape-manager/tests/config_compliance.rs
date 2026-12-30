@@ -583,6 +583,22 @@ fn test_prometheus_remote_write_bool_fields() {
 }
 
 #[test]
+fn test_prometheus_remote_write_rejects_round_digits_milliseconds() {
+    let err = load(
+        "remote_write:
+  - url: http://remote1/api/v1/write
+    round_digits_milliseconds: true
+",
+        false,
+    )
+    .expect_err("round_digits_milliseconds is not a Prometheus field");
+    assert!(
+        err.ends_with("field round_digits_milliseconds not found in type config.plain"),
+        "{err}"
+    );
+}
+
+#[test]
 fn test_prometheus_remote_read_chunked_read_limit() {
     let cfg = load(
         "remote_read:
