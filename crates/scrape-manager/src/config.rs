@@ -16,7 +16,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+use std::str::Chars;
 
 use base64::Engine as _;
 use prometheus_relabel::{Config as RelabelConfig, TargetPopulateConfig, ValidationScheme};
@@ -298,9 +299,15 @@ impl Config {
             scfgs.push(scfg.clone());
         }
         for pat in &self.scrape_config_files {
-            let fs = expand_single_dir_glob(pat)?;
+            let fs = expand_single_dir_glob(pat).map_err(|e| {
+                format!(
+                    "error retrieving scrape config files for {}: {e}",
+                    format_go_quoted(pat)
+                )
+            })?;
             for filename in fs {
-                let content = std::fs::read_to_string(&filename).map_err(|e| e.to_string())?;
+                let content = std::fs::read_to_string(&filename)
+                    .map_err(|e| format!("{}: {e}", format_go_quoted(&filename)))?;
                 let preprocessed = preprocess_yaml_tags(&content)?;
                 let val: serde_yaml::Value =
                     serde_yaml::from_str(&preprocessed).map_err(|e| format!("{filename}: {e}"))?;
@@ -3014,68 +3021,94 @@ where
     out
 }
 
-/// Expands a file pattern whose last path component may contain `*` (matching Go `filepath.Glob`
-/// for patterns validated by `patRuleFilePath` / `patScrapeConfigFilePath`).
+/// Returns the paths that match `pattern`, in the order of Go's
+/// [`filepath.Glob`](https://pkg.go.dev/path/filepath#Glob).
+///
+/// `*`, `?`, `[a-z]`, `[^a-z]` and `\` escapes (except on Windows, where `\` separates paths) work
+/// in every path component. The only error is a malformed pattern.
 pub fn expand_single_dir_glob(pattern: &str) -> Result<Vec<String>, String> {
     let cleaned = clean_path(pattern);
-    if !cleaned.contains('*') {
-        if Path::new(&cleaned).exists() {
-            return Ok(vec![cleaned]);
-        }
-        return Ok(Vec::new());
-    }
-    let path = Path::new(&cleaned);
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let dir_str = dir.to_str().unwrap_or(".");
-    let file_pat = path.file_name().and_then(|n| n.to_str()).unwrap_or("*");
-
-    let read_dir = match std::fs::read_dir(if dir_str.is_empty() { "." } else { dir_str }) {
-        Ok(rd) => rd,
-        Err(_) => return Ok(Vec::new()),
-    };
-
-    let mut matches = Vec::new();
-    for entry in read_dir.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
+    let mut paths = vec![PathBuf::new()];
+    for component in Path::new(&cleaned).components() {
+        let name_pattern = component.as_os_str().to_str().unwrap_or_default();
+        if !matches!(component, Component::Normal(_))
+            || !name_pattern.contains(['*', '?', '[', '\\'])
+        {
+            paths.iter_mut().for_each(|path| path.push(component));
             continue;
-        };
-        if wildcard_match(file_pat, name_str) {
-            let joined = if dir_str.is_empty() || dir_str == "." {
-                name_str.to_owned()
-            } else {
-                format!("{}/{}", dir_str.trim_end_matches('/'), name_str)
-            };
-            matches.push(joined);
         }
+        let regex = glob_component_regex(name_pattern).ok_or("syntax error in pattern")?;
+        let mut matches = Vec::new();
+        for path in paths {
+            let entries = std::fs::read_dir(Path::new(".").join(&path));
+            for entry in entries.into_iter().flatten().flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && regex.is_match(name)
+                {
+                    matches.push(path.join(name));
+                }
+            }
+        }
+        paths = matches;
     }
-    matches.sort();
-    Ok(matches)
+    // Like Go, keep broken symlinks so that reading them reports an error.
+    paths.retain(|path| path.symlink_metadata().is_ok());
+    paths.sort();
+    Ok(paths
+        .into_iter()
+        .filter_map(|path| path.into_os_string().into_string().ok())
+        .collect())
 }
 
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() == 1 {
-        return pattern == text;
+/// Translates one component of a `filepath.Match` pattern, or returns `None` if it is malformed.
+fn glob_component_regex(pattern: &str) -> Option<Regex> {
+    fn class_char(chars: &mut Chars<'_>) -> Option<char> {
+        match chars.next()? {
+            '-' | ']' => None,
+            '\\' => chars.next(),
+            c => Some(c),
+        }
     }
-    if !text.starts_with(parts[0]) {
-        return false;
+    let escape = |c: char| regex::escape(c.encode_utf8(&mut [0; 4]));
+
+    let mut regex = String::from("(?s)^");
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => regex.push_str(".*"),
+            '?' => regex.push('.'),
+            '[' => {
+                // File names have no `/`, so it only keeps the class from being empty.
+                regex.push_str(if chars.as_str().starts_with('^') {
+                    chars.next();
+                    "[^/"
+                } else {
+                    "[/"
+                });
+                loop {
+                    let lo = class_char(&mut chars)?;
+                    let mut hi = lo;
+                    if chars.as_str().starts_with('-') {
+                        chars.next();
+                        hi = class_char(&mut chars)?;
+                    }
+                    // Go accepts reversed ranges, which match nothing.
+                    if lo <= hi {
+                        regex.push_str(&format!("{}-{}", escape(lo), escape(hi)));
+                    }
+                    if chars.as_str().starts_with(']') {
+                        chars.next();
+                        break;
+                    }
+                }
+                regex.push(']');
+            }
+            '\\' => regex.push_str(&escape(chars.next()?)),
+            c => regex.push_str(&escape(c)),
+        }
     }
-    let last = parts[parts.len() - 1];
-    if !text.ends_with(last) {
-        return false;
-    }
-    if text.len() < parts[0].len() + last.len() {
-        return false;
-    }
-    let mut rem = &text[parts[0].len()..text.len() - last.len()];
-    for mid in &parts[1..parts.len() - 1] {
-        let Some(pos) = rem.find(mid) else {
-            return false;
-        };
-        rem = &rem[pos + mid.len()..];
-    }
-    true
+    regex.push('$');
+    Regex::new(&regex).ok()
 }
 
 /// Computes the SHA-256 hex checksum of a Prometheus YAML config file and all referenced
@@ -3100,7 +3133,12 @@ pub fn generate_checksum(yaml_file_path: impl AsRef<Path>) -> Result<String, Str
     let separator = [0u8];
     for (prefix, patterns) in file_lists {
         for pat in patterns {
-            let files = expand_single_dir_glob(pat)?;
+            let files = expand_single_dir_glob(pat).map_err(|e| {
+                format!(
+                    "error finding files with pattern {}: {e}",
+                    format_go_quoted(pat)
+                )
+            })?;
             for file in files {
                 hasher.update(prefix.as_bytes());
                 hasher.update(&separator);
@@ -3249,6 +3287,42 @@ impl Sha256 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glob_component_regex_follows_go_syntax() {
+        for (pattern, matching, other) in [
+            ("a.yml", &["a.yml"][..], &["a_yml", "xa.yml", "a.ymlx"][..]),
+            ("*.yml", &["a.yml", ".yml", "a\nb.yml"], &["a.yaml"]),
+            ("a?c", &["abc", "aéc", "a日c"], &["ac", "abbc"]),
+            ("a[bc]", &["ab", "ac"], &["a", "ad", "a[bc]"]),
+            ("[a-cx]", &["a", "b", "x"], &["d", "-"]),
+            ("[^a-c]", &["d", "日"], &["b", ""]),
+            ("[α-ω]", &["λ"], &["l"]),
+            ("[!a]", &["!", "a"], &["b"]),
+            ("[\\]\\-\\^]", &["]", "-", "^"], &["\\"]),
+            ("[&&~]", &["&", "~"], &["a"]),
+            ("[b-a]", &[], &["a", "b"]),
+            ("[^b-a]", &["a", "b"], &[]),
+            ("\\*\\[", &["*["], &["a[", "\\*["]),
+        ] {
+            let regex = glob_component_regex(pattern).expect(pattern);
+            for name in matching {
+                assert!(regex.is_match(name), "{pattern:?} should match {name:?}");
+            }
+            for name in other {
+                assert!(
+                    !regex.is_match(name),
+                    "{pattern:?} should not match {name:?}"
+                );
+            }
+        }
+        for pattern in [
+            "[", "[a", "[a-", "[]", "[]a]", "[^]", "[-a]", "[a-]", "[a-b-c]", "[a--b]", "[a\\",
+            "a\\",
+        ] {
+            assert!(glob_component_regex(pattern).is_none(), "{pattern:?}");
+        }
+    }
 
     #[test]
     fn to_target_populate_config_carries_the_fields_populate_labels_reads() {
