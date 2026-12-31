@@ -87,6 +87,22 @@ When you port Go code:
 - Test the inputs where past ports differed from Go: non-ASCII and Unicode text, NaN and ±Inf, `i64`/`u64` bounds, empty and missing collections, empty label names and values, and IPv6 zones and IPv4-mapped addresses.
 - Make Go harness extractors fail on any error or unexpected input, and never skip a case silently. Do not copy the silent helpers in `tests/go-harness/config_expected.go`: it skips unexpected AST nodes, and `evalStringLiteral` returns `""` on errors.
 
+## Self-monitoring metrics
+
+The `metrics` feature's families are generated from the Weaver registry in `semconv/registry`
+(see [specs/SPEC.md](specs/SPEC.md#self-monitoring-metrics)). Do not edit `generated.rs` files by
+hand. To add or change a metric, edit the registry and run:
+
+```sh
+mise run semconv-generate
+mise run semconv-check
+```
+
+Keep the exact Prometheus name in `name`, without the `_total` suffix `prometheus-client` adds to
+counters, and give every attribute an `annotations.prometheus.label_name`. Each metric becomes a
+type with `NAME` and `HELP` constants. Resolve series with `get_or_create(&Labels { .. })` once
+and keep the handle, and mark a family `deletable: true` only if Prometheus deletes its series.
+
 ## Tests
 
 - Every new branch needs a test that fails when you remove the branch. Before you open a PR that changes code under `crates/*/src`, run [`cargo-mutants`](https://mutants.rs/in-diff.html) on your diff. `mise install` installs it. Fix each surviving mutant, or say in the PR body why it is equivalent. If you cannot run it, say so under `Commands I ran`.

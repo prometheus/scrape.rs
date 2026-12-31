@@ -1,0 +1,135 @@
+# Scrape manager metrics, mirroring Prometheus scrape/metrics.go:
+# https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/metrics.go
+#
+# The layout follows https://github.com/prometheus/proposals/pull/86: `name` is the exact
+# Prometheus name without the `_total` suffix prometheus-client adds to counters, `brief`
+# becomes the help text, and `annotations.prometheus` carries what OTel has no field for.
+# `deletable: true` marks a family whose series Prometheus deletes with `DeleteLabelValues` when
+# a reload drops their job, and gives its generated type a `remove` method.
+file_format: definition/2
+
+attributes:
+  - key: prometheus.scrape.scrape_job
+    type: string
+    stability: development
+    brief: The name of the scrape job the observation belongs to.
+    examples: ["node", "kubernetes-pods"]
+    annotations:
+      prometheus:
+        label_name: scrape_job
+  - key: prometheus.scrape.interval
+    type: string
+    stability: development
+    brief: The configured scrape interval, formatted like Go `time.Duration.String`.
+    examples: ["15s", "1m0s"]
+    annotations:
+      prometheus:
+        label_name: interval
+
+metrics:
+  - name: prometheus_target_scrape_pool_sync
+    brief: Total number of syncs that were executed on a scrape pool.
+    instrument: counter
+    unit: "{sync}"
+    stability: development
+    attributes:
+      - ref: prometheus.scrape.scrape_job
+    annotations:
+      prometheus:
+        package: scrape
+        deletable: true
+
+  - name: prometheus_target_scrape_pool_targets
+    brief: Current number of targets in this scrape pool.
+    instrument: gauge
+    unit: "{target}"
+    stability: development
+    attributes:
+      - ref: prometheus.scrape.scrape_job
+    annotations:
+      prometheus:
+        package: scrape
+        deletable: true
+
+  - name: prometheus_target_sync_length_histogram_seconds
+    brief: Actual interval to sync the scrape pool.
+    instrument: histogram
+    unit: s
+    stability: development
+    attributes:
+      - ref: prometheus.scrape.scrape_job
+    annotations:
+      prometheus:
+        package: scrape
+        deletable: true
+        histogram_type: mixed_histogram
+        buckets: [0.01, 0.1, 1.0, 10.0]
+        bucket_factor: 1.1
+        max_bucket_number: 100
+        min_reset_duration: "1h"
+
+  - name: prometheus_target_scrapes_exceeded_body_size_limit
+    brief: Total number of scrapes that hit the body size limit.
+    instrument: counter
+    unit: "{scrape}"
+    stability: development
+    annotations:
+      prometheus:
+        package: scrape
+
+  - name: prometheus_target_interval_length_histogram_seconds
+    brief: Actual intervals between scrapes.
+    instrument: histogram
+    unit: s
+    stability: development
+    attributes:
+      - ref: prometheus.scrape.interval
+    annotations:
+      prometheus:
+        package: scrape
+        histogram_type: mixed_histogram
+        buckets: [0.01, 0.1, 1.0, 10.0]
+        bucket_factor: 1.1
+        max_bucket_number: 100
+        min_reset_duration: "1h"
+
+  - name: prometheus_target_scrape_duration_seconds
+    brief: Total duration of the scrape from start to commit completion in seconds.
+    note: >
+      Prometheus records it only with the `extra-scrape-metrics` feature flag.
+    instrument: histogram
+    unit: s
+    stability: development
+    annotations:
+      prometheus:
+        package: scrape
+        histogram_type: native_histogram
+        bucket_factor: 1.1
+        max_bucket_number: 100
+        min_reset_duration: "1h"
+
+  - name: prometheus_target_scrape_pool_missed_ticks
+    brief: >-
+      Total number of scrape interval ticks skipped because a scrape cycle or the previous
+      scrape of the same target was still running. Specific to scrape.rs.
+    instrument: counter
+    unit: "{tick}"
+    stability: development
+    attributes:
+      - ref: prometheus.scrape.scrape_job
+    annotations:
+      prometheus:
+        package: scrape
+        deletable: true
+
+  - name: prometheus_target_sync_failed
+    brief: Total number of target sync failures.
+    instrument: counter
+    unit: "{failure}"
+    stability: development
+    attributes:
+      - ref: prometheus.scrape.scrape_job
+    annotations:
+      prometheus:
+        package: scrape
+        deletable: true

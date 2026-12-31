@@ -20,6 +20,8 @@ RUSTUP_AUTO_INSTALL = "0"
 mr-boxington = "1.31.0"
 # Upstream releases ship x86_64 binaries only, so build from source for arm64 checkouts.
 "cargo:cargo-mutants" = "27.1.0"
+# Generates the self-monitoring metric code in crates/*/src from the semconv/ registry.
+"github:open-telemetry/weaver" = "0.30.0"
 
 # These tasks leave out --workspace: this virtual workspace defaults to all
 # members, and --workspace would override a -p passed on the command line.
@@ -130,6 +132,43 @@ for flags in "--no-default-features" "--no-default-features --features arrow"; d
 done
 '''
 
+# Weaver renders the prometheus-client families of each registry package into the module that
+# owns it. Add a line here for each new `annotations.prometheus.package`. SEMCONV_OUT redirects
+# the output under another root, which `semconv-check` uses.
+[tasks.semconv-generate]
+description = "Regenerate the self-monitoring metric code from the semconv/ registry"
+shell = "bash -c"
+run = '''
+set -euo pipefail
+out="${SEMCONV_OUT:-.}"
+generate() {
+  weaver registry generate --quiet -r semconv/registry --v2 -t semconv/templates \
+    --param "package=$1" rust "$out/$2"
+  rustfmt --edition 2024 "$out/$2/generated.rs"
+}
+generate scrape crates/scrape-manager/src/scrape/metrics
+generate discovery crates/scrape-manager/src/discovery/metrics
+'''
+
+[tasks.semconv-check]
+description = "Check the semconv/ registry and fail if the generated metric code is out of date"
+shell = "bash -c"
+run = '''
+set -euo pipefail
+weaver registry check --quiet -r semconv/registry --v2
+out="$(mktemp -d)"
+trap 'rm -rf "$out"' EXIT
+SEMCONV_OUT="$out" mise run semconv-generate
+status=0
+while IFS= read -r file; do
+  diff -u "$file" "$out/$file" || status=1
+done < <(cd "$out" && find . -name generated.rs)
+if [ "$status" -ne 0 ]; then
+  echo "generated metric code is out of date; run mise run semconv-generate" >&2
+fi
+exit "$status"
+'''
+
 [tasks.build-benches]
 description = "Compile benchmarks without running them"
 run = "mbx build --locked --all-features --benches"
@@ -171,6 +210,7 @@ run = [
 description = "Run every check the CI Rust job runs, in CI order"
 run = [
     "mise run fmt-check",
+    "mise run semconv-check",
     "mise run arrow-check 59",
     "mise run lint",
     "mise run lint-no-default",

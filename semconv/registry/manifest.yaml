@@ -1,0 +1,4 @@
+file_format: definition_manifest/2.0
+name: scrape_rs
+description: Self-monitoring metrics of the scrape.rs crates.
+schema_url: https://github.com/prometheus/scrape.rs/semconv/0.1.0
