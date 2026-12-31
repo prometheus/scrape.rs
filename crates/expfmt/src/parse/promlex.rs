@@ -68,6 +68,7 @@ const CLASS_NAME_CHAR: u8 = 1 << 2;
 const CLASS_LABEL_START: u8 = 1 << 3;
 const CLASS_LABEL_CHAR: u8 = 1 << 4;
 const CLASS_VALUE_CHAR: u8 = 1 << 5;
+const CLASS_PLAIN_LVAL: u8 = 1 << 6;
 
 const CHAR_CLASS: [u8; 256] = {
     let mut table = [0u8; 256];
@@ -90,6 +91,9 @@ const CHAR_CLASS: [u8; 256] = {
         if b != 0 && b != b'\n' && b != b' ' && b != b'\t' && b != b'{' {
             flags |= CLASS_VALUE_CHAR;
         }
+        if b > 0 && b < 0x80 && b != b'"' && b != b'\\' && b != b'\n' {
+            flags |= CLASS_PLAIN_LVAL;
+        }
         table[i] = flags;
         i += 1;
     }
@@ -97,33 +101,38 @@ const CHAR_CLASS: [u8; 256] = {
 };
 
 #[inline]
-fn is_blank(byte: u8) -> bool {
+pub(super) fn is_blank(byte: u8) -> bool {
     (CHAR_CLASS[byte as usize] & CLASS_BLANK) != 0
 }
 
 #[inline]
-fn is_name_start(byte: u8) -> bool {
+pub(super) fn is_name_start(byte: u8) -> bool {
     (CHAR_CLASS[byte as usize] & CLASS_NAME_START) != 0
 }
 
 #[inline]
-fn is_label_start(byte: u8) -> bool {
+pub(super) fn is_label_start(byte: u8) -> bool {
     (CHAR_CLASS[byte as usize] & CLASS_LABEL_START) != 0
 }
 
 #[inline]
-fn is_name_char(byte: u8) -> bool {
+pub(super) fn is_name_char(byte: u8) -> bool {
     (CHAR_CLASS[byte as usize] & CLASS_NAME_CHAR) != 0
 }
 
 #[inline]
-fn is_label_char(byte: u8) -> bool {
+pub(super) fn is_label_char(byte: u8) -> bool {
     (CHAR_CLASS[byte as usize] & CLASS_LABEL_CHAR) != 0
 }
 
 #[inline]
-fn is_value_char(byte: u8) -> bool {
+pub(super) fn is_value_char(byte: u8) -> bool {
     (CHAR_CLASS[byte as usize] & CLASS_VALUE_CHAR) != 0
+}
+
+#[inline]
+pub(super) fn is_plain_lval_char(byte: u8) -> bool {
+    (CHAR_CLASS[byte as usize] & CLASS_PLAIN_LVAL) != 0
 }
 
 /// Hand-written port of the `promlex.l` rules. The input behaves as if a `\n`
@@ -143,6 +152,11 @@ impl<'a> Lexer<'a> {
             token_start: 0,
             state: State::Init,
         }
+    }
+
+    #[inline]
+    pub(super) fn is_init(&self) -> bool {
+        self.state == State::Init
     }
 
     #[inline]
