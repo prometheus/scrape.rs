@@ -516,16 +516,7 @@ fn test_prometheus_otlp_configs() {
         );
     }
 
-    // Also verify `config_with_deprecated_am_api_config.yml`, `scrape_config_files.bad.yml`,
-    // and `scrape_config_files_global_duplicate.bad.yml`.
-    let am_v1 = load_file(
-        config_dir.join("config_with_deprecated_am_api_config.yml"),
-        false,
-        false,
-    )
-    .expect("config_with_deprecated_am_api_config.yml");
-    assert_eq!(am_v1.alerting.alertmanagers[0].api_version, "v1");
-
+    // Also verify `scrape_config_files.bad.yml` and `scrape_config_files_global_duplicate.bad.yml`.
     let sc_bad = load_file(config_dir.join("scrape_config_files.bad.yml"), false, false)
         .expect_err("scrape_config_files.bad.yml");
     assert!(sc_bad.contains("scrape timeout greater than scrape interval"));
@@ -540,6 +531,89 @@ fn test_prometheus_otlp_configs() {
         .get_scrape_configs()
         .expect_err("expected duplicate scrape config error");
     assert!(sc_dup_err.contains("found multiple scrape configs with job name \"prometheus\""));
+}
+
+#[test]
+fn test_prometheus_alertmanager_api_version() {
+    let path = testdata_root().join("config/config_with_deprecated_am_api_config.yml");
+    let err = load_file(&path, false, false).expect_err("api_version: v1");
+    assert!(
+        err.ends_with("expected Alertmanager api version to be one of [v2] but got v1"),
+        "{err}"
+    );
+
+    for (api_version, expected) in [
+        ("", Ok("v2")),
+        ("api_version: v2", Ok("v2")),
+        ("api_version: ''", Err("")),
+    ] {
+        let yaml =
+            format!("alerting:\n  alertmanagers:\n    - scheme: http\n      {api_version}\n");
+        let got = load(&yaml, false).map(|cfg| cfg.alerting.alertmanagers[0].api_version.clone());
+        let expected = expected.map(str::to_owned).map_err(|got| {
+            format!("expected Alertmanager api version to be one of [v2] but got {got}")
+        });
+        assert_eq!(got, expected, "{api_version:?}");
+    }
+}
+
+/// Includes the cases of Go's `TestRemoteWriteFailedRequestLogging`.
+#[test]
+fn test_prometheus_remote_write_bool_fields() {
+    let cfg = load(
+        "remote_write:
+  - url: http://remote1/api/v1/write
+    failed_request_logging: true
+  - url: http://remote2/api/v1/write
+    round_robin_dns: true
+",
+        false,
+    )
+    .expect("load remote_write");
+    let fields = |cfg: &Config| -> Vec<(bool, bool)> {
+        cfg.remote_write
+            .iter()
+            .map(|rw| (rw.failed_request_logging, rw.round_robin_dns))
+            .collect()
+    };
+    assert_eq!(fields(&cfg), [(true, false), (false, true)]);
+
+    let reloaded = load(&cfg.to_yaml().expect("serialize"), false).expect("reload");
+    assert_eq!(fields(&reloaded), fields(&cfg));
+}
+
+#[test]
+fn test_prometheus_remote_write_rejects_round_digits_milliseconds() {
+    let err = load(
+        "remote_write:
+  - url: http://remote1/api/v1/write
+    round_digits_milliseconds: true
+",
+        false,
+    )
+    .expect_err("round_digits_milliseconds is not a Prometheus field");
+    assert!(
+        err.ends_with("field round_digits_milliseconds not found in type config.plain"),
+        "{err}"
+    );
+}
+
+#[test]
+fn test_prometheus_remote_read_chunked_read_limit() {
+    let cfg = load(
+        "remote_read:
+  - url: http://remote1/api/v1/read
+  - url: http://remote2/api/v1/read
+    chunked_read_limit: 100
+",
+        false,
+    )
+    .expect("load remote_read");
+    let limits = |cfg: &Config| [0, 1].map(|i| cfg.remote_read[i].chunked_read_limit);
+    assert_eq!(limits(&cfg), [50_000_000, 100]);
+
+    let reloaded = load(&cfg.to_yaml().expect("serialize"), false).expect("reload");
+    assert_eq!(limits(&reloaded), limits(&cfg));
 }
 
 #[test]
