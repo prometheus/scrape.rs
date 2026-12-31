@@ -21,6 +21,7 @@
 
 mod columns;
 mod family;
+mod gauges;
 mod intern;
 mod native;
 mod options;
@@ -57,6 +58,7 @@ use self::columns::{
     ScratchBuffers, SummaryDpTable, f64_to_u64_count, ms_to_ns, parse_hex_array,
 };
 use self::family::{CurrentFamily, FamilyAssembly, SeriesRole};
+pub use self::gauges::GaugePoint;
 use self::intern::StringInterner;
 use self::native::{NativeView, invalid_histogram, push_exponential};
 pub use self::options::{
@@ -221,12 +223,8 @@ impl DecodeCursor {
     /// before the error. A protobuf summary or classic histogram, or an OpenMetrics 2.0 composite
     /// value, that fails after it was parsed, for example on a duplicate label, counts in full,
     /// where Go stops at its first rejected series.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the scrape manager will report it, see #57")
-    )]
     #[must_use]
-    pub(crate) const fn samples_scraped(&self) -> u64 {
+    pub const fn samples_scraped(&self) -> u64 {
         self.samples_scraped
     }
 }

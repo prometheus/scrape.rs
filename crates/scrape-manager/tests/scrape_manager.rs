@@ -722,6 +722,7 @@ async fn cooperative_arrow_decode_reports_partial_errors_reclaims_pools_on_break
     assert!(ok_rep.up);
     assert_eq!(ok_rep.data_points_decoded, 25);
     assert_eq!(ok_rep.batches_emitted, 7);
+    assert_eq!(ok_rep.samples_scraped, 25);
 
     let om_rep = match manager.scrape_once_arrow(&bad_om_target, &sink).await {
         ControlFlow::Continue(r) => r,
@@ -738,6 +739,7 @@ async fn cooperative_arrow_decode_reports_partial_errors_reclaims_pools_on_break
     };
     assert!(!down_rep.up);
     assert_eq!(down_rep.batches_emitted, 0);
+    assert_eq!(down_rep.samples_scraped, 0);
 
     // 3. Drive continuous `run_arrow` across one interval tick and shut down cleanly.
     let (ctrl, ctrl_rx) = ScrapeManager::control_channel();
@@ -752,4 +754,92 @@ async fn cooperative_arrow_decode_reports_partial_errors_reclaims_pools_on_break
     assert_eq!(stats.total_decoders_created, 1);
     assert_eq!(stats.scrapes_succeeded, 2);
     assert_eq!(stats.scrapes_failed, 2);
+}
+
+/// Serves one text exposition per scrape, in order. `None` fails the fetch.
+#[cfg(feature = "arrow")]
+struct ScriptedFetcher {
+    scrapes: Mutex<std::collections::VecDeque<Option<&'static str>>>,
+}
+
+#[cfg(feature = "arrow")]
+impl ScriptedFetcher {
+    fn new(scrapes: impl IntoIterator<Item = Option<&'static str>>) -> Self {
+        Self {
+            scrapes: Mutex::new(scrapes.into_iter().collect()),
+        }
+    }
+}
+
+#[cfg(feature = "arrow")]
+impl TargetFetcher for ScriptedFetcher {
+    async fn fetch(
+        &self,
+        _target: &ScrapeTarget,
+        pool: &BodyBufferPool,
+    ) -> Result<FetchedScrape, ScrapeError> {
+        let next = self.scrapes.lock().unwrap().pop_front().flatten();
+        let Some(payload) = next else {
+            return Err(ScrapeError::UnexpectedStatus { status: 503 });
+        };
+        let mut body = pool.acquire(payload.len()).await;
+        body.extend_from_slice(payload.as_bytes());
+        Ok(FetchedScrape {
+            body,
+            format: Format::TEXT,
+            scrape_timestamp_ms: 1_700_000_000_000,
+            fetch_duration: Duration::from_millis(1),
+            wire_bytes: payload.len(),
+        })
+    }
+}
+
+#[cfg(feature = "arrow")]
+struct DiscardSink;
+
+#[cfg(feature = "arrow")]
+impl prometheus_scrape_manager::scrape::ArrowScrapeSink for DiscardSink {
+    async fn on_batch(
+        &self,
+        _target: &ScrapeTarget,
+        _ts_ms: i64,
+        _records: prometheus_expfmt::arrow::OtapMetricRecords,
+    ) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+}
+
+#[cfg(feature = "arrow")]
+#[tokio::test]
+async fn reports_count_go_samples_also_for_failed_scrapes() {
+    const HISTOGRAM: &str = "# TYPE h histogram\nh_bucket{le=\"1\"} 1\nh_bucket{le=\"+Inf\"} 2\nh_sum 3\nh_count 2\ng 1\n";
+    const BROKEN: &str = "a 1\nb 2\nc{ 3\nd 4\n";
+    // Go counts `b` as scraped, but not as left after relabeling.
+    const DUPLICATE_LABEL: &str = "a 1\nb{x=\"1\",x=\"2\"} 2\nc 3\n";
+    let target = ScrapeTarget::parse("http://10.0.0.1:9100/metrics").unwrap();
+
+    // Two data points, but five samples in Go, also when each point is its own batch.
+    for (max_points, batches) in [(0, 1), (1, 2)] {
+        let config = ScrapeConfig::new("samples").with_max_data_points_per_batch(max_points);
+        let fetcher =
+            ScriptedFetcher::new([Some(HISTOGRAM), Some(BROKEN), Some(DUPLICATE_LABEL), None]);
+        let manager = ScrapeManager::new(config, fetcher).unwrap();
+        let mut reports = Vec::new();
+        for _ in 0..4 {
+            match manager.scrape_once_arrow(&target, &DiscardSink).await {
+                ControlFlow::Continue(report) => reports.push(report),
+                ControlFlow::Break(()) => panic!("unexpected break"),
+            }
+        }
+        let counts: Vec<_> = reports
+            .iter()
+            .map(|r| (r.up, r.samples_scraped, r.samples_post_metric_relabeling))
+            .collect();
+        assert_eq!(
+            counts,
+            [(true, 5, 5), (false, 2, 2), (false, 2, 2), (false, 0, 0)]
+        );
+        assert_eq!(reports[0].data_points_decoded, 2);
+        assert_eq!(reports[0].batches_emitted, batches);
+    }
 }

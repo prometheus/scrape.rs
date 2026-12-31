@@ -105,11 +105,48 @@ pub struct ScrapeReport {
     /// Total metric data points delivered to `ArrowScrapeSink::on_batch` during this scrape
     /// (`0` on raw scrapes or when failing before the first batch).
     pub data_points_decoded: u64,
+    /// Samples in the scraped payload, counted like Go counts `scrape_samples_scraped`: a classic
+    /// histogram or summary counts one per `_count`, `_sum`, and bucket or quantile. A scrape that
+    /// fails to decode keeps the samples counted before the error (`0` on raw scrapes or when the
+    /// fetch fails).
+    pub samples_scraped: u64,
+    /// Samples left after `metric_relabel_configs`, reported as
+    /// `scrape_samples_post_metric_relabeling`. Equal to `samples_scraped` until metric relabeling
+    /// lands ([#35](https://github.com/prometheus/scrape.rs/issues/35)), also when a sample with
+    /// invalid labels ends the scrape, which Go counts only as scraped.
+    pub samples_post_metric_relabeling: u64,
     /// Number of Arrow chunks delivered to `ArrowScrapeSink::on_batch` during this scrape
     /// (`0` on empty/raw scrapes or when failing before the first batch).
     pub batches_emitted: usize,
     /// Error description when `up == false`.
     pub error: Option<String>,
+}
+
+#[cfg(feature = "arrow")]
+impl ScrapeReport {
+    fn new(scrape_timestamp_ms: i64, outcome: DecodeOutcome, error: Option<&ScrapeError>) -> Self {
+        Self {
+            up: error.is_none(),
+            scrape_timestamp_ms,
+            duration: Duration::ZERO,
+            wire_bytes: 0,
+            uncompressed_bytes: 0,
+            data_points_decoded: outcome.data_points,
+            samples_scraped: outcome.samples_scraped,
+            samples_post_metric_relabeling: outcome.samples_scraped,
+            batches_emitted: outcome.batches,
+            error: error.map(ToString::to_string),
+        }
+    }
+}
+
+/// What a decode delivered and counted, also when it failed partway.
+#[cfg(feature = "arrow")]
+#[derive(Clone, Copy, Debug, Default)]
+struct DecodeOutcome {
+    data_points: u64,
+    batches: usize,
+    samples_scraped: u64,
 }
 
 /// Point-in-time counter and pool memory snapshot from [`ScrapeManager::stats`].
@@ -207,6 +244,9 @@ pub trait ArrowScrapeSink {
     /// When `report.up == false` and `report.batches_emitted > 0`, decoding failed after earlier
     /// chunks were streamed to [`ArrowScrapeSink::on_batch`]; transactional sinks must roll back
     /// those tentative batches.
+    ///
+    /// A sink that writes `up` and the other report series builds them here from `report` with
+    /// [`crate::scrape::ReportSeriesBuilder`], after the rollback.
     fn on_scrape_complete(
         &self,
         target: &ScrapeTarget,
@@ -404,14 +444,8 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                 self.recorder
                     .scrape(duration, matches!(err, ScrapeError::BodyTooLarge { .. }));
                 let report = ScrapeReport {
-                    up: false,
-                    scrape_timestamp_ms: started_ms,
                     duration,
-                    wire_bytes: 0,
-                    uncompressed_bytes: 0,
-                    data_points_decoded: 0,
-                    batches_emitted: 0,
-                    error: Some(err.to_string()),
+                    ..ScrapeReport::new(started_ms, DecodeOutcome::default(), Some(&err))
                 };
                 if sink
                     .on_scrape_complete(target, report.clone())
@@ -428,44 +462,29 @@ impl<F: TargetFetcher> ScrapeManager<F> {
         let uncompressed_bytes = fetched.uncompressed_bytes();
         let scrape_timestamp_ms = fetched.scrape_timestamp_ms;
 
-        let decode_outcome = self
+        let (outcome, result) = match self
             .decode_fetched_cooperatively(target, fetched, sink)
-            .await;
-
-        let report = match decode_outcome {
+            .await
+        {
             ControlFlow::Break(()) => {
                 self.recorder.scrape(started.elapsed(), false);
                 return ControlFlow::Break(());
             }
-            ControlFlow::Continue((points, batches, Ok(()))) => {
-                self.counters.succeeded.fetch_add(1, Ordering::Relaxed);
-                self.counters
-                    .points_decoded
-                    .fetch_add(points, Ordering::Relaxed);
-                ScrapeReport {
-                    up: true,
-                    scrape_timestamp_ms,
-                    duration: started.elapsed(),
-                    wire_bytes,
-                    uncompressed_bytes,
-                    data_points_decoded: points,
-                    batches_emitted: batches,
-                    error: None,
-                }
-            }
-            ControlFlow::Continue((points, batches, Err(err))) => {
-                self.counters.failed.fetch_add(1, Ordering::Relaxed);
-                ScrapeReport {
-                    up: false,
-                    scrape_timestamp_ms,
-                    duration: started.elapsed(),
-                    wire_bytes,
-                    uncompressed_bytes,
-                    data_points_decoded: points,
-                    batches_emitted: batches,
-                    error: Some(err.to_string()),
-                }
-            }
+            ControlFlow::Continue(decoded) => decoded,
+        };
+        if result.is_ok() {
+            self.counters.succeeded.fetch_add(1, Ordering::Relaxed);
+            self.counters
+                .points_decoded
+                .fetch_add(outcome.data_points, Ordering::Relaxed);
+        } else {
+            self.counters.failed.fetch_add(1, Ordering::Relaxed);
+        }
+        let report = ScrapeReport {
+            duration: started.elapsed(),
+            wire_bytes,
+            uncompressed_bytes,
+            ..ScrapeReport::new(scrape_timestamp_ms, outcome, result.as_ref().err())
         };
         self.recorder.scrape(report.duration, false);
 
@@ -520,7 +539,7 @@ impl<F: TargetFetcher> ScrapeManager<F> {
         target: &ScrapeTarget,
         fetched: FetchedScrape,
         sink: &S,
-    ) -> ControlFlow<(), (u64, usize, Result<(), ScrapeError>)> {
+    ) -> ControlFlow<(), (DecodeOutcome, Result<(), ScrapeError>)> {
         struct ActiveDecodeGuard {
             decoder: Option<crate::scrape::PooledDecoder>,
             cursor: DecodeCursor,
@@ -565,7 +584,10 @@ impl<F: TargetFetcher> ScrapeManager<F> {
             Err(err) => {
                 drop(decoder);
                 drop(body_lease);
-                return ControlFlow::Continue((0, 0, Err(ScrapeError::Decode(err))));
+                return ControlFlow::Continue((
+                    DecodeOutcome::default(),
+                    Err(ScrapeError::Decode(err)),
+                ));
             }
         };
         let mut guard = ActiveDecodeGuard {
@@ -578,8 +600,7 @@ impl<F: TargetFetcher> ScrapeManager<F> {
         let max_bytes = base_budget.max_bytes.max(1);
         let max_duration = base_budget.max_duration;
 
-        let mut decoded_points = 0_u64;
-        let mut batches_emitted = 0_usize;
+        let mut outcome = DecodeOutcome::default();
         let mut slice_start_pos = 0_usize;
         let mut slice_entries = 0_usize;
         let mut slice_started = StdInstant::now();
@@ -619,6 +640,7 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                     .expect("decoder stays Some until cursor is_done");
                 dec.step_decode(&mut guard.cursor, body, step_budget)
             };
+            outcome.samples_scraped = guard.cursor.samples_scraped();
 
             let records = match step {
                 Ok(DecodeStep::Pending) => {
@@ -637,11 +659,7 @@ impl<F: TargetFetcher> ScrapeManager<F> {
                 Err(err) => {
                     guard.release();
                     let _ = body_lease.take();
-                    return ControlFlow::Continue((
-                        decoded_points,
-                        batches_emitted,
-                        Err(ScrapeError::Decode(err)),
-                    ));
+                    return ControlFlow::Continue((outcome, Err(ScrapeError::Decode(err))));
                 }
             };
 
@@ -653,11 +671,11 @@ impl<F: TargetFetcher> ScrapeManager<F> {
             }
 
             let pts = records.num_data_points();
-            decoded_points = decoded_points.saturating_add(pts as u64);
+            outcome.data_points = outcome.data_points.saturating_add(pts as u64);
             slice_entries = slice_entries.saturating_add(pts.max(1));
 
             if !records.is_empty() {
-                batches_emitted += 1;
+                outcome.batches += 1;
                 if sink
                     .on_batch(target, scrape_timestamp_ms, records)
                     .await
@@ -682,7 +700,7 @@ impl<F: TargetFetcher> ScrapeManager<F> {
 
         guard.release();
         drop(body_lease);
-        ControlFlow::Continue((decoded_points, batches_emitted, Ok(())))
+        ControlFlow::Continue((outcome, Ok(())))
     }
 
     async fn run_once_with<'a, Exec, Fut>(
