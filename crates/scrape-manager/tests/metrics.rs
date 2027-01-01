@@ -634,6 +634,112 @@ scrape_configs:
         ),
         0.0
     );
+    // Every family, with the name, type, and help of Prometheus. Each `register` call adds its
+    // package in name order, as `client_golang` sorts families, so the scrape families come first.
+    let want = [
+        (
+            "prometheus_target_interval_length_histogram_seconds",
+            "histogram",
+            "Actual intervals between scrapes.",
+        ),
+        (
+            "prometheus_target_scrape_duration_seconds",
+            "histogram",
+            "Total duration of the scrape from start to commit completion in seconds.",
+        ),
+        (
+            "prometheus_target_scrape_pool_missed_ticks_total",
+            "counter",
+            "Total number of scrape interval ticks skipped because a scrape cycle or the previous scrape of the same target was still running. Specific to scrape.rs.",
+        ),
+        (
+            "prometheus_target_scrape_pool_sync_total",
+            "counter",
+            "Total number of syncs that were executed on a scrape pool.",
+        ),
+        (
+            "prometheus_target_scrape_pool_targets",
+            "gauge",
+            "Current number of targets in this scrape pool.",
+        ),
+        (
+            "prometheus_target_scrapes_exceeded_body_size_limit_total",
+            "counter",
+            "Total number of scrapes that hit the body size limit.",
+        ),
+        (
+            "prometheus_target_sync_failed_total",
+            "counter",
+            "Total number of target sync failures.",
+        ),
+        (
+            "prometheus_target_sync_length_histogram_seconds",
+            "histogram",
+            "Actual interval to sync the scrape pool.",
+        ),
+        (
+            "prometheus_sd_discovered_targets",
+            "gauge",
+            "Current number of discovered targets.",
+        ),
+        (
+            "prometheus_sd_last_update_timestamp_seconds",
+            "gauge",
+            "Timestamp of the last update sent to the SD consumers.",
+        ),
+        (
+            "prometheus_sd_received_updates_total",
+            "counter",
+            "Total number of update events received from the SD providers.",
+        ),
+        (
+            "prometheus_sd_refresh_duration_histogram_seconds",
+            "histogram",
+            "The duration of a refresh for the given SD mechanism.",
+        ),
+        (
+            "prometheus_sd_refresh_failures_total",
+            "counter",
+            "Number of refresh failures for the given SD mechanism.",
+        ),
+        (
+            "prometheus_sd_updates_delayed_total",
+            "counter",
+            "Total number of update events that couldn't be sent immediately.",
+        ),
+        (
+            "prometheus_sd_updates_total",
+            "counter",
+            "Total number of update events sent to the SD consumers.",
+        ),
+    ];
+    let want: Vec<String> = want
+        .iter()
+        .flat_map(|(name, kind, help)| {
+            [
+                format!("# HELP {name} {help}"),
+                format!("# TYPE {name} {kind}"),
+            ]
+        })
+        .collect();
+    let have: Vec<&str> = out.lines().filter(|l| l.starts_with("# ")).collect();
+    assert_eq!(have, want);
+    // A native-only histogram keeps only the `+Inf` classic bucket, and a mixed one the classic
+    // buckets of Prometheus.
+    let bounds = |series: &str| -> Vec<&str> {
+        out.lines()
+            .filter(|l| l.starts_with(series))
+            .filter_map(|l| l.split(r#"le=""#).nth(1)?.split('"').next())
+            .collect()
+    };
+    assert_eq!(
+        bounds("prometheus_target_scrape_duration_seconds_bucket{"),
+        ["+Inf"]
+    );
+    assert_eq!(
+        bounds(r#"prometheus_target_sync_length_histogram_seconds_bucket{scrape_job="a","#),
+        ["0.01", "0.1", "1", "10", "+Inf"]
+    );
 }
 
 /// Only [`ScrapeError::BodyTooLarge`] counts as exceeding the body size limit on the raw path.

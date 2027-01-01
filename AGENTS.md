@@ -22,6 +22,7 @@ Run these before you push. CI runs the same tasks, see [.github/workflows/ci.yml
 
 ```sh
 mise run fmt-check
+mise run semconv-check
 mise run lint
 mise run lint-no-default
 mise run lint-arrow-no-dto
@@ -86,6 +87,23 @@ When you port Go code:
 - In Rust APIs and parsed events, translate Go sentinels (`0`, `""`, `nil`) to `Option`. YAML config structs may keep Go zero defaults where omitted and zero mean the same thing.
 - Test the inputs where past ports differed from Go: non-ASCII and Unicode text, NaN and ±Inf, `i64`/`u64` bounds, empty and missing collections, empty label names and values, and IPv6 zones and IPv4-mapped addresses.
 - Make Go harness extractors fail on any error or unexpected input, and never skip a case silently. Do not copy the silent helpers in `tests/go-harness/config_expected.go`: it skips unexpected AST nodes, and `evalStringLiteral` returns `""` on errors.
+
+## Self-monitoring metrics
+
+The `metrics` feature's families are generated from the Weaver registry in `semconv/registry`
+(see [specs/SPEC.md](specs/SPEC.md#self-monitoring-metrics)). Do not edit `generated.rs` files by
+hand. To add or change a metric, edit the registry and run:
+
+```sh
+mise run semconv-generate
+mise run semconv-check
+```
+
+Keep the exact Prometheus name in `name`, with the `_total` of a counter, and give every
+attribute an `annotations.prometheus.label_name`. A new `annotations.prometheus.package` needs an
+entry in the `targets` of `semconv-generate` in `mise.toml`. Each metric becomes a type with
+`NAME` and `HELP` constants. Resolve series with `get_or_create(&Labels { .. })` once and keep the
+handle, and mark a family `deletable: true` only if Prometheus deletes its series.
 
 ## Tests
 

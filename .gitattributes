@@ -1,1 +1,3 @@
 testdata/textparse/*.txt diff
+# Weaver output from semconv/, collapsed in GitHub diffs.
+crates/*/src/**/metrics/generated.rs linguist-generated=true

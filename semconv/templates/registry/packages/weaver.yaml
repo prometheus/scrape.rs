@@ -1,0 +1,10 @@
+# Lists every metric with its `annotations.prometheus.package`, so `mise run semconv-generate`
+# can fail on a metric whose package it does not generate.
+templates:
+  - template: packages.txt.j2
+    filter: '.registry.metrics | map({name, package: (.annotations.prometheus.package // "")}) | sort_by(.name)'
+    application_mode: single
+    file_name: packages.txt
+whitespace_control:
+  trim_blocks: true
+  lstrip_blocks: true

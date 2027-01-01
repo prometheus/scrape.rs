@@ -1,0 +1,12 @@
+# Generates prometheus-client families for one `annotations.prometheus.package` of the registry.
+# Run through `mise run semconv-generate`, which passes the package and output directory.
+params:
+  package: ""
+templates:
+  - template: metrics.rs.j2
+    filter: '.registry.metrics | map(select(.annotations.prometheus.package == $params.package)) | sort_by(.name)'
+    application_mode: single
+    file_name: generated.rs
+whitespace_control:
+  trim_blocks: true
+  lstrip_blocks: true

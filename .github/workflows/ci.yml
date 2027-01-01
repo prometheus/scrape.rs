@@ -38,7 +38,7 @@ jobs:
           # cached build scripts from `~/.cargo/registry`.
           add_shims_to_path: false
           # Skip cargo-mutants, which builds from source and no CI step runs.
-          install_args: rust mr-boxington
+          install_args: rust mr-boxington github:open-telemetry/weaver
 
       # Caches mbx's portable object store rather than the default `target`
       # payload. The `target` payload runs `cargo metadata` in the root
@@ -56,6 +56,8 @@ jobs:
 
       - name: Check formatting
         run: mise run fmt-check
+      - name: Check the semconv registry and generated metric code
+        run: mise run semconv-check
       # The committed Cargo.lock must stay on Arrow 59 so this job keeps
       # covering it.
       - name: Check that Cargo.lock is on Arrow 59
