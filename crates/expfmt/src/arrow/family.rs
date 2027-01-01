@@ -16,8 +16,10 @@
 use std::hash::{BuildHasher, Hasher};
 
 use ahash::RandomState;
+use hashbrown::HashTable;
+use hashbrown::hash_table::Entry;
 
-use crate::parse::MetricType;
+use crate::parse::{MetricType, unescape_bytes_into};
 
 use super::columns::{HistogramDpTable, MetricTable, SummaryDpTable, f64_to_u64_count};
 use super::intern::{StringInterner, is_placeholder_hasher};
@@ -28,6 +30,7 @@ use super::schema::{
     OTAP_METRIC_TYPE_EXP_HISTOGRAM, OTAP_METRIC_TYPE_GAUGE, OTAP_METRIC_TYPE_HISTOGRAM,
     OTAP_METRIC_TYPE_SUM, OTAP_METRIC_TYPE_SUMMARY, has_aggregation_temporality,
 };
+use super::series_index::is_same_point;
 use super::staleness::{DATA_POINT_FLAG_NO_RECORDED_VALUE, DpKind, StalenessTracker};
 
 /// Role of a series line within the active [`CurrentFamily`].
@@ -40,6 +43,74 @@ pub(super) enum SeriesRole {
     SummaryQuantile,
     SummarySum,
     SummaryCount,
+}
+
+impl SeriesRole {
+    /// The label that holds the bound of the line, which is not a label of the data point.
+    pub(super) fn bound_label(self) -> Option<&'static [u8]> {
+        match self {
+            Self::HistogramBucket => Some(b"le"),
+            Self::SummaryQuantile => Some(b"quantile"),
+            _ => None,
+        }
+    }
+}
+
+/// The part of a data point that a line of an assembled family holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum PointPart {
+    /// Every part, like an OpenMetrics 2.0 composite value.
+    Whole,
+    /// A bucket or quantile, or `None` when its bound is not usable and the line adds no value.
+    Bound(Option<f64>),
+    Sum,
+    Count,
+}
+
+impl PointPart {
+    /// The part that a line of `role` holds, with the value of its `le` or `quantile` label.
+    pub(super) fn of_line(role: SeriesRole, bound: Option<f64>) -> Self {
+        match role {
+            SeriesRole::HistogramBucket => {
+                Self::Bound(bound.filter(|bound| bound.is_finite() || *bound == f64::INFINITY))
+            }
+            SeriesRole::SummaryQuantile => Self::Bound(bound.filter(|bound| bound.is_finite())),
+            SeriesRole::HistogramSum | SeriesRole::SummarySum => Self::Sum,
+            SeriesRole::HistogramCount | SeriesRole::SummaryCount => Self::Count,
+            SeriesRole::Scalar => unreachable!("scalar series are not assembled"),
+        }
+    }
+
+    /// `None` for a bound that is not usable, which repeats nothing.
+    fn key(self) -> Option<GroupKey> {
+        match self {
+            Self::Whole => Some(GroupKey::Whole),
+            Self::Bound(bound) => bound.map(|bound| GroupKey::Bound(bound_bits(bound))),
+            Self::Sum => Some(GroupKey::Sum),
+            Self::Count => Some(GroupKey::Count),
+        }
+    }
+}
+
+/// What the latest group of a series is looked up by: its timestamp, or a part that it has.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum GroupKey {
+    Timestamp(Option<i64>),
+    Whole,
+    Bound(u64),
+    Sum,
+    Count,
+}
+
+/// What a line does to the staged points of its series.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Claim {
+    /// It repeats a part, or holds no value and has no point to join.
+    Drop,
+    /// It adds a part to this group.
+    Join(usize),
+    /// It starts a new group.
+    NewPoint,
 }
 
 /// Active contiguous metric-family cursor.
@@ -68,6 +139,15 @@ pub(super) struct CurrentFamily {
     /// metadata.
     pub(super) exp_batch_id: Option<u16>,
     pub(super) tracker_family_idx: Option<u32>,
+    /// ID of the family's name in `ArrowDecoder::series_names` for the current batch.
+    name_id: Option<u32>,
+    /// Whether the current batch had series of that name before this family. If not, a point of
+    /// the family can't repeat one of the batch.
+    name_was_in_batch: bool,
+    /// Raw name and ID of the last series whose name is not the family's, such as `foo_total` in
+    /// the family `foo`.
+    suffixed_raw_name: Vec<u8>,
+    suffixed_name_id: Option<u32>,
 }
 
 impl CurrentFamily {
@@ -93,13 +173,21 @@ impl CurrentFamily {
         self.saw_total_suffix = false;
         self.help.clear();
         self.unit.clear();
+        self.reset_batch_ids();
+        self.tracker_family_idx = None;
+    }
+
+    /// Forgets the rows and names of the batch that was just finished.
+    pub(super) fn reset_batch_ids(&mut self) {
         self.batch_id = None;
         self.exp_batch_id = None;
-        self.tracker_family_idx = None;
+        self.name_id = None;
+        self.suffixed_name_id = None;
     }
 
     pub(super) fn retained_memory_bytes(&self) -> usize {
         self.raw_name.capacity()
+            + self.suffixed_raw_name.capacity()
             + self.unescaped_name.capacity()
             + self.help.capacity()
             + self.unit.capacity()
@@ -124,9 +212,69 @@ impl CurrentFamily {
         self.saw_total_suffix = unescaped.len() > 6 && unescaped.ends_with(b"_total");
         self.help.clear();
         self.unit.clear();
-        self.batch_id = None;
-        self.exp_batch_id = None;
+        self.reset_batch_ids();
         self.tracker_family_idx = None;
+    }
+
+    /// Returns the ID of the family's name, for the series that have no other name.
+    #[inline]
+    pub(super) fn name_id(&mut self, names: &mut StringInterner) -> Result<u32, DecodeError> {
+        if let Some(id) = self.name_id {
+            return Ok(id);
+        }
+        let known_names = names.len();
+        let id = intern_series_name(names, &self.unescaped_name)?;
+        self.name_id = Some(id);
+        self.name_was_in_batch = names.len() == known_names;
+        Ok(id)
+    }
+
+    /// Returns whether a classic histogram or summary point of the family repeats the latest row
+    /// of its series. Rows are only written when the family ends, so that is a row of an earlier
+    /// block of the family.
+    pub(super) fn repeats_earlier_block(
+        &mut self,
+        names: &mut StringInterner,
+        sum_dp: &SummaryDpTable,
+        hist_dp: &HistogramDpTable,
+        attrs: &[(u32, u32)],
+        ts_ns: Option<i64>,
+        default_ts_ns: Option<i64>,
+    ) -> Result<bool, DecodeError> {
+        let name_id = self.name_id(names)?;
+        if !self.name_was_in_batch {
+            return Ok(false);
+        }
+        let (rows, row_attrs) = if self.metric_type == MetricType::Summary {
+            (&sum_dp.base, &sum_dp.attrs)
+        } else {
+            (&hist_dp.base, &hist_dp.attrs)
+        };
+        Ok(rows.is_repeat(row_attrs, name_id, attrs, ts_ns, default_ts_ns))
+    }
+
+    /// Returns the ID of the name of a scalar series in this family. Go tells series apart by
+    /// this name, not by the family's.
+    #[inline]
+    pub(super) fn series_name_id(
+        &mut self,
+        raw_name: &[u8],
+        names: &mut StringInterner,
+        unescape_buf: &mut Vec<u8>,
+    ) -> Result<u32, DecodeError> {
+        if raw_name == self.raw_name {
+            return self.name_id(names);
+        }
+        if let Some(id) = self.suffixed_name_id
+            && raw_name == self.suffixed_raw_name
+        {
+            return Ok(id);
+        }
+        let id = intern_series_name(names, unescape_bytes_into(raw_name, true, unescape_buf))?;
+        self.suffixed_raw_name.clear();
+        self.suffixed_raw_name.extend_from_slice(raw_name);
+        self.suffixed_name_id = Some(id);
+        Ok(id)
     }
 
     #[inline]
@@ -261,6 +409,15 @@ impl CurrentFamily {
     }
 }
 
+fn intern_series_name(names: &mut StringInterner, name: &[u8]) -> Result<u32, DecodeError> {
+    names
+        .intern(name)
+        .ok_or_else(|| DecodeError::CapacityOverflow {
+            table: "series names",
+            count: names.len(),
+        })
+}
+
 /// Appends a `UnivariateMetrics` row and its `MetricAttrs` (`prometheus.type`) entry to `metrics`
 /// for the given family metadata and translation options, returning its `u16` metric ID.
 ///
@@ -376,6 +533,16 @@ pub(super) fn emit_family_row(
 /// [`FamilyAssembly`].
 const NONE_IDX: u32 = u32::MAX;
 
+/// Adding zero makes `-0.0` and `0.0` the same bound.
+fn bound_bits(bound: f64) -> u64 {
+    (bound + 0.0).to_bits()
+}
+
+/// Key of a bound in [`FamilyAssembly::indexed_bounds`].
+fn bound_key(group_idx: usize, bound: f64) -> (u32, u64) {
+    (group_idx as u32, bound_bits(bound))
+}
+
 #[inline]
 pub(super) fn hash_attrs(hasher: &RandomState, attrs: &[(u32, u32)]) -> u64 {
     debug_assert!(
@@ -414,6 +581,10 @@ pub(super) struct PendingDpGroup {
     pub(super) count: Option<u64>,
     pub(super) sum: Option<f64>,
     pub(super) is_stale: bool,
+    /// Whether the bounds of this group are in [`FamilyAssembly::indexed_bounds`].
+    bounds_indexed: bool,
+    /// Whether the series has more groups. Only set on its first one.
+    has_more_points: bool,
     pub(super) point_head: u32,
     pub(super) point_tail: u32,
     pub(super) exemplar_head: u32,
@@ -421,16 +592,18 @@ pub(super) struct PendingDpGroup {
 }
 
 impl PendingDpGroup {
-    fn new(attr_start: u32, attr_len: u32) -> Self {
+    fn new(attr_start: u32, attr_len: u32, ts_ns: Option<i64>) -> Self {
         Self {
             attr_start,
             attr_len,
             start_ts_ns: None,
             start_ts_checked: false,
-            ts_ns: None,
+            ts_ns,
             count: None,
             sum: None,
             is_stale: false,
+            bounds_indexed: false,
+            has_more_points: false,
             point_head: NONE_IDX,
             point_tail: NONE_IDX,
             exemplar_head: NONE_IDX,
@@ -471,7 +644,13 @@ pub(super) struct FamilyAssembly {
     pub(super) exemplars: Vec<PendingExemplar>,
     pub(super) exemplar_attrs: Vec<(u32, u32)>,
     pub(super) group_points: Vec<(f64, f64)>,
-    pub(super) last_group_idx: Option<usize>,
+    pub(super) last_series: Option<usize>,
+    /// `(group, bound bits)` of the groups whose bounds did not arrive in increasing order.
+    /// Other groups only compare a new bound with their last one.
+    indexed_bounds: HashTable<(u32, u64)>,
+    /// The latest group for each `(first group of the series, key)`. Only holds series with more
+    /// than one group.
+    latest_groups: HashTable<((u32, GroupKey), u32)>,
     series_count: usize,
     hasher: RandomState,
 }
@@ -488,7 +667,9 @@ impl FamilyAssembly {
         self.exemplars.clear();
         self.exemplar_attrs.clear();
         self.group_points.clear();
-        self.last_group_idx = None;
+        self.indexed_bounds.clear();
+        self.latest_groups.clear();
+        self.last_series = None;
         self.series_count = 0;
     }
 
@@ -500,6 +681,8 @@ impl FamilyAssembly {
             + self.exemplars.capacity() * size_of::<PendingExemplar>()
             + self.exemplar_attrs.capacity() * size_of::<(u32, u32)>()
             + self.group_points.capacity() * size_of::<(f64, f64)>()
+            + self.indexed_bounds.allocation_size()
+            + self.latest_groups.allocation_size()
     }
 
     #[inline]
@@ -507,59 +690,136 @@ impl FamilyAssembly {
         self.groups.is_empty()
     }
 
-    pub(super) fn staged_group(&mut self, attrs: &[(u32, u32)]) -> Option<usize> {
-        if self.groups.is_empty() {
-            return None;
-        }
-        self.lookup_group(attrs).ok()
-    }
-
-    #[inline]
-    pub(super) fn find_or_create_group(&mut self, attrs: &[(u32, u32)]) -> usize {
-        match self.lookup_group(attrs) {
-            Ok(idx) => idx,
-            Err((hash, slot)) => self.insert_group(attrs, hash, slot),
-        }
-    }
-
-    /// Returns the group a whole point of the series `attrs` goes into, or `None` when the line
-    /// repeats the series' latest point and must be dropped.
-    ///
-    /// Go's scrape loop drops a line without a timestamp when it already saw the series in this
-    /// scrape, at any timestamp ([scrape_append_v2.go#L250-L251]), and its TSDB keeps the first
-    /// sample at a timestamp. A new timestamp starts a new group, which later lines of the series
-    /// find first.
-    ///
-    /// [scrape_append_v2.go#L250-L251]: https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/scrape_append_v2.go#L250-L251
-    pub(super) fn claim_point(
+    /// Whether a line with `part` of the series `attrs` starts a data point, when it does not
+    /// repeat an earlier block of the family.
+    pub(super) fn starts_point(
         &mut self,
         attrs: &[(u32, u32)],
-        ts_ns: Option<i64>,
-        default_ts_ns: Option<i64>,
-    ) -> Option<usize> {
-        match self.lookup_group(attrs) {
-            Err((hash, slot)) => Some(self.insert_group(attrs, hash, slot)),
-            Ok(idx) if self.repeats_point(idx, ts_ns, default_ts_ns) => None,
-            Ok(idx) => Some(self.start_next_point(attrs, idx)),
-        }
-    }
-
-    pub(super) fn repeats_point(
-        &self,
-        idx: usize,
+        part: PointPart,
         ts_ns: Option<i64>,
         default_ts_ns: Option<i64>,
     ) -> bool {
-        ts_ns.is_none() || self.groups[idx].ts_ns.or(default_ts_ns) == ts_ns
+        self.groups.is_empty()
+            || self.lookup_series(attrs).map_or(true, |series| {
+                self.compare_line(series, part, ts_ns, default_ts_ns) == Claim::NewPoint
+            })
     }
 
-    /// `Err` holds the hash and the vacant slot for a new group.
-    fn lookup_group(&mut self, attrs: &[(u32, u32)]) -> Result<usize, (u64, usize)> {
-        if let Some(last_idx) = self.last_group_idx
-            && last_idx < self.groups.len()
-            && self.group_attrs_of(last_idx) == attrs
+    /// Returns the group that takes `part` of the series `attrs`, or `None` when the line is
+    /// dropped. `repeats_earlier_block` tells whether a new point repeats one of the batch.
+    ///
+    /// A group is the point of a series at one timestamp. Go stores each part as a series of its
+    /// own, so a part is only compared with the latest group that has it, see [`is_same_point`].
+    /// Lines of different timestamps can take turns.
+    pub(super) fn claim_point(
+        &mut self,
+        attrs: &[(u32, u32)],
+        part: PointPart,
+        ts_ns: Option<i64>,
+        default_ts_ns: Option<i64>,
+        repeats_earlier_block: impl FnOnce() -> Result<bool, DecodeError>,
+    ) -> Result<Option<usize>, DecodeError> {
+        let (series, group_idx) = match self.lookup_series(attrs) {
+            Ok(series) => match self.compare_line(series, part, ts_ns, default_ts_ns) {
+                Claim::Drop => return Ok(None),
+                Claim::Join(group_idx) => (series, group_idx),
+                Claim::NewPoint if repeats_earlier_block()? => return Ok(None),
+                Claim::NewPoint => {
+                    let group_idx = self.start_next_point(series, ts_ns, default_ts_ns);
+                    (series, group_idx)
+                }
+            },
+            Err(_) if repeats_earlier_block()? => return Ok(None),
+            Err((hash, slot)) => return Ok(Some(self.insert_series(attrs, ts_ns, hash, slot))),
+        };
+        if self.groups[series].has_more_points
+            && let Some(key) = part.key()
         {
-            return Ok(last_idx);
+            self.set_latest_group(series, key, group_idx);
+        }
+        Ok(Some(group_idx))
+    }
+
+    fn compare_line(
+        &mut self,
+        series: usize,
+        part: PointPart,
+        ts_ns: Option<i64>,
+        default_ts_ns: Option<i64>,
+    ) -> Claim {
+        let point_ts_ns = ts_ns.or(default_ts_ns);
+        let (with_part, at_ts) = if self.groups[series].has_more_points {
+            (
+                part.key().and_then(|key| self.latest_group(series, key)),
+                self.latest_group(series, GroupKey::Timestamp(point_ts_ns)),
+            )
+        } else {
+            let at_ts = self.groups[series].ts_ns.or(default_ts_ns) == point_ts_ns;
+            (
+                self.has_part(series, part).then_some(series),
+                at_ts.then_some(series),
+            )
+        };
+        if let Some(idx) = with_part
+            && is_same_point(ts_ns, self.groups[idx].ts_ns, default_ts_ns)
+        {
+            return Claim::Drop;
+        }
+        match at_ts {
+            // A point that has the part is an older one, as in T1, T2, T1.
+            Some(idx) if with_part.is_none() || !self.has_part(idx, part) => Claim::Join(idx),
+            _ if part.key().is_none() => Claim::Drop,
+            _ => Claim::NewPoint,
+        }
+    }
+
+    fn has_part(&mut self, idx: usize, part: PointPart) -> bool {
+        match part {
+            PointPart::Whole => true,
+            PointPart::Bound(bound) => bound.is_some_and(|bound| self.has_bound(idx, bound)),
+            PointPart::Sum => self.groups[idx].sum.is_some(),
+            PointPart::Count => self.groups[idx].count.is_some(),
+        }
+    }
+
+    /// Exporters write bounds in increasing order, so comparing with the last bound is enough
+    /// until a group gets one out of order. From then on its bounds are indexed, so many bounds
+    /// in any order take linear time.
+    fn has_bound(&mut self, idx: usize, bound: f64) -> bool {
+        let group = self.groups[idx];
+        if !group.bounds_indexed {
+            if group.point_tail == NONE_IDX || bound > self.points[group.point_tail as usize].bound
+            {
+                return false;
+            }
+            self.groups[idx].bounds_indexed = true;
+            let mut cur = group.point_head;
+            while cur != NONE_IDX {
+                let point = self.points[cur as usize];
+                self.index_bound(idx, point.bound);
+                cur = point.next;
+            }
+        }
+        let key = bound_key(idx, bound);
+        self.indexed_bounds
+            .find(self.hasher.hash_one(key), |k| *k == key)
+            .is_some()
+    }
+
+    fn index_bound(&mut self, idx: usize, bound: f64) {
+        let key = bound_key(idx, bound);
+        let hasher = &self.hasher;
+        self.indexed_bounds
+            .insert_unique(hasher.hash_one(key), key, |k| hasher.hash_one(k));
+    }
+
+    /// Returns the first group of a series. `Err` holds the hash and the vacant slot for a new one.
+    fn lookup_series(&mut self, attrs: &[(u32, u32)]) -> Result<usize, (u64, usize)> {
+        if let Some(series) = self.last_series
+            && series < self.groups.len()
+            && self.group_attrs_of(series) == attrs
+        {
+            return Ok(series);
         }
 
         if self.group_buckets.is_empty() {
@@ -576,7 +836,7 @@ impl FamilyAssembly {
             }
             let idx = bucket.group_idx as usize;
             if bucket.hash == hash && self.group_attrs_of(idx) == attrs {
-                self.last_group_idx = Some(idx);
+                self.last_series = Some(idx);
                 return Ok(idx);
             }
             slot = (slot + 1) & mask;
@@ -589,12 +849,19 @@ impl FamilyAssembly {
         &self.group_attrs[start..start + g.attr_len as usize]
     }
 
-    fn insert_group(&mut self, attrs: &[(u32, u32)], hash: u64, slot: usize) -> usize {
+    fn insert_series(
+        &mut self,
+        attrs: &[(u32, u32)],
+        ts_ns: Option<i64>,
+        hash: u64,
+        slot: usize,
+    ) -> usize {
         let attr_start = self.group_attrs.len() as u32;
         let attr_len = attrs.len() as u32;
         self.group_attrs.extend_from_slice(attrs);
         let idx = self.groups.len();
-        self.groups.push(PendingDpGroup::new(attr_start, attr_len));
+        self.groups
+            .push(PendingDpGroup::new(attr_start, attr_len, ts_ns));
         self.group_buckets[slot] = GroupBucket {
             hash,
             group_idx: idx as u32,
@@ -603,28 +870,70 @@ impl FamilyAssembly {
         if self.series_count * 10 >= self.group_buckets.len() * 7 {
             self.rehash_groups();
         }
-        self.last_group_idx = Some(idx);
+        self.last_series = Some(idx);
         idx
     }
 
-    /// The new group takes over the table slot of `prev`, so the table grows per series, not per
-    /// point.
-    fn start_next_point(&mut self, attrs: &[(u32, u32)], prev: usize) -> usize {
-        let idx = self.groups.len();
-        let PendingDpGroup {
-            attr_start,
-            attr_len,
-            ..
-        } = self.groups[prev];
-        self.groups.push(PendingDpGroup::new(attr_start, attr_len));
-        let mask = self.group_buckets.len() - 1;
-        let mut slot = (hash_attrs(&self.hasher, attrs) as usize) & mask;
-        while self.group_buckets[slot].group_idx as usize != prev {
-            slot = (slot + 1) & mask;
+    /// Starts another point of `series`, which shares the attributes of its first one.
+    fn start_next_point(
+        &mut self,
+        series: usize,
+        ts_ns: Option<i64>,
+        default_ts_ns: Option<i64>,
+    ) -> usize {
+        let first = self.groups[series];
+        if !first.has_more_points {
+            self.groups[series].has_more_points = true;
+            self.index_group(series, series, default_ts_ns);
         }
-        self.group_buckets[slot].group_idx = idx as u32;
-        self.last_group_idx = Some(idx);
+        let idx = self.groups.len();
+        self.groups
+            .push(PendingDpGroup::new(first.attr_start, first.attr_len, ts_ns));
+        self.index_group(series, idx, default_ts_ns);
         idx
+    }
+
+    fn index_group(&mut self, series: usize, group_idx: usize, default_ts_ns: Option<i64>) {
+        let group = self.groups[group_idx];
+        let timestamp = GroupKey::Timestamp(group.ts_ns.or(default_ts_ns));
+        self.set_latest_group(series, timestamp, group_idx);
+        self.set_latest_group(series, GroupKey::Whole, group_idx);
+        if group.sum.is_some() {
+            self.set_latest_group(series, GroupKey::Sum, group_idx);
+        }
+        if group.count.is_some() {
+            self.set_latest_group(series, GroupKey::Count, group_idx);
+        }
+        let mut cur = group.point_head;
+        while cur != NONE_IDX {
+            let point = self.points[cur as usize];
+            let bound = GroupKey::Bound(bound_bits(point.bound));
+            self.set_latest_group(series, bound, group_idx);
+            cur = point.next;
+        }
+    }
+
+    fn latest_group(&self, series: usize, key: GroupKey) -> Option<usize> {
+        let key = (series as u32, key);
+        self.latest_groups
+            .find(self.hasher.hash_one(key), |(k, _)| *k == key)
+            .map(|&(_, group_idx)| group_idx as usize)
+    }
+
+    fn set_latest_group(&mut self, series: usize, key: GroupKey, group_idx: usize) {
+        let (key, group_idx) = ((series as u32, key), group_idx as u32);
+        let hasher = &self.hasher;
+        let entry = self.latest_groups.entry(
+            hasher.hash_one(key),
+            |(k, _)| *k == key,
+            |(k, _)| hasher.hash_one(k),
+        );
+        match entry {
+            Entry::Occupied(mut latest) => latest.get_mut().1 = group_idx,
+            Entry::Vacant(vacant) => {
+                vacant.insert((key, group_idx));
+            }
+        }
     }
 
     #[cold]
@@ -660,6 +969,9 @@ impl FamilyAssembly {
             self.points[group.point_tail as usize].next = pt_idx;
         }
         group.point_tail = pt_idx;
+        if group.bounds_indexed {
+            self.index_bound(group_idx, bound);
+        }
     }
 
     #[inline]
@@ -712,6 +1024,8 @@ impl FamilyAssembly {
         }
     }
 
+    /// Writes the staged groups to the data point tables. `series_names` interns the family's
+    /// name, so later blocks of the family find the rows.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn flush(
         &mut self,
@@ -719,6 +1033,7 @@ impl FamilyAssembly {
         metrics: &mut MetricTable,
         sum_dp: &mut SummaryDpTable,
         hist_dp: &mut HistogramDpTable,
+        series_names: &mut StringInterner,
         key_interner: &StringInterner,
         val_interner: &StringInterner,
         mut tracker: Option<&mut StalenessTracker>,
@@ -729,7 +1044,7 @@ impl FamilyAssembly {
             return Ok(());
         }
 
-        let parent_id = current_family.emit_into_batch(metrics, opts)?;
+        let name_id = current_family.name_id(series_names)?;
         let num_groups = self.groups.len();
 
         match current_family.metric_type {
@@ -748,6 +1063,12 @@ impl FamilyAssembly {
 
                     let attr_start = group.attr_start as usize;
                     let attr_end = attr_start + group.attr_len as usize;
+                    sum_dp.base.claim_new_point(
+                        &sum_dp.attrs,
+                        name_id,
+                        &self.group_attrs[attr_start..attr_end],
+                    );
+                    let parent_id = current_family.emit_into_batch(metrics, opts)?;
                     sum_dp
                         .attrs
                         .extend_for_parent(dp_id, &self.group_attrs[attr_start..attr_end]);
@@ -816,6 +1137,12 @@ impl FamilyAssembly {
 
                     let attr_start = group.attr_start as usize;
                     let attr_end = attr_start + group.attr_len as usize;
+                    hist_dp.base.claim_new_point(
+                        &hist_dp.attrs,
+                        name_id,
+                        &self.group_attrs[attr_start..attr_end],
+                    );
+                    let parent_id = current_family.emit_into_batch(metrics, opts)?;
                     hist_dp
                         .attrs
                         .extend_for_parent(dp_id, &self.group_attrs[attr_start..attr_end]);
@@ -929,10 +1256,38 @@ mod tests {
     const T1: Option<i64> = Some(1_000);
     const T2: Option<i64> = Some(2_000);
 
+    fn claim_part(
+        asm: &mut FamilyAssembly,
+        attrs: &[(u32, u32)],
+        part: PointPart,
+        ts_ns: Option<i64>,
+        default_ts_ns: Option<i64>,
+    ) -> Option<usize> {
+        asm.claim_point(attrs, part, ts_ns, default_ts_ns, || Ok(false))
+            .unwrap()
+    }
+
     fn claim(asm: &mut FamilyAssembly, attrs: &[(u32, u32)], ts_ns: Option<i64>) -> Option<usize> {
-        let idx = asm.claim_point(attrs, ts_ns, T1)?;
-        asm.groups[idx].ts_ns = ts_ns;
-        Some(idx)
+        claim_part(asm, attrs, PointPart::Whole, ts_ns, T1)
+    }
+
+    fn has_series(asm: &mut FamilyAssembly, attrs: &[(u32, u32)]) -> bool {
+        !asm.starts_point(attrs, PointPart::Whole, None, None)
+    }
+
+    #[test]
+    fn retained_memory_counts_every_buffer() {
+        let mut family = CurrentFamily::with_capacity(64, 128);
+        family.suffixed_raw_name = Vec::with_capacity(256);
+        let buffers = [
+            family.raw_name.capacity(),
+            family.unescaped_name.capacity(),
+            family.suffixed_raw_name.capacity(),
+            family.help.capacity(),
+            family.unit.capacity(),
+        ];
+        assert!(buffers.iter().all(|&capacity| capacity > 0));
+        assert_eq!(family.retained_memory_bytes(), buffers.iter().sum());
     }
 
     #[test]
@@ -950,14 +1305,89 @@ mod tests {
         // lines are compared with it.
         assert_eq!(claim(&mut asm, &a, T2), Some(2));
         assert_eq!(asm.group_attrs.len(), 2);
-        assert_eq!(asm.staged_group(&a), Some(2));
         assert_eq!(claim(&mut asm, &b, T2), Some(3));
         assert_eq!(claim(&mut asm, &a, T2), None);
-        assert_eq!(asm.staged_group(&b), Some(3));
         // A line without a timestamp repeats any point of the series, like in Go, even when the
         // point is not at the default timestamp.
         assert_eq!(claim(&mut asm, &a, None), None);
         assert_eq!(asm.groups.len(), 4);
+    }
+
+    #[test]
+    fn claim_point_compares_each_part_with_its_latest_point() {
+        use PointPart::{Count, Sum};
+        let bound = |bound| PointPart::Bound(Some(bound));
+        let mut asm = FamilyAssembly::default();
+        let mut claim = |part, ts_ns| {
+            let attrs = [(0, 0)];
+            let starts_point = asm.starts_point(&attrs, part, ts_ns, None);
+            let claimed = claim_part(&mut asm, &attrs, part, ts_ns, None);
+            let is_new = claimed.is_some_and(|idx| {
+                asm.groups[idx].point_head == NONE_IDX
+                    && asm.groups[idx].sum.is_none()
+                    && asm.groups[idx].count.is_none()
+            });
+            assert_eq!(starts_point, is_new, "{part:?} {ts_ns:?}");
+            if let Some(idx) = claimed {
+                match part {
+                    PointPart::Bound(Some(bound)) => asm.push_point(idx, bound, 1.0),
+                    PointPart::Bound(None) => {}
+                    Sum => asm.groups[idx].sum = Some(1.0),
+                    _ => asm.groups[idx].count = Some(1),
+                }
+            }
+            claimed
+        };
+        assert_eq!(claim(bound(0.0), T1), Some(0));
+        assert_eq!(claim(Count, T1), Some(0));
+        // Lines of two timestamps take turns.
+        assert_eq!(claim(Count, T2), Some(1));
+        // A line without a value joins a point, but doesn't start one.
+        assert_eq!(claim(PointPart::Bound(None), T1), Some(0));
+        assert_eq!(claim(PointPart::Bound(None), None), None);
+        assert_eq!(claim(Sum, T1), Some(0));
+        assert_eq!(claim(Sum, T2), Some(1));
+        assert_eq!(claim(Sum, T2), None);
+        // Without a timestamp, a part that any point has is a repeat, and a new part is not at T1
+        // or T2.
+        assert_eq!(claim(bound(-0.0), None), None);
+        assert_eq!(claim(Count, None), None);
+        assert_eq!(claim(bound(5.0), None), Some(2));
+        assert_eq!(claim(bound(5.0), None), None);
+        // T1 has a count, but T2 had it last.
+        assert_eq!(claim(Count, T1), Some(3));
+        assert_eq!(claim(Count, T1), None);
+        assert_eq!(claim(bound(5.0), T1), Some(3));
+    }
+
+    #[test]
+    fn indexes_are_cleared_and_counted() {
+        let mut asm = FamilyAssembly::default();
+        let a = [(0, 0)];
+        for ts_ns in 0..1000 {
+            // Descending bounds are indexed.
+            let bound = (1000 - ts_ns) as f64;
+            for bound in [bound, bound - 0.5] {
+                let part = PointPart::Bound(Some(bound));
+                let idx = claim_part(&mut asm, &a, part, Some(ts_ns), None).unwrap();
+                asm.push_point(idx, bound, 1.0);
+            }
+        }
+        // Later points find their bounds in `latest_groups`, which also has the timestamps and
+        // `GroupKey::Whole`.
+        assert_eq!(asm.indexed_bounds.len(), 2);
+        assert_eq!(asm.latest_groups.len(), 1000 + 2000 + 1);
+
+        let retained = asm.retained_memory_bytes();
+        asm.clear();
+        assert_eq!(asm.retained_memory_bytes(), retained);
+        assert!(asm.indexed_bounds.is_empty());
+        assert!(asm.latest_groups.is_empty());
+
+        let tables = asm.indexed_bounds.allocation_size() + asm.latest_groups.allocation_size();
+        asm.indexed_bounds = HashTable::new();
+        asm.latest_groups = HashTable::new();
+        assert_eq!(asm.retained_memory_bytes(), retained - tables);
     }
 
     #[test]
@@ -982,7 +1412,8 @@ mod tests {
         // points need 256 slots, not 512.
         assert_eq!(asm.group_buckets.len(), 256);
         for (attrs, idx) in series.iter().zip(next) {
-            assert_eq!(asm.staged_group(attrs), Some(idx));
+            assert_eq!(asm.groups[idx].ts_ns, T2);
+            assert_eq!(asm.group_attrs_of(idx), attrs);
             assert_eq!(claim(&mut asm, attrs, T2), None);
         }
     }
@@ -1021,7 +1452,7 @@ mod tests {
         );
 
         let mut assembly = FamilyAssembly::default();
-        assert!(assembly.staged_group(&[(u32::MAX, u32::MAX)]).is_none());
+        assert!(!has_series(&mut assembly, &[(u32::MAX, u32::MAX)]));
         let mut initial_slots = HashSet::with_capacity(4096);
         let mut expected_fx = None;
         for i in 0..4096_u32 {
@@ -1038,10 +1469,10 @@ mod tests {
 
             let h = hash_attrs(&assembly.hasher, &attrs);
             initial_slots.insert((h as usize) & 8191);
-            assert_eq!(assembly.find_or_create_group(&attrs), i as usize);
-            assert!(assembly.staged_group(&attrs).is_some());
+            assert_eq!(claim(&mut assembly, &attrs, None), Some(i as usize));
+            assert!(has_series(&mut assembly, &attrs));
         }
-        assert!(assembly.staged_group(&[(u32::MAX, u32::MAX)]).is_none());
+        assert!(!has_series(&mut assembly, &[(u32::MAX, u32::MAX)]));
         assert!(
             initial_slots.len() > 3000,
             "expected crafted FxHash attr collisions to spread across >3000 slots, got {}",

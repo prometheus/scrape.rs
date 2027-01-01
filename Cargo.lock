@@ -1187,6 +1187,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-schema",
  "benchfmt",
+ "hashbrown 0.17.1",
  "prost",
  "prost-build",
  "prost-types",

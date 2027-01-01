@@ -20,7 +20,7 @@ use arrow_array::types::{
 use arrow_array::{Array, RecordBatch};
 use prost::Message;
 
-use super::tests_om2::strings;
+use super::tests_om2::{decode_steps_of, strings};
 use super::*;
 use crate::dto;
 
@@ -461,6 +461,107 @@ fn repeated_family_names_start_new_metric_rows() {
             .values(),
         &[0, 1]
     );
+}
+
+#[test]
+fn repeated_points_are_dropped() {
+    let metric = |name: &str, pairs: &[(&str, &str)], count: u32, timestamp_ms: i64| {
+        let metric = match name {
+            "c" => counter(pairs, f64::from(count), 0),
+            "s" => dto::Metric {
+                label: labels(pairs),
+                summary: Some(dto::Summary {
+                    sample_count: count.into(),
+                    ..dto::Summary::default()
+                }),
+                ..dto::Metric::default()
+            },
+            "h" => classic_histogram(pairs, &[(1.0, count.into())], count.into(), 1.0),
+            _ => histogram_metric(pairs, native(0, vec![span(0, 1)], vec![count.into()])),
+        };
+        dto::Metric {
+            timestamp_ms,
+            ..metric
+        }
+    };
+    let types = [
+        ("c", dto::MetricType::Counter),
+        ("s", dto::MetricType::Summary),
+        ("h", dto::MetricType::Histogram),
+        ("e", dto::MetricType::Histogram),
+    ];
+    let pairs = [("a", "1"), ("b", "2")];
+    let reordered = [("b", "2"), ("a", "1")];
+    let mut families = Vec::new();
+    for (name, metric_type) in types {
+        let metrics = vec![
+            metric(name, &pairs, 1, 1000),
+            metric(name, &reordered, 2, 1000),
+            metric(name, &pairs, 3, 2000),
+        ];
+        families.push(family(name, "", metric_type, metrics));
+    }
+    // The families come back with a repeat that has no timestamp.
+    for (name, metric_type) in types {
+        let metrics = vec![metric(name, &pairs, 4, 0)];
+        families.push(family(name, "", metric_type, metrics));
+    }
+
+    let input = encode(&families);
+    let opts = DecodeOptions::default();
+    let records = decode(&input, &opts).unwrap();
+    let points = records.number_data_points().unwrap();
+    assert_eq!(f64s(points, "double_value"), [1.0, 3.0]);
+    let points = records.summary_data_points().unwrap();
+    assert_eq!(u64s(points, "count"), [1, 3]);
+    let points = records.histogram_data_points().unwrap();
+    assert_eq!(u64s(points, "count"), [1, 3]);
+    // `native` adds a zero bucket with a count of one.
+    let points = records.exp_histogram_data_points().unwrap();
+    assert_eq!(u64s(points, "count"), [2, 4]);
+    let names = strings(records.univariate_metrics().unwrap(), "name");
+    assert_eq!(names, ["c", "s", "h", "e"]);
+    // Two labels for each of the two points that are kept.
+    for attrs in [
+        records.number_dp_attrs(),
+        records.summary_dp_attrs(),
+        records.histogram_dp_attrs(),
+        records.exp_histogram_dp_attrs(),
+    ] {
+        assert_eq!(attrs.unwrap().num_rows(), 4);
+    }
+
+    let mut dec = ArrowDecoder::new();
+    let steps = decode_steps_of(&mut dec, &input, &Format::PROTO_DELIM, &opts, None);
+    assert_eq!(steps, [records]);
+
+    // A chunk is sent as soon as it is full, so only the first repeat of each family finds the
+    // point it repeats.
+    let opts = opts.with_max_data_points_per_batch(2);
+    let chunks = decode_steps_of(&mut dec, &input, &Format::PROTO_DELIM, &opts, None);
+    let points: Vec<_> = chunks.iter().map(|c| c.num_data_points()).collect();
+    assert_eq!(points, [2, 2, 2, 2, 2, 2]);
+}
+
+#[test]
+fn dropped_stale_marker_does_not_end_the_series() {
+    let input = encode(&[family(
+        "g",
+        "",
+        dto::MetricType::Gauge,
+        vec![gauge(&[], 1.0), gauge(&[], STALE_NAN)],
+    )]);
+    let mut tracker = StalenessTracker::new();
+    let records = ArrowDecoder::new()
+        .decode_with_staleness(
+            &input,
+            &Format::PROTO_DELIM,
+            &DecodeOptions::default(),
+            &mut tracker,
+        )
+        .unwrap();
+    assert_eq!(records.num_data_points(), 1);
+    assert_eq!(tracker.active_series_len(), 1);
 }
 
 #[test]
@@ -1136,7 +1237,9 @@ fn chunked_and_budgeted_decoding_matches_single_batch() {
             "a",
             "A.",
             dto::MetricType::Gauge,
-            (0..5).map(|i| gauge(&[], f64::from(i))).collect(),
+            (0..5)
+                .map(|i| gauge(&[("i", &i.to_string())], f64::from(i)))
+                .collect(),
         ),
         family("h", "H.", dto::MetricType::Histogram, metrics),
         family(
@@ -1144,7 +1247,12 @@ fn chunked_and_budgeted_decoding_matches_single_batch() {
             "E.",
             dto::MetricType::Histogram,
             (0..4)
-                .map(|i| histogram_metric(&[], native(i, vec![span(0, 1)], vec![1])))
+                .map(|i| {
+                    histogram_metric(
+                        &[("i", &i.to_string())],
+                        native(i, vec![span(0, 1)], vec![1]),
+                    )
+                })
                 .collect(),
         ),
     ]);

@@ -27,6 +27,7 @@ mod options;
 mod proto;
 mod records;
 mod schema;
+mod series_index;
 mod staleness;
 #[cfg(test)]
 mod tests;
@@ -56,7 +57,7 @@ use self::columns::{
     AttrEncoding, ExpHistogramDpTable, HistogramDpTable, MetricTable, NumberDpTable,
     ScratchBuffers, SummaryDpTable, f64_to_u64_count, ms_to_ns, parse_hex_array,
 };
-use self::family::{CurrentFamily, FamilyAssembly, SeriesRole};
+use self::family::{CurrentFamily, FamilyAssembly, PointPart, SeriesRole};
 use self::intern::StringInterner;
 use self::native::{NativeView, invalid_histogram, push_exponential};
 pub use self::options::{
@@ -82,6 +83,11 @@ static NEXT_SCRAPE_ID: AtomicU64 = AtomicU64::new(1);
 #[inline]
 fn next_scrape_id() -> u64 {
     NEXT_SCRAPE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn parse_bound(raw_val: &[u8], unescape_buf: &mut Vec<u8>) -> Option<f64> {
+    let val = unescape_bytes_into(raw_val, true, unescape_buf);
+    std::str::from_utf8(val).ok().and_then(parse_go_float)
 }
 
 type SpanAndTraceId = (Option<[u8; 8]>, Option<[u8; 16]>);
@@ -434,6 +440,8 @@ pub struct ArrowDecoder {
     metrics: MetricTable,
     key_interner: StringInterner,
     val_interner: StringInterner,
+    /// Names of the series in the current batch, see [`columns::DpBaseCols::claim_point`].
+    series_names: StringInterner,
     num_dp: NumberDpTable,
     sum_dp: SummaryDpTable,
     hist_dp: HistogramDpTable,
@@ -482,6 +490,7 @@ impl ArrowDecoder {
             metrics: MetricTable::with_capacity(metrics),
             key_interner: StringInterner::with_capacity(64, 1024),
             val_interner: StringInterner::with_capacity(256, 4096),
+            series_names: StringInterner::new(),
             num_dp: NumberDpTable::with_capacity(data_points, attrs),
             sum_dp: SummaryDpTable::default(),
             hist_dp: HistogramDpTable::default(),
@@ -506,6 +515,7 @@ impl ArrowDecoder {
             + self.metrics.retained_memory_bytes()
             + self.key_interner.retained_memory_bytes()
             + self.val_interner.retained_memory_bytes()
+            + self.series_names.retained_memory_bytes()
             + self.num_dp.retained_memory_bytes()
             + self.sum_dp.retained_memory_bytes()
             + self.hist_dp.retained_memory_bytes()
@@ -553,6 +563,9 @@ impl ArrowDecoder {
     /// Single-batch `decode` returns [`DecodeError::CapacityOverflow`] if a scrape contains more
     /// than 65,536 distinct metric families (OTAP's `u16` `UnivariateMetrics.id` limit). Use
     /// [`ArrowDecoder::decode_stream`] for unbounded or chunked scrapes.
+    ///
+    /// A sample that repeats an earlier one of its series is dropped, like in Go. A sample at a
+    /// new timestamp is not a repeat.
     ///
     /// # Errors
     ///
@@ -931,6 +944,9 @@ impl ArrowDecoder {
     /// across the flush and re-emits the family row in the next chunk only if further samples
     /// follow. Dropping [`DecodeStream`] early returns the internal parser scratch buffer to
     /// `self`.
+    ///
+    /// A repeated sample is dropped like in [`ArrowDecoder::decode`], but only while the sample it
+    /// repeats is in the current chunk.
     pub fn decode_stream<'dec, 'input>(
         &'dec mut self,
         input: &'input [u8],
@@ -1174,11 +1190,11 @@ impl ArrowDecoder {
     }
 
     fn reset_batch(&mut self) {
-        self.current_family.batch_id = None;
-        self.current_family.exp_batch_id = None;
+        self.current_family.reset_batch_ids();
         self.metrics.clear();
         self.key_interner.clear();
         self.val_interner.clear();
+        self.series_names.clear();
         self.num_dp.clear();
         self.sum_dp.clear();
         self.hist_dp.clear();
@@ -1282,6 +1298,7 @@ impl ArrowDecoder {
             &mut self.metrics,
             &mut self.sum_dp,
             &mut self.hist_dp,
+            &mut self.series_names,
             &self.key_interner,
             &self.val_interner,
             tr,
@@ -1537,7 +1554,7 @@ impl ArrowDecoder {
                     if CHUNKED {
                         let split_assembled = !self.assembly.is_empty()
                             && self.batch_data_points() >= max_data_points
-                            && self.staged_group_of_series(parser, role).is_none();
+                            && !self.joins_batch_point(parser, Some(role), default_ts_ns)?;
                         let split_scalar = self.assembly.is_empty()
                             && (self.total_data_points() >= max_data_points
                                 || (self.current_family.batch_id.is_none()
@@ -1757,7 +1774,7 @@ impl ArrowDecoder {
         } else {
             None
         };
-        let (_, label_spans, full_input, sample_ts_ms, value) = parser.raw_series_parts();
+        let (raw_name, label_spans, full_input, sample_ts_ms, value) = parser.raw_series_parts();
 
         // Always validate series labels first so duplicate/reserved labels are caught even when a
         // translation policy drops the metric family.
@@ -1776,6 +1793,22 @@ impl ArrowDecoder {
         })?;
 
         self.extract_series_labels_into_temp(label_spans, full_input, None)?;
+        let sample_ts_ns = sample_ts_ms.map(ms_to_ns).transpose()?;
+        let name_id = self.current_family.series_name_id(
+            raw_name,
+            &mut self.series_names,
+            &mut self.unescape_buf,
+        )?;
+        self.current_family.has_samples = true;
+        if !self.num_dp.base.claim_point(
+            &self.num_dp.attrs,
+            name_id,
+            &self.temp_attrs,
+            sample_ts_ns,
+            default_ts_ns,
+        ) {
+            return Ok(());
+        }
         self.num_dp.attrs.extend_for_parent(dp_id, &self.temp_attrs);
 
         let is_stale = is_stale_nan(value);
@@ -1799,10 +1832,7 @@ impl ArrowDecoder {
             .current_family
             .emit_into_batch(&mut self.metrics, opts)?;
         let start_ts_ns = start_ts_ms.and_then(|ms| ms.checked_mul(1_000_000));
-        let resolved_ts_ns = match sample_ts_ms {
-            Some(ms) => Some(ms_to_ns(ms)?),
-            None => default_ts_ns,
-        };
+        let resolved_ts_ns = sample_ts_ns.or(default_ts_ns);
         if !is_stale {
             self.num_dp
                 .base
@@ -1841,22 +1871,17 @@ impl ArrowDecoder {
         role: SeriesRole,
         default_ts_ns: Option<i64>,
     ) -> Result<(), DecodeError> {
-        let special_label = match role {
-            SeriesRole::HistogramBucket => Some(b"le" as &[u8]),
-            SeriesRole::SummaryQuantile => Some(b"quantile" as &[u8]),
-            _ => None,
-        };
         let (sample_ts_ms, value, special_bound) = {
             let (_, label_spans, full_input, sample_ts_ms, value) = parser.raw_series_parts();
             let bound =
-                self.extract_series_labels_into_temp(label_spans, full_input, special_label)?;
+                self.extract_series_labels_into_temp(label_spans, full_input, role.bound_label())?;
             (sample_ts_ms, value, bound)
         };
 
-        let group_idx = self.assembly.find_or_create_group(&self.temp_attrs);
-        let sample_ts_ns = match sample_ts_ms {
-            Some(ms) => Some(ms_to_ns(ms)?),
-            None => None,
+        let part = PointPart::of_line(role, special_bound);
+        let sample_ts_ns = sample_ts_ms.map(ms_to_ns).transpose()?;
+        let Some(group_idx) = self.claim_assembled_point(part, sample_ts_ns, default_ts_ns)? else {
+            return Ok(());
         };
         let om_start_ts_ns = if !self.assembly.groups[group_idx].start_ts_checked {
             self.assembly.groups[group_idx].start_ts_checked = true;
@@ -1872,9 +1897,6 @@ impl ArrowDecoder {
         };
 
         let group = &mut self.assembly.groups[group_idx];
-        if group.ts_ns.is_none() && sample_ts_ns.is_some() {
-            group.ts_ns = sample_ts_ns;
-        }
         if group.start_ts_ns.is_none() && om_start_ts_ns.is_some() {
             group.start_ts_ns = om_start_ts_ns;
         }
@@ -1882,22 +1904,11 @@ impl ArrowDecoder {
             group.is_stale = true;
         }
 
-        match role {
-            SeriesRole::HistogramBucket | SeriesRole::SummaryQuantile => {
-                if let Some(bound) = special_bound
-                    && (bound.is_finite()
-                        || (role == SeriesRole::HistogramBucket && bound == f64::INFINITY))
-                {
-                    self.assembly.push_point(group_idx, bound, value);
-                }
-            }
-            SeriesRole::HistogramSum | SeriesRole::SummarySum => {
-                group.sum = Some(value);
-            }
-            SeriesRole::HistogramCount | SeriesRole::SummaryCount => {
-                group.count = Some(f64_to_u64_count(value));
-            }
-            SeriesRole::Scalar => {}
+        match part {
+            PointPart::Bound(Some(bound)) => self.assembly.push_point(group_idx, bound, value),
+            PointPart::Sum => group.sum = Some(value),
+            PointPart::Count => group.count = Some(f64_to_u64_count(value)),
+            PointPart::Bound(None) | PointPart::Whole => {}
         }
 
         if !self.assembly.groups[group_idx].is_stale
@@ -1946,10 +1957,8 @@ impl ArrowDecoder {
                     || (self.current_family.batch_id.is_none()
                         && self.metrics.len() >= MAX_METRICS_PER_BATCH)
             } else {
-                // A repeated line adds no point, and must stay in the batch that holds the point
-                // it repeats to be dropped.
                 self.batch_data_points() >= max_data_points
-                    && !self.composite_repeats_staged_point(parser, default_ts_ns)
+                    && !self.joins_batch_point(parser, None, default_ts_ns)?
             };
         let start_ts_ns = parser
             .start_timestamp()
@@ -1979,10 +1988,7 @@ impl ArrowDecoder {
                 }
             }
         }
-        let sample_ts_ns = match sample_ts_ms {
-            Some(ms) => Some(ms_to_ns(ms)?),
-            None => None,
-        };
+        let sample_ts_ns = sample_ts_ms.map(ms_to_ns).transpose()?;
 
         let batch = if split {
             self.flush_pending_family::<TRACKED>(tracker, opts, default_ts_ns)?;
@@ -1996,13 +2002,11 @@ impl ArrowDecoder {
 
         // The parser stores Go's normal NaN bits, so a composite value is never a stale marker.
         let Some(group_idx) =
-            self.assembly
-                .claim_point(&self.temp_attrs, sample_ts_ns, default_ts_ns)
+            self.claim_assembled_point(PointPart::Whole, sample_ts_ns, default_ts_ns)?
         else {
             return Ok(batch);
         };
         let group = &mut self.assembly.groups[group_idx];
-        group.ts_ns = sample_ts_ns;
         group.start_ts_ns = start_ts_ns;
         group.count = Some(f64_to_u64_count(count));
         group.sum = Some(sum);
@@ -2085,14 +2089,23 @@ impl ArrowDecoder {
             count: dp_index + 1,
         })?;
         self.extract_series_labels_into_temp(label_spans, full_input, None)?;
+        let sample_ts_ns = sample_ts_ms.map(ms_to_ns).transpose()?;
+        let name_id = self.current_family.name_id(&mut self.series_names)?;
+        self.current_family.has_samples = true;
+        if !self.exp_hist_dp.base.claim_point(
+            &self.exp_hist_dp.attrs,
+            name_id,
+            &self.temp_attrs,
+            sample_ts_ns,
+            default_ts_ns,
+        ) {
+            return Ok(batch);
+        }
         push_exponential(&mut self.exp_hist_dp, &view, &self.current_family)?;
         let parent_id = self
             .current_family
             .emit_exp_histogram_into_batch(&mut self.metrics, opts)?;
-        let ts_ns = match sample_ts_ms {
-            Some(ms) => Some(ms_to_ns(ms)?),
-            None => default_ts_ns,
-        };
+        let ts_ns = sample_ts_ns.or(default_ts_ns);
         self.exp_hist_dp
             .attrs
             .extend_for_parent(dp_id, &self.temp_attrs);
@@ -2128,52 +2141,89 @@ impl ArrowDecoder {
         Ok(batch)
     }
 
-    fn composite_repeats_staged_point(
+    /// Returns the staged group that takes `part` of the series in `temp_attrs`, or `None` when the
+    /// line must be dropped.
+    fn claim_assembled_point(
+        &mut self,
+        part: PointPart,
+        ts_ns: Option<i64>,
+        default_ts_ns: Option<i64>,
+    ) -> Result<Option<usize>, DecodeError> {
+        self.current_family.has_samples = true;
+        self.assembly
+            .claim_point(&self.temp_attrs, part, ts_ns, default_ts_ns, || {
+                self.current_family.repeats_earlier_block(
+                    &mut self.series_names,
+                    &self.sum_dp,
+                    &self.hist_dp,
+                    &self.temp_attrs,
+                    ts_ns,
+                    default_ts_ns,
+                )
+            })
+    }
+
+    /// Whether the current line of an assembled family adds no data point to the batch, because it
+    /// belongs to a staged one. That is also true for a repeated line, which must stay in the
+    /// batch that holds the point it repeats to be dropped. `role` is `None` for a composite line.
+    fn joins_batch_point(
         &mut self,
         parser: &ActiveParser<'_>,
+        role: Option<SeriesRole>,
         default_ts_ns: Option<i64>,
-    ) -> bool {
+    ) -> Result<bool, DecodeError> {
         let ts_ns = parser
             .raw_series_parts()
             .3
             .and_then(|ms| ms.checked_mul(1_000_000));
-        self.staged_group_of_series(parser, SeriesRole::HistogramCount)
-            .is_some_and(|idx| self.assembly.repeats_point(idx, ts_ns, default_ts_ns))
+        let Some(bound) = self.lookup_series_labels_into_temp(parser, role) else {
+            return Ok(false);
+        };
+        let part = role.map_or(PointPart::Whole, |role| PointPart::of_line(role, bound));
+        if !self
+            .assembly
+            .starts_point(&self.temp_attrs, part, ts_ns, default_ts_ns)
+        {
+            return Ok(true);
+        }
+        self.current_family.repeats_earlier_block(
+            &mut self.series_names,
+            &self.sum_dp,
+            &self.hist_dp,
+            &self.temp_attrs,
+            ts_ns,
+            default_ts_ns,
+        )
     }
 
-    /// Returns the data-point group already staged in `self.assembly` for the current assembled
-    /// series line, without interning new keys or values into the active batch.
-    fn staged_group_of_series(
+    /// Like [`Self::extract_series_labels_into_temp`], but without interning new keys or values
+    /// into the active batch. Returns `None` when the batch does not have all of them, so the
+    /// series is new.
+    fn lookup_series_labels_into_temp(
         &mut self,
         parser: &ActiveParser<'_>,
-        role: SeriesRole,
-    ) -> Option<usize> {
-        let special_label = match role {
-            SeriesRole::HistogramBucket => Some(b"le" as &[u8]),
-            SeriesRole::SummaryQuantile => Some(b"quantile" as &[u8]),
-            _ => None,
-        };
+        role: Option<SeriesRole>,
+    ) -> Option<Option<f64>> {
+        let special_label = role.and_then(SeriesRole::bound_label);
         let (_, label_spans, full_input, _, _) = parser.raw_series_parts();
         self.temp_attrs.clear();
 
+        let mut bound = None;
         let mut prev_key_id: Option<u32> = None;
         let mut sorted_by_key_id = true;
 
         for span in label_spans {
             let raw_key = &full_input[span.name_start..span.name_end];
             let raw_val = &full_input[span.val_start..span.val_end];
-
-            if let Some(target_key) = special_label {
-                let key = unescape_bytes_into(raw_key, true, &mut self.unescape_buf);
-                if key == target_key {
-                    continue;
-                }
-            }
             if raw_val.is_empty() {
                 continue;
             }
 
             let key_bytes = unescape_bytes_into(raw_key, true, &mut self.unescape_buf);
+            if special_label == Some(key_bytes) {
+                bound = parse_bound(raw_val, &mut self.unescape_buf);
+                continue;
+            }
             let key_id = self.key_interner.lookup(key_bytes)?;
             let val_bytes = unescape_bytes_into(raw_val, true, &mut self.unescape_buf);
             let val_id = self.val_interner.lookup(val_bytes)?;
@@ -2190,7 +2240,7 @@ impl ArrowDecoder {
         if !sorted_by_key_id {
             self.temp_attrs.sort_unstable_by_key(|&(k, _)| k);
         }
-        self.assembly.staged_group(&self.temp_attrs)
+        Some(bound)
     }
 
     #[inline]
@@ -2226,8 +2276,7 @@ impl ArrowDecoder {
                     }
                     seen_special = true;
                     if !raw_val.is_empty() {
-                        let val = unescape_bytes_into(raw_val, true, &mut self.unescape_buf);
-                        special_val = std::str::from_utf8(val).ok().and_then(parse_go_float);
+                        special_val = parse_bound(raw_val, &mut self.unescape_buf);
                     }
                     continue;
                 }

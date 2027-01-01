@@ -13,7 +13,7 @@
 
 //! Throughput and allocation benchmarks for `prometheus_expfmt::arrow::ArrowDecoder` over the
 //! upstream Prometheus `model/textparse` fixture corpus, plus OpenMetrics 2.0 and delimited
-//! protobuf payloads with classic and native histograms.
+//! protobuf payloads with classic and native histograms, and text payloads with repeated series.
 //!
 //! Recommended CLI invocation:
 //! ```sh
@@ -298,6 +298,36 @@ fn counter_family_payload(series: usize, openmetrics: bool) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// Prometheus text payloads that repeat series: 200 classic histogram families of 10 series, each
+/// written twice in a row, and two gauge families whose 10,000 series take turns, written twice.
+fn repeated_text_cases() -> [(&'static str, Vec<u8>); 2] {
+    let mut histograms = String::new();
+    for family in 0..200 {
+        let name = format!("http_request_duration_seconds_{family}");
+        let _ = writeln!(histograms, "# TYPE {name} histogram");
+        for series in 0..10 {
+            let labels = format!("handler=\"/api/v{series}\",method=\"GET\"");
+            for _ in 0..2 {
+                for (le, count) in [("0.1", 14), ("0.5", 21), ("1", 21), ("5", 28), ("+Inf", 40)] {
+                    let _ = writeln!(histograms, "{name}_bucket{{{labels},le=\"{le}\"}} {count}");
+                }
+                let _ = writeln!(histograms, "{name}_sum{{{labels}}} 1234.5");
+                let _ = writeln!(histograms, "{name}_count{{{labels}}} 40");
+            }
+        }
+    }
+    let mut split = String::new();
+    for _ in 0..2 {
+        for i in 0..10_000 {
+            let _ = writeln!(split, "a{{pod=\"pod-{i}\"}} {i}\nb{{pod=\"pod-{i}\"}} {i}");
+        }
+    }
+    [
+        ("histograms.200mfs.repeated", histograms.into_bytes()),
+        ("gauges.20000s.split.repeated", split.into_bytes()),
+    ]
+}
+
 fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/textparse");
     let nometa = fs::read(root.join("alltypes.237mfs.nometa.prom.txt")).unwrap();
@@ -309,11 +339,15 @@ fn main() {
     let stream_256_opts = opts.with_max_data_points_per_batch(256);
     let budget = DecodeBudget::default();
     // Declared before `suite`, which borrows the payloads.
-    #[cfg_attr(not(feature = "dto"), allow(unused_mut))]
     let mut encoded: Vec<_> = openmetrics2_cases()
         .into_iter()
         .map(|(case, payload)| (case, &Format::OPEN_METRICS_2_0_0, payload))
         .collect();
+    encoded.extend(
+        repeated_text_cases()
+            .into_iter()
+            .map(|(case, payload)| (case, &Format::TEXT, payload)),
+    );
     #[cfg(feature = "dto")]
     encoded.extend(
         protobuf_cases(&root)

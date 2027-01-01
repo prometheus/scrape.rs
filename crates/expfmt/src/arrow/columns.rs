@@ -34,6 +34,7 @@ use super::schema::{
     summary_dp_schema, summary_quantile_item_field, summary_quantile_struct_fields,
     univariate_metrics_schema,
 };
+use super::series_index::{SeriesIndex, is_same_point};
 
 /// Reusable scratch vectors used when materializing Arrow columns without reallocating.
 pub(super) struct ScratchBuffers {
@@ -491,6 +492,12 @@ impl SparseTimestampCol {
     }
 
     #[inline]
+    fn get(&self, row_index: usize) -> Option<i64> {
+        let valid = self.valid.get(row_index).copied().unwrap_or(true);
+        self.values.get(row_index).copied().filter(|_| valid)
+    }
+
+    #[inline]
     pub(super) fn push(&mut self, row_index: usize, val: Option<i64>) {
         match val {
             Some(v) => {
@@ -590,13 +597,14 @@ impl SparseFlagsCol {
 
 /// Shared leading columns (`id`, `parent_id`, `start_time_unix_nano`, `time_unix_nano`) and
 /// optional trailing `flags` column across `NumberDataPoints`, `SummaryDataPoints`, and
-/// `HistogramDataPoints`.
+/// `HistogramDataPoints`, with the index of the series in these rows.
 #[derive(Default)]
 pub(super) struct DpBaseCols {
     pub(super) parent_ids: Vec<u16>,
     pub(super) start_time: SparseTimestampCol,
     pub(super) time: SparseTimestampCol,
     pub(super) flags: SparseFlagsCol,
+    series: SeriesIndex,
 }
 
 impl DpBaseCols {
@@ -606,6 +614,7 @@ impl DpBaseCols {
             start_time: SparseTimestampCol::default(),
             time: SparseTimestampCol::default(),
             flags: SparseFlagsCol::default(),
+            series: SeriesIndex::default(),
         }
     }
 
@@ -614,6 +623,7 @@ impl DpBaseCols {
         self.start_time.clear();
         self.time.clear();
         self.flags.clear();
+        self.series.clear();
     }
 
     pub(super) fn retained_memory_bytes(&self) -> usize {
@@ -621,6 +631,55 @@ impl DpBaseCols {
             + self.start_time.retained_memory_bytes()
             + self.time.retained_memory_bytes()
             + self.flags.retained_memory_bytes()
+            + self.series.retained_memory_bytes()
+    }
+
+    /// Claims the next row for a point of the series `name_id` and `labels`. Returns `false` when
+    /// the point repeats the latest one of the series in this batch and must be dropped. A new
+    /// timestamp is a new point. `attrs` holds the labels of the rows, and `name_id` is the
+    /// series' name in `ArrowDecoder::series_names`.
+    #[inline]
+    pub(super) fn claim_point(
+        &mut self,
+        attrs: &AttrTable,
+        name_id: u32,
+        labels: &[(u32, u32)],
+        ts_ns: Option<i64>,
+        default_ts_ns: Option<i64>,
+    ) -> bool {
+        self.series.claim(
+            name_id,
+            labels,
+            self.parent_ids.len() as u32,
+            |row| attrs.of_parent(row),
+            |row| is_same_point(ts_ns, self.time.get(row as usize), default_ts_ns),
+        )
+    }
+
+    /// Whether a point of the series repeats its latest row, without claiming a row for it.
+    pub(super) fn is_repeat(
+        &self,
+        attrs: &AttrTable,
+        name_id: u32,
+        labels: &[(u32, u32)],
+        ts_ns: Option<i64>,
+        default_ts_ns: Option<i64>,
+    ) -> bool {
+        self.series
+            .latest_row(name_id, labels, |row| attrs.of_parent(row))
+            .is_some_and(|row| is_same_point(ts_ns, self.time.get(row as usize), default_ts_ns))
+    }
+
+    /// Claims the next row for a point that is known not to be a repeat.
+    pub(super) fn claim_new_point(
+        &mut self,
+        attrs: &AttrTable,
+        name_id: u32,
+        labels: &[(u32, u32)],
+    ) {
+        let row = self.parent_ids.len() as u32;
+        let of_row = |row| attrs.of_parent(row);
+        self.series.claim(name_id, labels, row, of_row, |_| false);
     }
 
     #[inline]
@@ -847,6 +906,16 @@ impl AttrTable {
         self.parent_ids
             .extend(std::iter::repeat_n(parent_id, attrs.len()));
         self.pairs.extend_from_slice(attrs);
+    }
+
+    /// Returns the pairs of `parent_id`. Parents are appended in ascending order.
+    fn of_parent(&self, parent_id: u32) -> &[(u32, u32)] {
+        let start = self.parent_ids.partition_point(|&id| id < parent_id);
+        let len = self.parent_ids[start..]
+            .iter()
+            .take_while(|&&id| id == parent_id)
+            .count();
+        &self.pairs[start..start + len]
     }
 
     pub(super) fn build_batch(

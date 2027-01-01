@@ -127,15 +127,23 @@ pub(super) fn decode_steps(
     dec: &mut ArrowDecoder,
     input: &str,
     opts: &DecodeOptions,
+    tracker: Option<&mut StalenessTracker>,
+) -> Vec<OtapMetricRecords> {
+    let format = Format::OPEN_METRICS_2_0_0;
+    decode_steps_of(dec, input.as_bytes(), &format, opts, tracker)
+}
+
+pub(super) fn decode_steps_of(
+    dec: &mut ArrowDecoder,
+    input: &[u8],
+    format: &Format,
+    opts: &DecodeOptions,
     mut tracker: Option<&mut StalenessTracker>,
 ) -> Vec<OtapMetricRecords> {
     let budget = DecodeBudget::default().with_max_entries(1);
-    let mut cursor = dec
-        .start_decode_stream(&Format::OPEN_METRICS_2_0_0, opts)
-        .unwrap();
+    let mut cursor = dec.start_decode_stream(format, opts).unwrap();
     let mut chunks = Vec::new();
     loop {
-        let input = input.as_bytes();
         let step = match tracker.as_deref_mut() {
             Some(tracker) => dec.step_decode_with_staleness(&mut cursor, input, budget, tracker),
             None => dec.step_decode(&mut cursor, input, budget),

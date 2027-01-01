@@ -18,9 +18,9 @@
 //! interned as they are, without unescaping, and a summary becomes one data point from its
 //! `Summary` message instead of being assembled from `_count`, `_sum`, and quantile series.
 //!
-//! Every message starts a new OTAP metric row, even when it repeats the name of the message
-//! before it. Go accepts such split families, so unlike the text loop this one never returns
-//! the duplicate or late metadata errors.
+//! Every message with a data point that is kept starts a new OTAP metric row, even when it
+//! repeats the name of the message before it. Go accepts such split families, so unlike the text
+//! loop this one never returns the duplicate or late metadata errors.
 
 use std::time::Instant;
 
@@ -91,13 +91,10 @@ fn start_timestamp_ns(parser: &ProtobufParser<'_>) -> Option<i64> {
 }
 
 #[inline]
-fn sample_timestamp_ns(
-    metric: &pb::Metric<'_>,
-    default_ts_ns: Option<i64>,
-) -> Result<Option<i64>, DecodeError> {
+fn sample_timestamp_ns(metric: &pb::Metric<'_>) -> Result<Option<i64>, DecodeError> {
     // Go reads a zero timestamp as unset.
     match metric.timestamp_ms {
-        0 => Ok(default_ts_ns),
+        0 => Ok(None),
         ms => ms_to_ns(ms).map(Some),
     }
 }
@@ -280,6 +277,17 @@ impl ArrowDecoder {
             count: dp_index + 1,
         })?;
         self.proto_labels_into_temp(&metric.label)?;
+        let sample_ts_ns = sample_timestamp_ns(metric)?;
+        let name_id = self.current_family.name_id(&mut self.series_names)?;
+        if !self.num_dp.base.claim_point(
+            &self.num_dp.attrs,
+            name_id,
+            &self.temp_attrs,
+            sample_ts_ns,
+            default_ts_ns,
+        ) {
+            return Ok(None);
+        }
         self.num_dp.attrs.extend_for_parent(dp_id, &self.temp_attrs);
 
         let is_stale = is_stale_nan(value);
@@ -305,7 +313,7 @@ impl ArrowDecoder {
         let parent_id = self
             .current_family
             .emit_into_batch(&mut self.metrics, opts)?;
-        let ts_ns = sample_timestamp_ns(metric, default_ts_ns)?;
+        let ts_ns = sample_ts_ns.or(default_ts_ns);
         if is_stale {
             self.num_dp.base.push_with_flags(
                 parent_id,
@@ -336,12 +344,23 @@ impl ArrowDecoder {
             count: dp_index + 1,
         })?;
         self.proto_labels_into_temp(&metric.label)?;
+        let sample_ts_ns = sample_timestamp_ns(metric)?;
+        let name_id = self.current_family.name_id(&mut self.series_names)?;
+        if !self.sum_dp.base.claim_point(
+            &self.sum_dp.attrs,
+            name_id,
+            &self.temp_attrs,
+            sample_ts_ns,
+            default_ts_ns,
+        ) {
+            return Ok(None);
+        }
         self.sum_dp.attrs.extend_for_parent(dp_id, &self.temp_attrs);
 
         let parent_id = self
             .current_family
             .emit_into_batch(&mut self.metrics, opts)?;
-        let ts_ns = sample_timestamp_ns(metric, default_ts_ns)?;
+        let ts_ns = sample_ts_ns.or(default_ts_ns);
         let summary = &metric.summary;
         let sum_dp = &mut self.sum_dp;
         if sum_dp.quantile_offsets.is_empty() {
@@ -450,6 +469,22 @@ impl ArrowDecoder {
             count: dp_index + 1,
         })?;
         self.proto_labels_into_temp(&metric.label)?;
+        let sample_ts_ns = sample_timestamp_ns(metric)?;
+        let name_id = self.current_family.name_id(&mut self.series_names)?;
+        let (base, attrs) = if exponential {
+            (&mut self.exp_hist_dp.base, &self.exp_hist_dp.attrs)
+        } else {
+            (&mut self.hist_dp.base, &self.hist_dp.attrs)
+        };
+        if !base.claim_point(
+            attrs,
+            name_id,
+            &self.temp_attrs,
+            sample_ts_ns,
+            default_ts_ns,
+        ) {
+            return Ok(None);
+        }
         let parent_id = if exponential {
             push_exponential(&mut self.exp_hist_dp, &view, &self.current_family)?;
             self.current_family
@@ -459,7 +494,7 @@ impl ArrowDecoder {
             self.current_family
                 .emit_into_batch(&mut self.metrics, opts)?
         };
-        let ts_ns = sample_timestamp_ns(metric, default_ts_ns)?;
+        let ts_ns = sample_ts_ns.or(default_ts_ns);
 
         let (base, attrs, exemplars, exemplar_table) = if exponential {
             let dp = &mut self.exp_hist_dp;

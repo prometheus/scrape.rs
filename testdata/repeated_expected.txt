@@ -1,3 +1,29 @@
+=== om1_gaugehistogram
+g_bucket{le="+Inf"} 1700000000000 3
+g_bucket{le="+Inf"} 1700000001000 4
+g_bucket{le="1.0"} 1700000000000 1
+g_bucket{le="1.0"} 1700000001000 2
+g_gcount 1700000000000 3
+g_gcount 1700000001000 4
+g_gsum 1700000000000 2
+g_gsum 1700000001000 5
+=== om1_histogram_interleaved_ts
+h_bucket{le="+Inf"} 1700000000000 3
+h_bucket{le="+Inf"} 1700000001000 4
+h_bucket{le="1.0"} 1700000000000 1
+h_bucket{le="1.0"} 1700000001000 2
+h_count 1700000000000 3
+h_count 1700000001000 4
+h_sum 1700000000000 2
+h_sum 1700000001000 6
+=== om1_histogram_new_bounds
+h_bucket{le="+Inf"} 1700000000000 3
+h_bucket{le="+Inf"} 1700000001000 4
+h_bucket{le="1.0"} 1700000000000 1
+h_bucket{le="2.0"} 1700000001000 2
+h_count 1700000000000 3
+h_count 1700000001000 4
+h_sum 1700000001000 2
 === om1_histogram_new_ts
 h_bucket{le="+Inf"} 1700000000000 3
 h_bucket{le="+Inf"} 1700000001000 4
@@ -12,6 +38,39 @@ h_bucket{le="+Inf"} 1700000000000 3
 h_bucket{le="1.0"} 1700000000000 1
 h_count 1700000000000 3
 h_sum 1700000000000 2
+=== om1_histogram_ts_then_new_part
+h_bucket{le="+Inf"} 1700000000000 3
+h_bucket{le="1.0"} 1700000000000 1
+h_bucket{le="2.0"} default 10
+h_count 1700000000000 3
+h_sum 1700000000000 2
+=== om1_histogram_ts_then_no_ts
+h_bucket{le="+Inf"} 1700000000000 3
+h_bucket{le="1.0"} 1700000000000 1
+h_count 1700000000000 3
+h_sum 1700000000000 2
+=== om1_histogram_two_ts_then_no_ts
+h_bucket{le="+Inf"} 1700000000000 3
+h_bucket{le="+Inf"} 1700000001000 4
+h_count 1700000000000 3
+h_count 1700000001000 4
+h_sum 1700000000000 2
+=== om1_summary_interleaved_ts
+s_count 1700000000000 3
+s_count 1700000001000 5
+s_sum 1700000000000 2
+s_sum 1700000001000 6
+s{quantile="0.5"} 1700000000000 1
+s{quantile="0.5"} 1700000001000 3
+=== om1_summary_new_ts
+s_count 1700000000000 3
+s_count 1700000001000 5
+s_sum 1700000000000 2
+s_sum 1700000001000 6
+s{quantile="0.5"} 1700000000000 1
+s{quantile="0.5"} 1700000001000 3
+s{quantile="0.9"} 1700000000000 2
+s{quantile="0.9"} 1700000001000 4
 === om2_gaugehistogram
 g_bucket{le="+Inf"} 1700000000000 3
 g_bucket{le="+Inf"} 1700000001000 4
@@ -80,8 +139,50 @@ s{quantile="0.9"} 1700000000000 2
 === prom_counter_no_ts
 c_total{a="1"} default 5
 c_total{a="2"} default 1
+=== prom_gauge_timestamps
+g 1700000000000 1
+g 1700000001000 3
+=== prom_histogram_same_ts_new_bound
+h_bucket{le="+Inf"} default 3
+h_bucket{le="1.0"} default 1
+h_bucket{le="2.0"} default 2
+h_count default 3
+h_sum default 2
+=== prom_histogram_unsorted_bounds
+h_bucket{le="+Inf"} default 5
+h_bucket{le="1.0"} default 1
+h_bucket{le="2.0"} default 3
+h_bucket{le="4.0"} default 4
+h_bucket{le="8.0"} default 5
+h_count default 5
+h_sum default 2
+=== prom_quoted_name
+c{a="1"} default 1
 === prom_reordered_labels
 a{x="1",y="2"} default 1
+=== prom_reordered_labels_ts_then_no_ts
+a{x="1",y="2"} 1700000000000 1
+a{x="1",y="2"} default 2
 === prom_split_family
 requests_total{code="200"} default 5
 temp default 21
+=== prom_split_histogram
+h_bucket{le="+Inf"} default 3
+h_bucket{le="1.0"} default 1
+h_count default 3
+h_sum default 2
+temp default 21
+=== prom_split_summary
+s_count default 3
+s_sum default 2
+s{quantile="0.5"} default 1
+temp default 21
+=== prom_summary_older_ts
+s_count 1700000001000 5
+s{quantile="0.1"} 1700000000000 1
+s{quantile="0.5"} 1700000001000 2
+=== prom_summary_same_ts
+s_count 1700000000000 3
+s_sum 1700000000000 2
+s{quantile="0.5"} 1700000000000 1
+s{quantile="0.9"} 1700000000000 2
