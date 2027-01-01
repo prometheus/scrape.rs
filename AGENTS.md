@@ -22,6 +22,7 @@ Run these before you push. CI runs the same tasks, see [.github/workflows/ci.yml
 
 ```sh
 mise run fmt-check
+mise run semconv-check
 mise run lint
 mise run lint-no-default
 mise run lint-arrow-no-dto
@@ -98,10 +99,11 @@ mise run semconv-generate
 mise run semconv-check
 ```
 
-Keep the exact Prometheus name in `name`, without the `_total` suffix `prometheus-client` adds to
-counters, and give every attribute an `annotations.prometheus.label_name`. Each metric becomes a
-type with `NAME` and `HELP` constants. Resolve series with `get_or_create(&Labels { .. })` once
-and keep the handle, and mark a family `deletable: true` only if Prometheus deletes its series.
+Keep the exact Prometheus name in `name`, with the `_total` of a counter, and give every
+attribute an `annotations.prometheus.label_name`. A new `annotations.prometheus.package` needs an
+entry in the `targets` of `semconv-generate` in `mise.toml`. Each metric becomes a type with
+`NAME` and `HELP` constants. Resolve series with `get_or_create(&Labels { .. })` once and keep the
+handle, and mark a family `deletable: true` only if Prometheus deletes its series.
 
 ## Tests
 

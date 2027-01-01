@@ -1,6 +1,7 @@
 {#- Renders the prometheus-client metrics of one registry package.
 
-    `ctx` is the list of v2 metrics whose `annotations.prometheus.package` matches.
+    `ctx` is the list of v2 metrics whose `annotations.prometheus.package` matches, sorted by
+    name, so `Metrics::register` registers them in the order `client_golang` exposes them.
 
     Every metric becomes its own type, which only `Metrics::register` constructs, so a handle
     always belongs to a registered family. Its name, help text, and histogram settings are
@@ -11,8 +12,9 @@
     allows no dead code, so a metric nobody records, or a `deletable` family nobody deletes
     from, fails the `-D warnings` build.
 
-    Anything this template does not support renders a `compile_error!`, so an unsupported
-    registry entry fails the build instead of silently changing the exposition. -#}
+    Every metric is validated before anything is rendered. If one is invalid, the file holds only
+    a `compile_error!` per problem, so an unsupported registry entry fails the build with its
+    message instead of silently changing the exposition or producing code that does not parse. -#}
 {%- macro labels_of(m) -%}
 {{ (m.attributes or []) | map(attribute="annotations.prometheus.label_name") | sort | join(",") }}
 {%- endmacro -%}
@@ -28,46 +30,102 @@
 {%- if help[-1:] == "." -%}{%- set help = help[:-1] -%}{%- endif -%}
 {{ rust_str(help) }}
 {%- endmacro -%}
+{%- macro exposed_name(m) -%}
+{#- prometheus-client appends `_total` to every counter name. -#}
+{%- if m.instrument == "counter" -%}{{ m.name[:-6] }}{%- else -%}{{ m.name }}{%- endif -%}
+{%- endmacro -%}
 {%- macro value_type(m) -%}
-{%- set p = (m.annotations or {}).prometheus or {} -%}
+{%- set p = m.annotations.prometheus -%}
 {%- if m.instrument == "counter" -%}Counter
-{%- elif m.instrument == "gauge" and not p.value_type -%}Gauge
 {%- elif m.instrument == "gauge" and p.value_type == "double" -%}Gauge<f64, AtomicU64>
+{%- elif m.instrument == "gauge" -%}Gauge
 {%- elif m.instrument == "histogram" -%}Histogram
-{%- else -%}compile_error!("{{ m.name }}: unsupported instrument {{ m.instrument }} or value_type {{ p.value_type }}")
 {%- endif -%}
 {%- endmacro -%}
 {%- macro inner_type(m) -%}
 {%- if labels_of(m) -%}Family<{{ labels_type(m) }}, {{ value_type(m) }}>{%- else -%}{{ value_type(m) }}{%- endif -%}
 {%- endmacro -%}
+{#- Renders a duration of whole hours, minutes, or seconds, such as `1h`, as seconds, and
+    renders nothing for anything else. -#}
 {%- macro duration_secs(d) -%}
+{%- if d is string and d | length > 1 and d[-1:] in ["h", "m", "s"] -%}
 {%- set n = d[:-1] -%}
+{%- set non_digits = n | replace("0", "") | replace("1", "") | replace("2", "") | replace("3", "")
+    | replace("4", "") | replace("5", "") | replace("6", "") | replace("7", "") | replace("8", "")
+    | replace("9", "") -%}
+{%- if non_digits == "" -%}
 {%- if d[-1:] == "h" -%}{{ n | int * 3600 }}
 {%- elif d[-1:] == "m" -%}{{ n | int * 60 }}
-{%- elif d[-1:] == "s" -%}{{ n | int }}
-{%- else -%}compile_error!("unsupported min_reset_duration {{ d }}")
+{%- else -%}{{ n | int }}
+{%- endif -%}
+{%- endif -%}
 {%- endif -%}
 {%- endmacro -%}
 {%- macro label_list(m) -%}
 {%- for l in labels_of(m).split(",") %}`{{ l }}`{% if not loop.last %}, {% endif %}{% endfor -%}
 {%- endmacro -%}
-{%- set ns = namespace(seen=[], labeled=false, counters=false, gauges=false, doubles=false, histograms=false) -%}
+{%- set ns = namespace(errors=[], seen=[], labeled=false, counters=false, gauges=false, doubles=false, histograms=false) -%}
 {%- for m in ctx -%}
-  {%- set p = (m.annotations or {}).prometheus or {} -%}
+  {%- set p = m.annotations.prometheus -%}
   {%- for a in m.attributes or [] -%}
     {%- if not (a.annotations and a.annotations.prometheus and a.annotations.prometheus.label_name) -%}
-compile_error!("{{ m.name }}: attribute {{ a.key }} has no annotations.prometheus.label_name");
-    {% endif -%}
+      {%- set ns.errors = ns.errors + [m.name ~ ": attribute " ~ a.key ~ " has no annotations.prometheus.label_name"] -%}
+    {%- endif -%}
     {%- if a.type != "string" -%}
-compile_error!("{{ m.name }}: attribute {{ a.key }} has unsupported type {{ a.type }}");
-    {% endif -%}
+      {%- set ns.errors = ns.errors + [m.name ~ ": attribute " ~ a.key ~ " has unsupported type " ~ a.type] -%}
+    {%- endif -%}
   {%- endfor -%}
+  {%- if p.deletable and not m.attributes -%}
+    {%- set ns.errors = ns.errors + [m.name ~ ": only a labeled family can be deletable"] -%}
+  {%- endif -%}
+  {%- if m.instrument == "counter" -%}
+    {%- if not m.name.endswith("_total") or m.name == "_total" -%}
+      {%- set ns.errors = ns.errors + [m.name ~ ": a counter name must end in _total"] -%}
+    {%- endif -%}
+    {%- if p.value_type -%}
+      {%- set ns.errors = ns.errors + [m.name ~ ": a counter has no value_type"] -%}
+    {%- endif -%}
+  {%- elif m.instrument == "gauge" -%}
+    {%- if p.value_type and p.value_type != "double" -%}
+      {%- set ns.errors = ns.errors + [m.name ~ ": unsupported value_type " ~ p.value_type] -%}
+    {%- endif -%}
+  {%- elif m.instrument == "histogram" -%}
+    {%- if p.value_type -%}
+      {%- set ns.errors = ns.errors + [m.name ~ ": a histogram has no value_type"] -%}
+    {%- endif -%}
+    {%- if p.histogram_type == "mixed_histogram" -%}
+      {%- if not (p.buckets is sequence and p.buckets | length > 0 and p.buckets | reject("number") | list | length == 0) -%}
+        {%- set ns.errors = ns.errors + [m.name ~ ": a mixed_histogram needs a non-empty list of numeric buckets"] -%}
+      {%- endif -%}
+    {%- elif p.histogram_type == "native_histogram" -%}
+      {%- if p.buckets is defined -%}
+        {%- set ns.errors = ns.errors + [m.name ~ ": a native_histogram has no classic buckets"] -%}
+      {%- endif -%}
+    {%- else -%}
+      {%- set ns.errors = ns.errors + [m.name ~ ": unsupported histogram_type " ~ p.histogram_type] -%}
+    {%- endif -%}
+    {%- if not (p.bucket_factor is number and p.bucket_factor > 1) -%}
+      {%- set ns.errors = ns.errors + [m.name ~ ": bucket_factor must be a number above 1"] -%}
+    {%- endif -%}
+    {%- if not (p.max_bucket_number is integer and p.max_bucket_number > 0) -%}
+      {%- set ns.errors = ns.errors + [m.name ~ ": max_bucket_number must be a positive integer"] -%}
+    {%- endif -%}
+    {%- if duration_secs(p.min_reset_duration) | string == "" -%}
+      {%- set ns.errors = ns.errors + [m.name ~ ": min_reset_duration must be whole hours, minutes, or seconds, such as 1h"] -%}
+    {%- endif -%}
+  {%- else -%}
+    {%- set ns.errors = ns.errors + [m.name ~ ": unsupported instrument " ~ m.instrument] -%}
+  {%- endif -%}
+{%- endfor -%}
+{%- if not ns.errors -%}
+{%- for m in ctx -%}
   {%- if labels_of(m) -%}{%- set ns.labeled = true -%}{%- endif -%}
   {%- if m.instrument == "counter" -%}{%- set ns.counters = true -%}{%- endif -%}
   {%- if m.instrument == "gauge" -%}{%- set ns.gauges = true -%}{%- endif -%}
-  {%- if p.value_type == "double" -%}{%- set ns.doubles = true -%}{%- endif -%}
+  {%- if m.instrument == "gauge" and m.annotations.prometheus.value_type == "double" -%}{%- set ns.doubles = true -%}{%- endif -%}
   {%- if m.instrument == "histogram" -%}{%- set ns.histograms = true -%}{%- endif -%}
 {%- endfor -%}
+{%- endif -%}
 // Copyright 2026 The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -88,6 +146,12 @@ compile_error!("{{ m.name }}: attribute {{ a.key }} has unsupported type {{ a.ty
 //! [`Metrics::register`] registers every metric of the package at once, and is the only way to
 //! get a handle to one. Each metric is its own type that carries its name and help text as
 //! constants, and takes its labels as one struct with a field per label.
+{% if ns.errors %}
+
+{% for e in ns.errors %}
+compile_error!({{ rust_str(e) }});
+{% endfor %}
+{% else %}
 
 {% if ns.doubles %}
 use std::sync::atomic::AtomicU64;
@@ -123,7 +187,8 @@ pub(super) struct Metrics {
 }
 
 impl Metrics {
-    /// Registers every metric of the package on `registry` under its exact Prometheus name.
+    /// Registers every metric of the package on `registry` under its exact Prometheus name, in
+    /// name order.
     ///
     /// Register once per registry: registering twice exposes every family twice.
     pub(super) fn register(registry: &mut Registry) -> Self {
@@ -166,7 +231,7 @@ pub(super) struct {{ labels_type(m) }} {
 {% endif %}
 {% endfor %}
 {% for m in ctx %}
-{% set p = (m.annotations or {}).prometheus or {} %}
+{% set p = m.annotations.prometheus %}
 {% set labels = labels_of(m) %}
 {% set ty = m.name | pascal_case %}
 
@@ -183,26 +248,28 @@ pub(super) struct {{ labels_type(m) }} {
 pub(super) struct {{ ty }}({{ inner_type(m) }});
 
 impl {{ ty }} {
-    /// The exposed name{% if m.instrument == "counter" %}, to which `prometheus-client` appends `_total`{% endif %}.
-    pub(super) const NAME: &str = "{{ m.name }}";
+{% if m.instrument == "counter" %}
+    /// The name to register, without the `_total` that `prometheus-client` appends.
+{% else %}
+    /// The exposed name.
+{% endif %}
+    pub(super) const NAME: &str = "{{ exposed_name(m) }}";
     /// The help text, to which `prometheus-client` appends a period.
     pub(super) const HELP: &str = {{ help_of(m) }};
 {% if m.instrument == "histogram" %}
 {% if p.histogram_type == "mixed_histogram" %}
     /// The upper bounds of the classic buckets, without `+Inf`.
-    pub(super) const BUCKETS: [f64; {{ p.buckets | length }}] = [{{ p.buckets | join(", ") }}];
-{% elif p.histogram_type == "native_histogram" %}
+    pub(super) const BUCKETS: [f64; {{ p.buckets | length }}] = [{{ p.buckets | map("float") | join(", ") }}];
+{% else %}
     // NOTE: Prometheus registers a native-only histogram. `client_golang` still writes the `+Inf`
     // bucket of a native-only histogram in the text formats, while the OpenMetrics text encoder
     // of `prometheus-client` fails on one. No classic bucket bounds produce the same `+Inf`-only
     // classic series and keep every encoder working.
     /// No classic buckets but `+Inf`.
     pub(super) const BUCKETS: [f64; 0] = [];
-{% else %}
-    compile_error!("{{ m.name }}: unsupported histogram_type {{ p.histogram_type }}");
 {% endif %}
     /// The growth factor of consecutive native buckets.
-    pub(super) const BUCKET_FACTOR: f64 = {{ p.bucket_factor }};
+    pub(super) const BUCKET_FACTOR: f64 = {{ p.bucket_factor | float }};
     /// The most native buckets before the histogram lowers its resolution.
     pub(super) const MAX_BUCKET_NUMBER: usize = {{ p.max_bucket_number }};
     /// The least time between two native bucket resets.
@@ -226,7 +293,6 @@ impl {{ ty }} {
     pub(super) fn get_or_create(&self, labels: &{{ labels_type(m) }}) -> {{ value_type(m) }} {
         self.0.get_or_create_owned(labels)
     }
-
 {% if p.deletable %}
 
     /// Deletes the series of `labels` and returns whether it existed.
@@ -237,9 +303,6 @@ impl {{ ty }} {
     }
 {% endif %}
 {% else %}
-{% if p.deletable %}
-    compile_error!("{{ m.name }}: only a labeled family can be deletable");
-{% endif %}
 
     /// Returns a handle to the metric.
     pub(super) fn metric(&self) -> {{ value_type(m) }} {
@@ -248,3 +311,4 @@ impl {{ ty }} {
 {% endif %}
 }
 {% endfor %}
+{% endif %}

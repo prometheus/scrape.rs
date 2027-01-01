@@ -36,21 +36,22 @@ pub(super) struct Metrics {
     pub(super) prometheus_sd_discovered_targets: PrometheusSdDiscoveredTargets,
     /// See [`PrometheusSdLastUpdateTimestampSeconds`].
     pub(super) prometheus_sd_last_update_timestamp_seconds: PrometheusSdLastUpdateTimestampSeconds,
-    /// See [`PrometheusSdReceivedUpdates`].
-    pub(super) prometheus_sd_received_updates: PrometheusSdReceivedUpdates,
+    /// See [`PrometheusSdReceivedUpdatesTotal`].
+    pub(super) prometheus_sd_received_updates_total: PrometheusSdReceivedUpdatesTotal,
     /// See [`PrometheusSdRefreshDurationHistogramSeconds`].
     pub(super) prometheus_sd_refresh_duration_histogram_seconds:
         PrometheusSdRefreshDurationHistogramSeconds,
-    /// See [`PrometheusSdRefreshFailures`].
-    pub(super) prometheus_sd_refresh_failures: PrometheusSdRefreshFailures,
-    /// See [`PrometheusSdUpdates`].
-    pub(super) prometheus_sd_updates: PrometheusSdUpdates,
-    /// See [`PrometheusSdUpdatesDelayed`].
-    pub(super) prometheus_sd_updates_delayed: PrometheusSdUpdatesDelayed,
+    /// See [`PrometheusSdRefreshFailuresTotal`].
+    pub(super) prometheus_sd_refresh_failures_total: PrometheusSdRefreshFailuresTotal,
+    /// See [`PrometheusSdUpdatesDelayedTotal`].
+    pub(super) prometheus_sd_updates_delayed_total: PrometheusSdUpdatesDelayedTotal,
+    /// See [`PrometheusSdUpdatesTotal`].
+    pub(super) prometheus_sd_updates_total: PrometheusSdUpdatesTotal,
 }
 
 impl Metrics {
-    /// Registers every metric of the package on `registry` under its exact Prometheus name.
+    /// Registers every metric of the package on `registry` under its exact Prometheus name, in
+    /// name order.
     ///
     /// Register once per registry: registering twice exposes every family twice.
     pub(super) fn register(registry: &mut Registry) -> Self {
@@ -59,14 +60,18 @@ impl Metrics {
             prometheus_sd_last_update_timestamp_seconds: PrometheusSdLastUpdateTimestampSeconds(
                 Default::default(),
             ),
-            prometheus_sd_received_updates: PrometheusSdReceivedUpdates(Default::default()),
+            prometheus_sd_received_updates_total: PrometheusSdReceivedUpdatesTotal(
+                Default::default(),
+            ),
             prometheus_sd_refresh_duration_histogram_seconds:
                 PrometheusSdRefreshDurationHistogramSeconds(Family::new_with_constructor(
                     PrometheusSdRefreshDurationHistogramSeconds::histogram,
                 )),
-            prometheus_sd_refresh_failures: PrometheusSdRefreshFailures(Default::default()),
-            prometheus_sd_updates: PrometheusSdUpdates(Default::default()),
-            prometheus_sd_updates_delayed: PrometheusSdUpdatesDelayed(Default::default()),
+            prometheus_sd_refresh_failures_total: PrometheusSdRefreshFailuresTotal(
+                Default::default(),
+            ),
+            prometheus_sd_updates_delayed_total: PrometheusSdUpdatesDelayedTotal(Default::default()),
+            prometheus_sd_updates_total: PrometheusSdUpdatesTotal(Default::default()),
         };
         registry.register(
             PrometheusSdDiscoveredTargets::NAME,
@@ -82,9 +87,9 @@ impl Metrics {
                 .clone(),
         );
         registry.register(
-            PrometheusSdReceivedUpdates::NAME,
-            PrometheusSdReceivedUpdates::HELP,
-            metrics.prometheus_sd_received_updates.0.clone(),
+            PrometheusSdReceivedUpdatesTotal::NAME,
+            PrometheusSdReceivedUpdatesTotal::HELP,
+            metrics.prometheus_sd_received_updates_total.0.clone(),
         );
         registry.register(
             PrometheusSdRefreshDurationHistogramSeconds::NAME,
@@ -95,19 +100,19 @@ impl Metrics {
                 .clone(),
         );
         registry.register(
-            PrometheusSdRefreshFailures::NAME,
-            PrometheusSdRefreshFailures::HELP,
-            metrics.prometheus_sd_refresh_failures.0.clone(),
+            PrometheusSdRefreshFailuresTotal::NAME,
+            PrometheusSdRefreshFailuresTotal::HELP,
+            metrics.prometheus_sd_refresh_failures_total.0.clone(),
         );
         registry.register(
-            PrometheusSdUpdates::NAME,
-            PrometheusSdUpdates::HELP,
-            metrics.prometheus_sd_updates.0.clone(),
+            PrometheusSdUpdatesDelayedTotal::NAME,
+            PrometheusSdUpdatesDelayedTotal::HELP,
+            metrics.prometheus_sd_updates_delayed_total.0.clone(),
         );
         registry.register(
-            PrometheusSdUpdatesDelayed::NAME,
-            PrometheusSdUpdatesDelayed::HELP,
-            metrics.prometheus_sd_updates_delayed.0.clone(),
+            PrometheusSdUpdatesTotal::NAME,
+            PrometheusSdUpdatesTotal::HELP,
+            metrics.prometheus_sd_updates_total.0.clone(),
         );
         metrics
     }
@@ -201,14 +206,14 @@ impl PrometheusSdLastUpdateTimestampSeconds {
     }
 }
 
-/// The `prometheus_sd_received_updates` counter: Total number of update events received from the SD providers.
+/// The `prometheus_sd_received_updates_total` counter: Total number of update events received from the SD providers.
 ///
 /// Unit `{update}`, labeled `name`.
 #[derive(Clone, Debug)]
-pub(super) struct PrometheusSdReceivedUpdates(Family<NameLabels, Counter>);
+pub(super) struct PrometheusSdReceivedUpdatesTotal(Family<NameLabels, Counter>);
 
-impl PrometheusSdReceivedUpdates {
-    /// The exposed name, to which `prometheus-client` appends `_total`.
+impl PrometheusSdReceivedUpdatesTotal {
+    /// The name to register, without the `_total` that `prometheus-client` appends.
     pub(super) const NAME: &str = "prometheus_sd_received_updates";
     /// The help text, to which `prometheus-client` appends a period.
     pub(super) const HELP: &str = "Total number of update events received from the SD providers";
@@ -259,14 +264,14 @@ impl PrometheusSdRefreshDurationHistogramSeconds {
     }
 }
 
-/// The `prometheus_sd_refresh_failures` counter: Number of refresh failures for the given SD mechanism.
+/// The `prometheus_sd_refresh_failures_total` counter: Number of refresh failures for the given SD mechanism.
 ///
 /// Unit `{failure}`, labeled `config`, `mechanism`.
 #[derive(Clone, Debug)]
-pub(super) struct PrometheusSdRefreshFailures(Family<ConfigMechanismLabels, Counter>);
+pub(super) struct PrometheusSdRefreshFailuresTotal(Family<ConfigMechanismLabels, Counter>);
 
-impl PrometheusSdRefreshFailures {
-    /// The exposed name, to which `prometheus-client` appends `_total`.
+impl PrometheusSdRefreshFailuresTotal {
+    /// The name to register, without the `_total` that `prometheus-client` appends.
     pub(super) const NAME: &str = "prometheus_sd_refresh_failures";
     /// The help text, to which `prometheus-client` appends a period.
     pub(super) const HELP: &str = "Number of refresh failures for the given SD mechanism";
@@ -286,17 +291,17 @@ impl PrometheusSdRefreshFailures {
     }
 }
 
-/// The `prometheus_sd_updates` counter: Total number of update events sent to the SD consumers.
+/// The `prometheus_sd_updates_delayed_total` counter: Total number of update events that couldn't be sent immediately.
 ///
 /// Unit `{update}`, labeled `name`.
 #[derive(Clone, Debug)]
-pub(super) struct PrometheusSdUpdates(Family<NameLabels, Counter>);
+pub(super) struct PrometheusSdUpdatesDelayedTotal(Family<NameLabels, Counter>);
 
-impl PrometheusSdUpdates {
-    /// The exposed name, to which `prometheus-client` appends `_total`.
-    pub(super) const NAME: &str = "prometheus_sd_updates";
+impl PrometheusSdUpdatesDelayedTotal {
+    /// The name to register, without the `_total` that `prometheus-client` appends.
+    pub(super) const NAME: &str = "prometheus_sd_updates_delayed";
     /// The help text, to which `prometheus-client` appends a period.
-    pub(super) const HELP: &str = "Total number of update events sent to the SD consumers";
+    pub(super) const HELP: &str = "Total number of update events that couldn't be sent immediately";
 
     /// Returns the series of `labels`, creating it at zero.
     ///
@@ -306,17 +311,17 @@ impl PrometheusSdUpdates {
     }
 }
 
-/// The `prometheus_sd_updates_delayed` counter: Total number of update events that couldn't be sent immediately.
+/// The `prometheus_sd_updates_total` counter: Total number of update events sent to the SD consumers.
 ///
 /// Unit `{update}`, labeled `name`.
 #[derive(Clone, Debug)]
-pub(super) struct PrometheusSdUpdatesDelayed(Family<NameLabels, Counter>);
+pub(super) struct PrometheusSdUpdatesTotal(Family<NameLabels, Counter>);
 
-impl PrometheusSdUpdatesDelayed {
-    /// The exposed name, to which `prometheus-client` appends `_total`.
-    pub(super) const NAME: &str = "prometheus_sd_updates_delayed";
+impl PrometheusSdUpdatesTotal {
+    /// The name to register, without the `_total` that `prometheus-client` appends.
+    pub(super) const NAME: &str = "prometheus_sd_updates";
     /// The help text, to which `prometheus-client` appends a period.
-    pub(super) const HELP: &str = "Total number of update events that couldn't be sent immediately";
+    pub(super) const HELP: &str = "Total number of update events sent to the SD consumers";
 
     /// Returns the series of `labels`, creating it at zero.
     ///

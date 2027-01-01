@@ -85,18 +85,19 @@ impl ScrapeMetrics {
     pub fn remove_job(&self, job_name: &str) {
         let job = job_labels(job_name);
         let m = &self.metrics;
-        m.prometheus_target_scrape_pool_sync.remove(&job);
+        m.prometheus_target_scrape_pool_sync_total.remove(&job);
         m.prometheus_target_scrape_pool_targets.remove(&job);
         m.prometheus_target_sync_length_histogram_seconds
             .remove(&job);
-        m.prometheus_target_scrape_pool_missed_ticks.remove(&job);
-        m.prometheus_target_sync_failed.remove(&job);
+        m.prometheus_target_scrape_pool_missed_ticks_total
+            .remove(&job);
+        m.prometheus_target_sync_failed_total.remove(&job);
     }
 
     /// Resolves the `prometheus_target_sync_failed_total` series of `job_name`.
     pub(crate) fn sync_failed(&self, job_name: &str) -> Counter {
         self.metrics
-            .prometheus_target_sync_failed
+            .prometheus_target_sync_failed_total
             .get_or_create(&job_labels(job_name))
     }
 }
@@ -134,20 +135,22 @@ impl ScrapeRecorder {
         };
         Self {
             inner: Some(JobMetrics {
-                pool_sync: m.prometheus_target_scrape_pool_sync.get_or_create(&job),
+                pool_sync: m
+                    .prometheus_target_scrape_pool_sync_total
+                    .get_or_create(&job),
                 pool_targets: m.prometheus_target_scrape_pool_targets.get_or_create(&job),
                 sync_length: m
                     .prometheus_target_sync_length_histogram_seconds
                     .get_or_create(&job),
                 exceeded_body_size_limit: m
-                    .prometheus_target_scrapes_exceeded_body_size_limit
+                    .prometheus_target_scrapes_exceeded_body_size_limit_total
                     .metric(),
                 interval_length: m
                     .prometheus_target_interval_length_histogram_seconds
                     .get_or_create(&interval),
                 scrape_duration: m.prometheus_target_scrape_duration_seconds.metric(),
                 missed_ticks: m
-                    .prometheus_target_scrape_pool_missed_ticks
+                    .prometheus_target_scrape_pool_missed_ticks_total
                     .get_or_create(&job),
             }),
         }
@@ -257,6 +260,37 @@ fn with_fraction(v: u128, prec: u32) -> String {
     format!("{int}.{}", digits.trim_end_matches('0'))
 }
 
+/// Checks that the one-series histogram family `name` on `registry`, fed through `observe`, has
+/// the classic bucket bounds `classic` and the native settings Prometheus uses in
+/// [scrape/metrics.go](https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/metrics.go#L163-L166)
+/// and [discovery/metrics_refresh.go](https://github.com/prometheus/prometheus/blob/v0.315.1/discovery/metrics_refresh.go#L56-L59).
+///
+/// It spreads observations over far more than 100 schema 3 buckets, so the histogram has to lower
+/// its resolution to stay within Prometheus's `NativeHistogramMaxBucketNumber`.
+#[cfg(test)]
+#[cfg(feature = "metrics")]
+pub(crate) fn check_prometheus_histogram(
+    registry: &Registry,
+    name: &str,
+    observe: impl Fn(f64),
+    classic: &[f64],
+) {
+    use prometheus_client::encoding::prometheus_protobuf;
+
+    for i in 0..400 {
+        observe(1.1_f64.powi(i - 200));
+    }
+    let families = prometheus_protobuf::encode(registry).unwrap();
+    let family = families.iter().find(|f| f.name == name).unwrap();
+    let encoded = family.metric[0].histogram.clone().unwrap();
+    let bounds: Vec<f64> = encoded.bucket.iter().map(|b| b.upper_bound).collect();
+    assert_eq!(bounds, classic, "{name}");
+    let buckets: u32 = encoded.positive_span.iter().map(|s| s.length).sum();
+    assert!(encoded.schema < 3, "{name}: schema {}", encoded.schema);
+    assert!(buckets <= 100, "{name}: {buckets} buckets");
+    assert_eq!(encoded.sample_count, 400, "{name}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,30 +300,47 @@ mod tests {
         assert!(!ScrapeRecorder::default().enabled());
     }
 
-    /// Spreads observations over far more than 100 schema 3 buckets, so the histogram has to
-    /// lower its resolution to stay within Prometheus's `NativeHistogramMaxBucketNumber`.
     #[cfg(feature = "metrics")]
     #[test]
-    fn native_histograms_cap_buckets_like_prometheus() {
-        use prometheus_client::encoding::prometheus_protobuf;
+    fn histograms_use_prometheus_buckets() {
+        use generated::{
+            PrometheusTargetIntervalLengthHistogramSeconds as Interval,
+            PrometheusTargetScrapeDurationSeconds as ScrapeDuration,
+            PrometheusTargetSyncLengthHistogramSeconds as SyncLength,
+        };
 
         let mut registry = Registry::default();
-        let histogram = Metrics::register(&mut registry)
+        let m = Metrics::register(&mut registry);
+        let sync_length = m
             .prometheus_target_sync_length_histogram_seconds
             .get_or_create(&job_labels("job"));
-        for i in 0..400 {
-            histogram.observe(1.1_f64.powi(i - 200));
+        let interval = m
+            .prometheus_target_interval_length_histogram_seconds
+            .get_or_create(&IntervalLabels {
+                interval: "10s".to_owned(),
+            });
+        let scrape_duration = m.prometheus_target_scrape_duration_seconds.metric();
+        let mixed = [0.01, 0.1, 1.0, 10.0, f64::INFINITY];
+        check_prometheus_histogram(
+            &registry,
+            SyncLength::NAME,
+            |v| sync_length.observe(v),
+            &mixed,
+        );
+        check_prometheus_histogram(&registry, Interval::NAME, |v| interval.observe(v), &mixed);
+        check_prometheus_histogram(
+            &registry,
+            ScrapeDuration::NAME,
+            |v| scrape_duration.observe(v),
+            &[f64::INFINITY],
+        );
+        for min_reset in [
+            SyncLength::MIN_RESET_DURATION,
+            Interval::MIN_RESET_DURATION,
+            ScrapeDuration::MIN_RESET_DURATION,
+        ] {
+            assert_eq!(min_reset, Duration::from_secs(3600));
         }
-        let families = prometheus_protobuf::encode(&registry).unwrap();
-        let family = families
-            .iter()
-            .find(|f| f.name == generated::PrometheusTargetSyncLengthHistogramSeconds::NAME)
-            .unwrap();
-        let encoded = family.metric[0].histogram.clone().unwrap();
-        let buckets: u32 = encoded.positive_span.iter().map(|s| s.length).sum();
-        assert!(encoded.schema < 3, "schema {}", encoded.schema);
-        assert!(buckets <= 100, "{buckets} buckets");
-        assert_eq!(encoded.sample_count, 400);
     }
 
     /// Cases from Go [`durationTests`](https://github.com/golang/go/blob/go1.25.0/src/time/time_test.go#L1013-L1034),

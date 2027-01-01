@@ -2,8 +2,9 @@
 # https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/metrics.go
 #
 # The layout follows https://github.com/prometheus/proposals/pull/86: `name` is the exact
-# Prometheus name without the `_total` suffix prometheus-client adds to counters, `brief`
-# becomes the help text, and `annotations.prometheus` carries what OTel has no field for.
+# Prometheus name, with the `_total` of a counter, and `brief` becomes the help text. The Rust
+# template strips `_total` and the trailing period, which prometheus-client adds back.
+# `annotations.prometheus` carries what OTel has no field for.
 # `deletable: true` marks a family whose series Prometheus deletes with `DeleteLabelValues` when
 # a reload drops their job, and gives its generated type a `remove` method.
 file_format: definition/2
@@ -27,7 +28,7 @@ attributes:
         label_name: interval
 
 metrics:
-  - name: prometheus_target_scrape_pool_sync
+  - name: prometheus_target_scrape_pool_sync_total
     brief: Total number of syncs that were executed on a scrape pool.
     instrument: counter
     unit: "{sync}"
@@ -68,7 +69,7 @@ metrics:
         max_bucket_number: 100
         min_reset_duration: "1h"
 
-  - name: prometheus_target_scrapes_exceeded_body_size_limit
+  - name: prometheus_target_scrapes_exceeded_body_size_limit_total
     brief: Total number of scrapes that hit the body size limit.
     instrument: counter
     unit: "{scrape}"
@@ -108,7 +109,7 @@ metrics:
         max_bucket_number: 100
         min_reset_duration: "1h"
 
-  - name: prometheus_target_scrape_pool_missed_ticks
+  - name: prometheus_target_scrape_pool_missed_ticks_total
     brief: >-
       Total number of scrape interval ticks skipped because a scrape cycle or the previous
       scrape of the same target was still running. Specific to scrape.rs.
@@ -122,7 +123,7 @@ metrics:
         package: scrape
         deletable: true
 
-  - name: prometheus_target_sync_failed
+  - name: prometheus_target_sync_failed_total
     brief: Total number of target sync failures.
     instrument: counter
     unit: "{failure}"

@@ -116,7 +116,7 @@ impl DiscoveryMetrics {
                 return true;
             }
             self.metrics
-                .prometheus_sd_refresh_failures
+                .prometheus_sd_refresh_failures_total
                 .remove(&ConfigMechanismLabels {
                     config: config.to_owned(),
                     mechanism: mechanism.clone(),
@@ -209,7 +209,7 @@ impl DiscoveryRecorder {
                     .or_default()
                     .insert(name.clone());
                 ProviderMetrics {
-                    failures: metrics.prometheus_sd_refresh_failures.get_or_create(
+                    failures: metrics.prometheus_sd_refresh_failures_total.get_or_create(
                         &ConfigMechanismLabels {
                             config: config.to_owned(),
                             mechanism: mechanism.to_owned(),
@@ -246,10 +246,12 @@ impl DiscoveryRecorder {
             inner: Some(RunMetrics {
                 last_update: metrics.prometheus_sd_last_update_timestamp_seconds.clone(),
                 received_updates: metrics
-                    .prometheus_sd_received_updates
+                    .prometheus_sd_received_updates_total
                     .get_or_create(&labels),
-                delayed_updates: metrics.prometheus_sd_updates_delayed.get_or_create(&labels),
-                sent_updates: metrics.prometheus_sd_updates.get_or_create(&labels),
+                delayed_updates: metrics
+                    .prometheus_sd_updates_delayed_total
+                    .get_or_create(&labels),
+                sent_updates: metrics.prometheus_sd_updates_total.get_or_create(&labels),
                 providers,
                 jobs,
             }),
@@ -323,5 +325,32 @@ impl DiscoveryRecorder {
         if let Some(m) = &self.inner {
             m.delayed_updates.inc();
         }
+    }
+}
+
+#[cfg(all(test, feature = "metrics"))]
+mod tests {
+    use super::*;
+    use crate::scrape::metrics::check_prometheus_histogram;
+    use generated::PrometheusSdRefreshDurationHistogramSeconds as RefreshDuration;
+
+    #[test]
+    fn refresh_histogram_uses_prometheus_buckets() {
+        let mut registry = Registry::default();
+        let duration = Metrics::register(&mut registry)
+            .prometheus_sd_refresh_duration_histogram_seconds
+            .get_or_create(&MechanismLabels {
+                mechanism: "file".to_owned(),
+            });
+        check_prometheus_histogram(
+            &registry,
+            RefreshDuration::NAME,
+            |v| duration.observe(v),
+            &[0.01, 0.1, 1.0, 10.0, f64::INFINITY],
+        );
+        assert_eq!(
+            RefreshDuration::MIN_RESET_DURATION,
+            Duration::from_secs(3600)
+        );
     }
 }

@@ -46,7 +46,7 @@ metrics:
         package: discovery
         deletable: true
 
-  - name: prometheus_sd_received_updates
+  - name: prometheus_sd_received_updates_total
     brief: Total number of update events received from the SD providers.
     instrument: counter
     unit: "{update}"
@@ -57,7 +57,7 @@ metrics:
       prometheus:
         package: discovery
 
-  - name: prometheus_sd_updates_delayed
+  - name: prometheus_sd_updates_delayed_total
     brief: Total number of update events that couldn't be sent immediately.
     instrument: counter
     unit: "{update}"
@@ -68,7 +68,7 @@ metrics:
       prometheus:
         package: discovery
 
-  - name: prometheus_sd_updates
+  - name: prometheus_sd_updates_total
     brief: Total number of update events sent to the SD consumers.
     instrument: counter
     unit: "{update}"
@@ -93,7 +93,7 @@ metrics:
         deletable: true
         value_type: double
 
-  - name: prometheus_sd_refresh_failures
+  - name: prometheus_sd_refresh_failures_total
     brief: Number of refresh failures for the given SD mechanism.
     instrument: counter
     unit: "{failure}"

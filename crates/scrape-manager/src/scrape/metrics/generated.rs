@@ -36,24 +36,26 @@ pub(super) struct Metrics {
         PrometheusTargetIntervalLengthHistogramSeconds,
     /// See [`PrometheusTargetScrapeDurationSeconds`].
     pub(super) prometheus_target_scrape_duration_seconds: PrometheusTargetScrapeDurationSeconds,
-    /// See [`PrometheusTargetScrapePoolMissedTicks`].
-    pub(super) prometheus_target_scrape_pool_missed_ticks: PrometheusTargetScrapePoolMissedTicks,
-    /// See [`PrometheusTargetScrapePoolSync`].
-    pub(super) prometheus_target_scrape_pool_sync: PrometheusTargetScrapePoolSync,
+    /// See [`PrometheusTargetScrapePoolMissedTicksTotal`].
+    pub(super) prometheus_target_scrape_pool_missed_ticks_total:
+        PrometheusTargetScrapePoolMissedTicksTotal,
+    /// See [`PrometheusTargetScrapePoolSyncTotal`].
+    pub(super) prometheus_target_scrape_pool_sync_total: PrometheusTargetScrapePoolSyncTotal,
     /// See [`PrometheusTargetScrapePoolTargets`].
     pub(super) prometheus_target_scrape_pool_targets: PrometheusTargetScrapePoolTargets,
-    /// See [`PrometheusTargetScrapesExceededBodySizeLimit`].
-    pub(super) prometheus_target_scrapes_exceeded_body_size_limit:
-        PrometheusTargetScrapesExceededBodySizeLimit,
-    /// See [`PrometheusTargetSyncFailed`].
-    pub(super) prometheus_target_sync_failed: PrometheusTargetSyncFailed,
+    /// See [`PrometheusTargetScrapesExceededBodySizeLimitTotal`].
+    pub(super) prometheus_target_scrapes_exceeded_body_size_limit_total:
+        PrometheusTargetScrapesExceededBodySizeLimitTotal,
+    /// See [`PrometheusTargetSyncFailedTotal`].
+    pub(super) prometheus_target_sync_failed_total: PrometheusTargetSyncFailedTotal,
     /// See [`PrometheusTargetSyncLengthHistogramSeconds`].
     pub(super) prometheus_target_sync_length_histogram_seconds:
         PrometheusTargetSyncLengthHistogramSeconds,
 }
 
 impl Metrics {
-    /// Registers every metric of the package on `registry` under its exact Prometheus name.
+    /// Registers every metric of the package on `registry` under its exact Prometheus name, in
+    /// name order.
     ///
     /// Register once per registry: registering twice exposes every family twice.
     pub(super) fn register(registry: &mut Registry) -> Self {
@@ -65,16 +67,17 @@ impl Metrics {
             prometheus_target_scrape_duration_seconds: PrometheusTargetScrapeDurationSeconds(
                 PrometheusTargetScrapeDurationSeconds::histogram(),
             ),
-            prometheus_target_scrape_pool_missed_ticks: PrometheusTargetScrapePoolMissedTicks(
+            prometheus_target_scrape_pool_missed_ticks_total:
+                PrometheusTargetScrapePoolMissedTicksTotal(Default::default()),
+            prometheus_target_scrape_pool_sync_total: PrometheusTargetScrapePoolSyncTotal(
                 Default::default(),
             ),
-            prometheus_target_scrape_pool_sync: PrometheusTargetScrapePoolSync(Default::default()),
             prometheus_target_scrape_pool_targets: PrometheusTargetScrapePoolTargets(
                 Default::default(),
             ),
-            prometheus_target_scrapes_exceeded_body_size_limit:
-                PrometheusTargetScrapesExceededBodySizeLimit(Default::default()),
-            prometheus_target_sync_failed: PrometheusTargetSyncFailed(Default::default()),
+            prometheus_target_scrapes_exceeded_body_size_limit_total:
+                PrometheusTargetScrapesExceededBodySizeLimitTotal(Default::default()),
+            prometheus_target_sync_failed_total: PrometheusTargetSyncFailedTotal(Default::default()),
             prometheus_target_sync_length_histogram_seconds:
                 PrometheusTargetSyncLengthHistogramSeconds(Family::new_with_constructor(
                     PrometheusTargetSyncLengthHistogramSeconds::histogram,
@@ -94,14 +97,17 @@ impl Metrics {
             metrics.prometheus_target_scrape_duration_seconds.0.clone(),
         );
         registry.register(
-            PrometheusTargetScrapePoolMissedTicks::NAME,
-            PrometheusTargetScrapePoolMissedTicks::HELP,
-            metrics.prometheus_target_scrape_pool_missed_ticks.0.clone(),
+            PrometheusTargetScrapePoolMissedTicksTotal::NAME,
+            PrometheusTargetScrapePoolMissedTicksTotal::HELP,
+            metrics
+                .prometheus_target_scrape_pool_missed_ticks_total
+                .0
+                .clone(),
         );
         registry.register(
-            PrometheusTargetScrapePoolSync::NAME,
-            PrometheusTargetScrapePoolSync::HELP,
-            metrics.prometheus_target_scrape_pool_sync.0.clone(),
+            PrometheusTargetScrapePoolSyncTotal::NAME,
+            PrometheusTargetScrapePoolSyncTotal::HELP,
+            metrics.prometheus_target_scrape_pool_sync_total.0.clone(),
         );
         registry.register(
             PrometheusTargetScrapePoolTargets::NAME,
@@ -109,17 +115,17 @@ impl Metrics {
             metrics.prometheus_target_scrape_pool_targets.0.clone(),
         );
         registry.register(
-            PrometheusTargetScrapesExceededBodySizeLimit::NAME,
-            PrometheusTargetScrapesExceededBodySizeLimit::HELP,
+            PrometheusTargetScrapesExceededBodySizeLimitTotal::NAME,
+            PrometheusTargetScrapesExceededBodySizeLimitTotal::HELP,
             metrics
-                .prometheus_target_scrapes_exceeded_body_size_limit
+                .prometheus_target_scrapes_exceeded_body_size_limit_total
                 .0
                 .clone(),
         );
         registry.register(
-            PrometheusTargetSyncFailed::NAME,
-            PrometheusTargetSyncFailed::HELP,
-            metrics.prometheus_target_sync_failed.0.clone(),
+            PrometheusTargetSyncFailedTotal::NAME,
+            PrometheusTargetSyncFailedTotal::HELP,
+            metrics.prometheus_target_sync_failed_total.0.clone(),
         );
         registry.register(
             PrometheusTargetSyncLengthHistogramSeconds::NAME,
@@ -228,14 +234,14 @@ impl PrometheusTargetScrapeDurationSeconds {
     }
 }
 
-/// The `prometheus_target_scrape_pool_missed_ticks` counter: Total number of scrape interval ticks skipped because a scrape cycle or the previous scrape of the same target was still running. Specific to scrape.rs.
+/// The `prometheus_target_scrape_pool_missed_ticks_total` counter: Total number of scrape interval ticks skipped because a scrape cycle or the previous scrape of the same target was still running. Specific to scrape.rs.
 ///
 /// Unit `{tick}`, labeled `scrape_job`.
 #[derive(Clone, Debug)]
-pub(super) struct PrometheusTargetScrapePoolMissedTicks(Family<ScrapeJobLabels, Counter>);
+pub(super) struct PrometheusTargetScrapePoolMissedTicksTotal(Family<ScrapeJobLabels, Counter>);
 
-impl PrometheusTargetScrapePoolMissedTicks {
-    /// The exposed name, to which `prometheus-client` appends `_total`.
+impl PrometheusTargetScrapePoolMissedTicksTotal {
+    /// The name to register, without the `_total` that `prometheus-client` appends.
     pub(super) const NAME: &str = "prometheus_target_scrape_pool_missed_ticks";
     /// The help text, to which `prometheus-client` appends a period.
     pub(super) const HELP: &str = "Total number of scrape interval ticks skipped because a scrape cycle or the previous scrape of the same target was still running. Specific to scrape.rs";
@@ -255,14 +261,14 @@ impl PrometheusTargetScrapePoolMissedTicks {
     }
 }
 
-/// The `prometheus_target_scrape_pool_sync` counter: Total number of syncs that were executed on a scrape pool.
+/// The `prometheus_target_scrape_pool_sync_total` counter: Total number of syncs that were executed on a scrape pool.
 ///
 /// Unit `{sync}`, labeled `scrape_job`.
 #[derive(Clone, Debug)]
-pub(super) struct PrometheusTargetScrapePoolSync(Family<ScrapeJobLabels, Counter>);
+pub(super) struct PrometheusTargetScrapePoolSyncTotal(Family<ScrapeJobLabels, Counter>);
 
-impl PrometheusTargetScrapePoolSync {
-    /// The exposed name, to which `prometheus-client` appends `_total`.
+impl PrometheusTargetScrapePoolSyncTotal {
+    /// The name to register, without the `_total` that `prometheus-client` appends.
     pub(super) const NAME: &str = "prometheus_target_scrape_pool_sync";
     /// The help text, to which `prometheus-client` appends a period.
     pub(super) const HELP: &str = "Total number of syncs that were executed on a scrape pool";
@@ -309,14 +315,14 @@ impl PrometheusTargetScrapePoolTargets {
     }
 }
 
-/// The `prometheus_target_scrapes_exceeded_body_size_limit` counter: Total number of scrapes that hit the body size limit.
+/// The `prometheus_target_scrapes_exceeded_body_size_limit_total` counter: Total number of scrapes that hit the body size limit.
 ///
 /// Unit `{scrape}`.
 #[derive(Clone, Debug)]
-pub(super) struct PrometheusTargetScrapesExceededBodySizeLimit(Counter);
+pub(super) struct PrometheusTargetScrapesExceededBodySizeLimitTotal(Counter);
 
-impl PrometheusTargetScrapesExceededBodySizeLimit {
-    /// The exposed name, to which `prometheus-client` appends `_total`.
+impl PrometheusTargetScrapesExceededBodySizeLimitTotal {
+    /// The name to register, without the `_total` that `prometheus-client` appends.
     pub(super) const NAME: &str = "prometheus_target_scrapes_exceeded_body_size_limit";
     /// The help text, to which `prometheus-client` appends a period.
     pub(super) const HELP: &str = "Total number of scrapes that hit the body size limit";
@@ -327,14 +333,14 @@ impl PrometheusTargetScrapesExceededBodySizeLimit {
     }
 }
 
-/// The `prometheus_target_sync_failed` counter: Total number of target sync failures.
+/// The `prometheus_target_sync_failed_total` counter: Total number of target sync failures.
 ///
 /// Unit `{failure}`, labeled `scrape_job`.
 #[derive(Clone, Debug)]
-pub(super) struct PrometheusTargetSyncFailed(Family<ScrapeJobLabels, Counter>);
+pub(super) struct PrometheusTargetSyncFailedTotal(Family<ScrapeJobLabels, Counter>);
 
-impl PrometheusTargetSyncFailed {
-    /// The exposed name, to which `prometheus-client` appends `_total`.
+impl PrometheusTargetSyncFailedTotal {
+    /// The name to register, without the `_total` that `prometheus-client` appends.
     pub(super) const NAME: &str = "prometheus_target_sync_failed";
     /// The help text, to which `prometheus-client` appends a period.
     pub(super) const HELP: &str = "Total number of target sync failures";
