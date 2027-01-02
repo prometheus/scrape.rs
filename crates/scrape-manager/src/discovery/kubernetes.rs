@@ -22,6 +22,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use prometheus_relabel::yaml_scalar::deserialize_bool;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::http_config::{
@@ -173,7 +174,10 @@ impl<'de> Deserialize<'de> for KubernetesRole {
 #[serde(deny_unknown_fields, default)]
 pub struct KubernetesNamespaceDiscovery {
     /// Includes the pod's own in-cluster namespace.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub own_namespace: bool,
     /// Explicit list of namespaces to query. If empty and `own_namespace` is `false`,
     /// queries across all namespaces.
@@ -218,19 +222,34 @@ pub struct KubernetesSelectorConfig {
 pub struct KubernetesAttachMetadataConfig {
     /// Attaches node labels and annotations (`__meta_kubernetes_node_*`) and filters pods
     /// by the node selector if configured.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub node: bool,
     /// Attaches namespace labels and annotations (`__meta_kubernetes_namespace_*`).
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub namespace: bool,
     /// Resolves owning `ReplicaSet` -> `Deployment` name (`__meta_kubernetes_pod_deployment_name`).
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub deployment: bool,
     /// Attaches owning `Job` name (`__meta_kubernetes_pod_job_name`).
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub job: bool,
     /// Resolves owning `Job` -> `CronJob` name (`__meta_kubernetes_pod_cronjob_name`).
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub cronjob: bool,
 }
 

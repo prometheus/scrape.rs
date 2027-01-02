@@ -25,6 +25,7 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
+use prometheus_relabel::yaml_scalar::deserialize_bool;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -372,6 +373,7 @@ pub struct TlsConfig {
     )]
     pub server_name: String,
     /// Disables target certificate verification.
+    #[serde(deserialize_with = "deserialize_bool")]
     pub insecure_skip_verify: bool,
     /// Minimum TLS protocol version.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -678,7 +680,10 @@ pub struct ProxyConfig {
     )]
     pub no_proxy: String,
     /// Uses environment proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`).
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub proxy_from_environment: bool,
     /// Headers sent to proxies during `CONNECT` requests.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -974,10 +979,10 @@ pub struct HttpClientConfig {
     #[serde(skip_serializing_if = "TlsConfig::is_empty")]
     pub tls_config: TlsConfig,
     /// Whether the HTTP client should follow 3xx redirects (defaults to `true`).
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "deserialize_bool")]
     pub follow_redirects: bool,
     /// Whether the HTTP client should enable HTTP/2 (defaults to `true`).
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "deserialize_bool")]
     pub enable_http2: bool,
     /// Proxy configuration.
     #[serde(flatten)]

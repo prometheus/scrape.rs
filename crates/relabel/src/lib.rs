@@ -23,6 +23,9 @@ use md5::{Digest, Md5};
 use regex::{CaptureLocations, Regex};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+#[doc(hidden)]
+pub mod yaml_scalar;
+
 /// Reserved Prometheus label holding the metric name (`"__name__"`).
 pub const METRIC_NAME_LABEL: &str = "__name__";
 /// Reserved Prometheus label holding the `<host>:<port>` scrape target address.
@@ -465,7 +468,11 @@ pub struct Config {
     )]
     pub regex: Regexp,
     /// Modulus to take of the MD5 hash of the concatenated source label values (`hashmod`).
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero_u64",
+        deserialize_with = "yaml_scalar::deserialize_int"
+    )]
     pub modulus: u64,
     /// Target label name to which the resulting string is written (`replace`, `hashmod`,
     /// `lowercase`, `uppercase`) or compared (`keepequal`, `dropequal`).

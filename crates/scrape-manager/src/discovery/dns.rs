@@ -22,6 +22,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use prometheus_relabel::yaml_scalar::deserialize_opt_int;
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -149,6 +150,10 @@ fn deserialize_record_type<'de, D: Deserializer<'de>>(deserializer: D) -> Result
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_else(default_record_type))
 }
 
+fn deserialize_port<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
+    Ok(deserialize_opt_int(deserializer)?.unwrap_or_default())
+}
+
 /// DNS service discovery configuration matching Prometheus `discovery/dns.SDConfig`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -173,7 +178,7 @@ pub struct DnsSdConfig {
     /// Port number used for record types other than `"SRV"` (ignored for `"SRV"`).
     #[serde(
         default,
-        deserialize_with = "deserialize_null_default",
+        deserialize_with = "deserialize_port",
         skip_serializing_if = "is_zero_port"
     )]
     pub port: u16,

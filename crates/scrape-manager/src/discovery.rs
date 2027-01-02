@@ -33,6 +33,7 @@ pub use kubernetes::{
 pub use manager::{DEFAULT_UPDATE_INTERVAL, DiscoveryManager, DiscoverySink};
 #[cfg(feature = "metrics")]
 pub use metrics::DiscoveryMetrics;
+use prometheus_relabel::yaml_scalar::{deserialize_bool, deserialize_int};
 pub use prometheus_relabel::{ADDRESS_LABEL, LabelSet, ValidationScheme};
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -483,7 +484,7 @@ pub struct AwsSdConfig {
     #[serde(default = "default_refresh_60s")]
     pub refresh_interval: Duration,
     /// Default target port (defaults to `80`).
-    #[serde(default = "default_port_80")]
+    #[serde(default = "default_port_80", deserialize_with = "deserialize_int")]
     pub port: i32,
     /// Optional EC2 instance filters.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -492,7 +493,10 @@ pub struct AwsSdConfig {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub clusters: Vec<String>,
     /// Maximum concurrent ECS API requests (defaults to `20`).
-    #[serde(default = "default_concurrency_20")]
+    #[serde(
+        default = "default_concurrency_20",
+        deserialize_with = "deserialize_int"
+    )]
     pub request_concurrency: i32,
     /// HTTP client configuration.
     #[serde(flatten)]
@@ -597,7 +601,7 @@ pub struct Ec2SdConfig {
     #[serde(default = "default_refresh_60s")]
     pub refresh_interval: Duration,
     /// Default target port (defaults to `80`).
-    #[serde(default = "default_port_80")]
+    #[serde(default = "default_port_80", deserialize_with = "deserialize_int")]
     pub port: i32,
     /// EC2 tag/attribute filters.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -683,13 +687,16 @@ pub struct EcsSdConfig {
     #[serde(default = "default_refresh_60s")]
     pub refresh_interval: Duration,
     /// Default target port (defaults to `80`).
-    #[serde(default = "default_port_80")]
+    #[serde(default = "default_port_80", deserialize_with = "deserialize_int")]
     pub port: i32,
     /// ECS clusters to discover.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub clusters: Vec<String>,
     /// Maximum concurrent ECS API requests (defaults to `20`).
-    #[serde(default = "default_concurrency_20")]
+    #[serde(
+        default = "default_concurrency_20",
+        deserialize_with = "deserialize_int"
+    )]
     pub request_concurrency: i32,
     /// HTTP client configuration.
     #[serde(flatten)]
@@ -774,7 +781,7 @@ pub struct AwsCommonSdConfig {
     #[serde(default = "default_refresh_60s")]
     pub refresh_interval: Duration,
     /// Default target port (defaults to `80`).
-    #[serde(default = "default_port_80")]
+    #[serde(default = "default_port_80", deserialize_with = "deserialize_int")]
     pub port: i32,
     /// Optional clusters filter (for MSK).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -840,7 +847,7 @@ pub struct AzureSdConfig {
     )]
     pub environment: String,
     /// Port to scrape metrics from (defaults to `80`).
-    #[serde(default = "default_port_80")]
+    #[serde(default = "default_port_80", deserialize_with = "deserialize_int")]
     pub port: i32,
     /// Azure subscription ID.
     #[serde(
@@ -1019,7 +1026,7 @@ pub struct ConsulSdConfig {
     )]
     pub tag_separator: String,
     /// Whether stale Consul reads are allowed (defaults to `true`).
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "deserialize_bool")]
     pub allow_stale: bool,
     /// Refresh interval (defaults to `30s`).
     #[serde(default = "default_refresh_30s")]
@@ -1105,7 +1112,7 @@ pub struct DigitalOceanSdConfig {
     #[serde(default = "default_refresh_60s")]
     pub refresh_interval: Duration,
     /// Default port (defaults to `80`).
-    #[serde(default = "default_port_80")]
+    #[serde(default = "default_port_80", deserialize_with = "deserialize_int")]
     pub port: i32,
     /// DigitalOcean role (`droplets` or `databases`, defaults to `droplets`).
     #[serde(
@@ -1161,7 +1168,7 @@ pub struct DockerSdConfig {
     )]
     pub host: String,
     /// Default target port (defaults to `80`).
-    #[serde(default = "default_port_80")]
+    #[serde(default = "default_port_80", deserialize_with = "deserialize_int")]
     pub port: i32,
     /// Filters to limit discovered containers.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1176,7 +1183,7 @@ pub struct DockerSdConfig {
     #[serde(default = "default_refresh_60s")]
     pub refresh_interval: Duration,
     /// Match only the first network if container is attached to multiple networks (defaults to `true`).
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "deserialize_bool")]
     pub match_first_network: bool,
     /// HTTP client configuration.
     #[serde(flatten)]
@@ -1231,7 +1238,7 @@ pub struct DockerSwarmSdConfig {
     )]
     pub role: String,
     /// Default port (defaults to `80`).
-    #[serde(default = "default_port_80")]
+    #[serde(default = "default_port_80", deserialize_with = "deserialize_int")]
     pub port: i32,
     /// Filters to limit discovered resources.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1408,7 +1415,7 @@ pub struct GceSdConfig {
     #[serde(default = "default_refresh_60s")]
     pub refresh_interval: Duration,
     /// Default target port (defaults to `80`).
-    #[serde(default = "default_port_80")]
+    #[serde(default = "default_port_80", deserialize_with = "deserialize_int")]
     pub port: i32,
     /// Tag separator (defaults to `","`).
     #[serde(
@@ -1458,7 +1465,7 @@ pub struct HetznerSdConfig {
     #[serde(default = "default_refresh_60s")]
     pub refresh_interval: Duration,
     /// Default target port (defaults to `80`).
-    #[serde(default = "default_port_80")]
+    #[serde(default = "default_port_80", deserialize_with = "deserialize_int")]
     pub port: i32,
     /// Optional label selector.
     #[serde(
@@ -1573,7 +1580,7 @@ pub struct IonosSdConfig {
     #[serde(default = "default_refresh_60s")]
     pub refresh_interval: Duration,
     /// Default port (defaults to `80`).
-    #[serde(default = "default_port_80")]
+    #[serde(default = "default_port_80", deserialize_with = "deserialize_int")]
     pub port: i32,
     /// HTTP client configuration.
     #[serde(flatten)]
@@ -1683,7 +1690,7 @@ impl KumaSdConfig {
 #[serde(default)]
 pub struct LinodeSdConfig {
     /// Default target port (defaults to `80`).
-    #[serde(default = "default_port_80")]
+    #[serde(default = "default_port_80", deserialize_with = "deserialize_int")]
     pub port: i32,
     /// Tag separator (defaults to `","`).
     #[serde(
@@ -1872,7 +1879,7 @@ fn default_nomad_server() -> String {
 #[serde(default)]
 pub struct NomadSdConfig {
     /// Whether stale reads are allowed (defaults to `true`).
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "deserialize_bool")]
     pub allow_stale: bool,
     /// Nomad namespace (defaults to `"default"`).
     #[serde(
@@ -1993,7 +2000,7 @@ pub struct OciSdConfig {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub compartments: Vec<String>,
     /// Default target port (defaults to `80`).
-    #[serde(default = "default_port_80")]
+    #[serde(default = "default_port_80", deserialize_with = "deserialize_int")]
     pub port: i32,
     /// Refresh interval (defaults to `60s`).
     #[serde(default = "default_refresh_60s")]
@@ -2167,10 +2174,13 @@ pub struct OpenstackSdConfig {
     #[serde(default = "default_refresh_60s")]
     pub refresh_interval: Duration,
     /// Default target port (defaults to `80`).
-    #[serde(default = "default_port_80")]
+    #[serde(default = "default_port_80", deserialize_with = "deserialize_int")]
     pub port: i32,
     /// Searches all tenants.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub all_tenants: bool,
     /// TLS configuration.
     #[serde(skip_serializing_if = "TlsConfig::is_empty")]
@@ -2278,7 +2288,7 @@ pub struct OutscaleSdConfig {
     #[serde(default = "default_refresh_60s")]
     pub refresh_interval: Duration,
     /// Default target port (defaults to `80`).
-    #[serde(default = "default_port_80")]
+    #[serde(default = "default_port_80", deserialize_with = "deserialize_int")]
     pub port: i32,
     /// HTTP client configuration.
     #[serde(flatten)]
@@ -2420,13 +2430,16 @@ pub struct PuppetdbSdConfig {
     )]
     pub query: String,
     /// Whether to include resource parameters as meta labels.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub include_parameters: bool,
     /// Refresh interval (defaults to `60s`).
     #[serde(default = "default_refresh_60s")]
     pub refresh_interval: Duration,
     /// Default target port (defaults to `80`).
-    #[serde(default = "default_port_80")]
+    #[serde(default = "default_port_80", deserialize_with = "deserialize_int")]
     pub port: i32,
     /// HTTP client configuration.
     #[serde(flatten)]
@@ -2502,7 +2515,7 @@ pub struct ScalewaySdConfig {
     )]
     pub role: String,
     /// Default target port (defaults to `80`).
-    #[serde(default = "default_port_80")]
+    #[serde(default = "default_port_80", deserialize_with = "deserialize_int")]
     pub port: i32,
     /// Scaleway API URL (defaults to `"https://api.scaleway.com"`).
     #[serde(
@@ -2670,7 +2683,7 @@ pub struct StackitSdConfig {
     #[serde(default = "default_refresh_60s")]
     pub refresh_interval: Duration,
     /// Default target port (defaults to `80`).
-    #[serde(default = "default_port_80")]
+    #[serde(default = "default_port_80", deserialize_with = "deserialize_int")]
     pub port: i32,
     /// Label regex filters.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -2757,7 +2770,7 @@ pub struct TritonSdConfig {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
     /// Triton discovery port (defaults to `9163`).
-    #[serde(default = "default_port_9163")]
+    #[serde(default = "default_port_9163", deserialize_with = "deserialize_int")]
     pub port: i32,
     /// Refresh interval (defaults to `60s`).
     #[serde(default = "default_refresh_60s")]
@@ -2766,7 +2779,7 @@ pub struct TritonSdConfig {
     #[serde(skip_serializing_if = "TlsConfig::is_empty")]
     pub tls_config: TlsConfig,
     /// Triton API version (defaults to `1`).
-    #[serde(default = "default_version_1")]
+    #[serde(default = "default_version_1", deserialize_with = "deserialize_int")]
     pub version: i32,
 }
 
@@ -2904,7 +2917,7 @@ impl UyuniSdConfig {
 #[serde(default)]
 pub struct VultrSdConfig {
     /// Default target port (defaults to `80`).
-    #[serde(default = "default_port_80")]
+    #[serde(default = "default_port_80", deserialize_with = "deserialize_int")]
     pub port: i32,
     /// Refresh interval (defaults to `60s`).
     #[serde(default = "default_refresh_60s")]

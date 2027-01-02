@@ -19,6 +19,9 @@ use std::fmt;
 use std::path::Path;
 
 use base64::Engine as _;
+use prometheus_relabel::yaml_scalar::{
+    deserialize_bool, deserialize_float, deserialize_int, deserialize_opt_bool, deserialize_opt_int,
+};
 use prometheus_relabel::{Config as RelabelConfig, TargetPopulateConfig, ValidationScheme};
 use regex::Regex;
 use serde::de;
@@ -398,37 +401,67 @@ pub struct GlobalConfig {
     #[serde(skip_serializing_if = "ByteSize::is_zero")]
     pub body_size_limit: ByteSize,
     /// Per-scrape limit on number of scraped samples.
-    #[serde(skip_serializing_if = "is_zero_u64")]
+    #[serde(
+        skip_serializing_if = "is_zero_u64",
+        deserialize_with = "deserialize_int"
+    )]
     pub sample_limit: u64,
     /// Per-scrape config limit on number of scraped targets.
-    #[serde(skip_serializing_if = "is_zero_u64")]
+    #[serde(
+        skip_serializing_if = "is_zero_u64",
+        deserialize_with = "deserialize_int"
+    )]
     pub target_limit: u64,
     /// Per-sample limit on number of labels.
-    #[serde(skip_serializing_if = "is_zero_u64")]
+    #[serde(
+        skip_serializing_if = "is_zero_u64",
+        deserialize_with = "deserialize_int"
+    )]
     pub label_limit: u64,
     /// Per-sample limit on length of label names.
-    #[serde(skip_serializing_if = "is_zero_u64")]
+    #[serde(
+        skip_serializing_if = "is_zero_u64",
+        deserialize_with = "deserialize_int"
+    )]
     pub label_name_length_limit: u64,
     /// Per-sample limit on length of label values.
-    #[serde(skip_serializing_if = "is_zero_u64")]
+    #[serde(
+        skip_serializing_if = "is_zero_u64",
+        deserialize_with = "deserialize_int"
+    )]
     pub label_value_length_limit: u64,
     /// Per-scrape config limit on number of dropped targets to keep for UI/API inspection.
-    #[serde(skip_serializing_if = "is_zero_u64")]
+    #[serde(
+        skip_serializing_if = "is_zero_u64",
+        deserialize_with = "deserialize_int"
+    )]
     pub keep_dropped_targets: u64,
     /// Default HTTP client settings used by service discovery and scrape configs.
     #[serde(flatten)]
     pub http_client_config: HttpClientConfig,
     /// Whether to scrape native histograms by default.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_bool"
+    )]
     pub scrape_native_histograms: Option<bool>,
     /// Whether to always scrape classic histograms alongside native histograms by default.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_bool"
+    )]
     pub always_scrape_classic_histograms: Option<bool>,
     /// Whether to convert classic histograms into NHCB by default.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_bool"
+    )]
     pub convert_classic_histograms_to_nhcb: Option<bool>,
     /// Whether to emit extra scrape metrics by default.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_bool"
+    )]
     pub extra_scrape_metrics: Option<bool>,
     /// Metric and label name validation scheme (`utf8` or `legacy`).
     #[serde(
@@ -625,7 +658,10 @@ impl GlobalConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct RuntimeConfig {
     /// Go garbage collector target percentage (`GOGC`).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_int"
+    )]
     pub gogc: Option<i64>,
     /// Runtime log level (`debug`, `info`, `warn`, `error`).
     #[serde(
@@ -669,13 +705,23 @@ pub struct ScrapeConfig {
     )]
     pub job_name: String,
     /// How Alignment of `honor_labels` handles conflicts between target labels and scraped labels.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub honor_labels: bool,
     /// Whether to respect timestamps exposed by scraped targets.
-    #[serde(default = "default_true", skip_serializing_if = "is_false")]
+    #[serde(
+        default = "default_true",
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub honor_timestamps: bool,
     /// Whether to track staleness of timestamps when `honor_timestamps` is enabled.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub track_timestamps_staleness: bool,
     /// Optional HTTP query parameters appended to the scrape URL.
     #[serde(
@@ -724,46 +770,86 @@ pub struct ScrapeConfig {
     )]
     pub scheme: String,
     /// Whether to request compressed responses (`gzip`) from targets.
-    #[serde(default = "default_true", skip_serializing_if = "is_false")]
+    #[serde(
+        default = "default_true",
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub enable_compression: bool,
     /// Uncompressed response body size limit.
     #[serde(skip_serializing_if = "ByteSize::is_zero")]
     pub body_size_limit: ByteSize,
     /// Per-scrape limit on number of scraped samples.
-    #[serde(skip_serializing_if = "is_zero_u64")]
+    #[serde(
+        skip_serializing_if = "is_zero_u64",
+        deserialize_with = "deserialize_int"
+    )]
     pub sample_limit: u64,
     /// Per-scrape config limit on number of scraped targets.
-    #[serde(skip_serializing_if = "is_zero_u64")]
+    #[serde(
+        skip_serializing_if = "is_zero_u64",
+        deserialize_with = "deserialize_int"
+    )]
     pub target_limit: u64,
     /// Per-sample limit on number of labels.
-    #[serde(skip_serializing_if = "is_zero_u64")]
+    #[serde(
+        skip_serializing_if = "is_zero_u64",
+        deserialize_with = "deserialize_int"
+    )]
     pub label_limit: u64,
     /// Per-sample limit on length of label names.
-    #[serde(skip_serializing_if = "is_zero_u64")]
+    #[serde(
+        skip_serializing_if = "is_zero_u64",
+        deserialize_with = "deserialize_int"
+    )]
     pub label_name_length_limit: u64,
     /// Per-sample limit on length of label values.
-    #[serde(skip_serializing_if = "is_zero_u64")]
+    #[serde(
+        skip_serializing_if = "is_zero_u64",
+        deserialize_with = "deserialize_int"
+    )]
     pub label_value_length_limit: u64,
     /// Per-scrape config limit on number of dropped targets to keep.
-    #[serde(skip_serializing_if = "is_zero_u64")]
+    #[serde(
+        skip_serializing_if = "is_zero_u64",
+        deserialize_with = "deserialize_int"
+    )]
     pub keep_dropped_targets: u64,
     /// Limit on number of native histogram buckets per sample.
-    #[serde(skip_serializing_if = "is_zero_u64")]
+    #[serde(
+        skip_serializing_if = "is_zero_u64",
+        deserialize_with = "deserialize_int"
+    )]
     pub native_histogram_bucket_limit: u64,
     /// Minimum factor for native histogram bucket boundaries.
-    #[serde(skip_serializing_if = "is_zero_f64")]
+    #[serde(
+        skip_serializing_if = "is_zero_f64",
+        deserialize_with = "deserialize_float"
+    )]
     pub native_histogram_min_bucket_factor: f64,
     /// Whether to scrape native histograms.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_bool"
+    )]
     pub scrape_native_histograms: Option<bool>,
     /// Whether to always scrape classic histograms alongside native histograms.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_bool"
+    )]
     pub always_scrape_classic_histograms: Option<bool>,
     /// Whether to convert classic histograms into native histograms with custom buckets (NHCB).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_bool"
+    )]
     pub convert_classic_histograms_to_nhcb: Option<bool>,
     /// Whether to emit extra scrape metrics (`scrape_timeout_seconds`, `scrape_sample_limit`, etc.).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_bool"
+    )]
     pub extra_scrape_metrics: Option<bool>,
     /// Metric and label name validation scheme (`utf8` or `legacy`).
     #[serde(
@@ -1369,7 +1455,10 @@ pub struct SigV4Config {
     )]
     pub role_arn: String,
     /// Whether to use FIPS endpoints.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub use_fips_sts: bool,
     /// Service name override for signing.
     #[serde(
@@ -1595,13 +1684,22 @@ pub struct RemoteWriteConfig {
     )]
     pub name: String,
     /// Whether to send exemplars over remote write.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub send_exemplars: bool,
     /// Whether to send native histograms over remote write.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub send_native_histograms: bool,
     /// Whether to round sample timestamps to milliseconds.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub round_digits_milliseconds: bool,
     /// Protobuf message type (`prometheus.WriteRequest` or `io.prometheus.write.v2.Request`).
     #[serde(
@@ -1751,12 +1849,16 @@ fn is_reserved_remote_header(lower: &str) -> bool {
 #[serde(deny_unknown_fields, default)]
 pub struct QueueConfig {
     /// Number of samples to buffer per shard before blocking.
+    #[serde(deserialize_with = "deserialize_int")]
     pub capacity: i64,
     /// Maximum number of concurrent shards.
+    #[serde(deserialize_with = "deserialize_int")]
     pub max_shards: i64,
     /// Minimum number of shards.
+    #[serde(deserialize_with = "deserialize_int")]
     pub min_shards: i64,
     /// Maximum number of samples per send batch.
+    #[serde(deserialize_with = "deserialize_int")]
     pub max_samples_per_send: i64,
     /// Maximum time a sample will wait in buffer before sending.
     pub batch_send_deadline: Duration,
@@ -1765,7 +1867,10 @@ pub struct QueueConfig {
     /// Maximum retry delay.
     pub max_backoff: Duration,
     /// Whether to retry upon receiving HTTP 429 status codes.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub retry_on_http_429: bool,
     /// Maximum age of samples to send.
     #[serde(skip_serializing_if = "Duration::is_zero")]
@@ -1822,10 +1927,12 @@ impl QueueConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct MetadataConfig {
     /// Whether metric metadata is sent to remote storage.
+    #[serde(deserialize_with = "deserialize_bool")]
     pub send: bool,
     /// How frequently metric metadata is sent to remote storage.
     pub send_interval: Duration,
     /// Maximum number of samples per metadata send.
+    #[serde(deserialize_with = "deserialize_int")]
     pub max_samples_per_send: i64,
 }
 
@@ -1859,7 +1966,10 @@ pub struct RemoteReadConfig {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
     /// Whether reads should be made for time ranges covered by local TSDB.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub read_recent: bool,
     /// Unique identifier for this remote read configuration.
     #[serde(
@@ -1871,7 +1981,11 @@ pub struct RemoteReadConfig {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub required_matchers: BTreeMap<String, String>,
     /// Whether to use the external labels as selectors for the remote read endpoint.
-    #[serde(default = "default_true", skip_serializing_if = "is_false")]
+    #[serde(
+        default = "default_true",
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub filter_external_labels: bool,
     /// HTTP client settings.
     #[serde(flatten)]
@@ -1999,7 +2113,10 @@ pub struct TsdbConfig {
     )]
     pub out_of_order_time_window: i64,
     /// Stale series compaction threshold (`[0, 1]`).
-    #[serde(skip_serializing_if = "is_zero_f64")]
+    #[serde(
+        skip_serializing_if = "is_zero_f64",
+        deserialize_with = "deserialize_float"
+    )]
     pub stale_series_compaction_threshold: f64,
     /// TSDB retention limits.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2063,7 +2180,10 @@ pub struct TsdbRetentionConfig {
     )]
     pub size: ByteSize,
     /// Disk usage percentage retention (`[0, 100]`).
-    #[serde(skip_serializing_if = "is_zero_f64")]
+    #[serde(
+        skip_serializing_if = "is_zero_f64",
+        deserialize_with = "deserialize_float"
+    )]
     pub percentage: f64,
 }
 
@@ -2140,6 +2260,7 @@ impl ChunkEncodingConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct ExemplarsConfig {
     /// Maximum number of exemplars stored in memory.
+    #[serde(deserialize_with = "deserialize_int")]
     pub max_exemplars: i64,
 }
 
@@ -2161,10 +2282,16 @@ pub struct TracingConfig {
     )]
     pub endpoint: String,
     /// Trace sampling fraction (`[0, 1]`).
-    #[serde(skip_serializing_if = "is_zero_f64")]
+    #[serde(
+        skip_serializing_if = "is_zero_f64",
+        deserialize_with = "deserialize_float"
+    )]
     pub sampling_fraction: f64,
     /// Whether to disable TLS.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub insecure: bool,
     /// TLS configuration for OTLP trace exporter.
     #[serde(skip_serializing_if = "TlsConfig::is_empty")]
@@ -2270,7 +2397,10 @@ pub struct OtlpConfig {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub promote_resource_attributes: Vec<String>,
     /// Whether to promote all resource attributes to target labels.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub promote_all_resource_attributes: bool,
     /// Resource attributes to ignore when `promote_all_resource_attributes` is enabled.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -2282,19 +2412,34 @@ pub struct OtlpConfig {
     )]
     pub translation_strategy: String,
     /// Whether to keep identifying resource attributes (`service.name`, `service.namespace`, `service.instance.id`).
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub keep_identifying_resource_attributes: bool,
     /// Whether to convert delta temporality OTLP metrics to cumulative.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub convert_histograms_to_nhcb: bool,
     /// Label name Underscore sanitization setting for promoted resource attributes.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_bool"
+    )]
     pub label_name_underscore_sanitization: Option<bool>,
     /// Label name preserve multiple underscores setting for promoted resource attributes.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_bool"
+    )]
     pub label_name_preserve_multiple_underscores: Option<bool>,
     /// Whether to promotion scope metadata (`otel_scope_name`, `otel_scope_version`, etc.).
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool"
+    )]
     pub promote_scope_metadata: bool,
 }
 

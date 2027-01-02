@@ -847,3 +847,235 @@ fn metrics_path_is_kept_as_written_and_escaped_only_in_the_url() {
         assert_eq!(targets[0].url().as_str(), url, "{field:?}");
     }
 }
+
+/// Scalar fields of the config, with placeholders for booleans (`@B`), integers (`@I`), and floats (`@F`).
+const YAML11_SCALAR_FIELDS: &str = r#"
+global:
+  sample_limit: @I
+  target_limit: @I
+  label_limit: @I
+  label_name_length_limit: @I
+  label_value_length_limit: @I
+  keep_dropped_targets: @I
+  scrape_native_histograms: @B
+  always_scrape_classic_histograms: @B
+  convert_classic_histograms_to_nhcb: @B
+  extra_scrape_metrics: @B
+runtime:
+  gogc: @I
+storage:
+  exemplars:
+    max_exemplars: @I
+  tsdb:
+    stale_series_compaction_threshold: @F
+    retention:
+      percentage: @F
+tracing:
+  insecure: @B
+  sampling_fraction: @F
+otlp:
+  promote_all_resource_attributes: @B
+  keep_identifying_resource_attributes: @B
+  convert_histograms_to_nhcb: @B
+  label_name_underscore_sanitization: @B
+  label_name_preserve_multiple_underscores: @B
+  promote_scope_metadata: @B
+remote_write:
+- send_exemplars: @B
+  send_native_histograms: @B
+  round_digits_milliseconds: @B
+  queue_config:
+    capacity: @I
+    max_shards: @I
+    min_shards: @I
+    max_samples_per_send: @I
+    retry_on_http_429: @B
+  metadata_config:
+    send: @B
+    max_samples_per_send: @I
+  sigv4:
+    use_fips_sts: @B
+remote_read:
+- read_recent: @B
+  filter_external_labels: @B
+scrape_configs:
+- job_name: a
+  honor_labels: @B
+  honor_timestamps: @B
+  track_timestamps_staleness: @B
+  enable_compression: @B
+  sample_limit: @I
+  target_limit: @I
+  label_limit: @I
+  label_name_length_limit: @I
+  label_value_length_limit: @I
+  keep_dropped_targets: @I
+  native_histogram_bucket_limit: @I
+  native_histogram_min_bucket_factor: @F
+  scrape_native_histograms: @B
+  always_scrape_classic_histograms: @B
+  convert_classic_histograms_to_nhcb: @B
+  extra_scrape_metrics: @B
+  follow_redirects: @B
+  enable_http2: @B
+  proxy_from_environment: @B
+  tls_config:
+    insecure_skip_verify: @B
+  relabel_configs:
+  - modulus: @I
+  aws_sd_configs: [{port: @I, request_concurrency: @I}]
+  azure_sd_configs: [{port: @I}]
+  consul_sd_configs: [{allow_stale: @B}]
+  digitalocean_sd_configs: [{port: @I}]
+  dns_sd_configs: [{port: @I}]
+  docker_sd_configs: [{port: @I, match_first_network: @B}]
+  dockerswarm_sd_configs: [{port: @I}]
+  ec2_sd_configs: [{port: @I}]
+  ecs_sd_configs: [{port: @I, request_concurrency: @I}]
+  elasticache_sd_configs: [{port: @I}]
+  gce_sd_configs: [{port: @I}]
+  hetzner_sd_configs: [{port: @I}]
+  ionos_sd_configs: [{port: @I}]
+  kubernetes_sd_configs:
+  - namespaces: {own_namespace: @B}
+    attach_metadata: {node: @B, namespace: @B, deployment: @B, job: @B, cronjob: @B}
+  linode_sd_configs: [{port: @I}]
+  nomad_sd_configs: [{allow_stale: @B}]
+  oci_sd_configs: [{port: @I}]
+  openstack_sd_configs: [{port: @I, all_tenants: @B}]
+  outscale_sd_configs: [{port: @I}]
+  puppetdb_sd_configs: [{port: @I, include_parameters: @B}]
+  scaleway_sd_configs: [{port: @I}]
+  stackit_sd_configs: [{port: @I}]
+  triton_sd_configs: [{port: @I, version: @I}]
+  vultr_sd_configs: [{port: @I}]
+"#;
+
+#[test]
+fn yaml11_scalars_load_in_every_scalar_field() {
+    let parse = |yaml: &str| {
+        let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        serde_yaml::from_value::<Config>(value)
+    };
+    let fill = |yaml: &str, bool: &str, int: &str, float: &str| {
+        yaml.replace("@B", bool)
+            .replace("@I", int)
+            .replace("@F", float)
+    };
+    let with = |bool, int, float| parse(&fill(YAML11_SCALAR_FIELDS, bool, int, float)).unwrap();
+    assert_eq!(with("yes", "1_0", "010"), with("true", "10", "8"));
+    assert_eq!(with("off", "1e+1", ".5_0"), with("false", "10", "0.5"));
+
+    // An unknown key would be ignored in some sections, so make sure that each field is read.
+    let mut rest = YAML11_SCALAR_FIELDS;
+    let mut before = String::new();
+    while let Some(at) = rest.find('@') {
+        before.push_str(&rest[..at]);
+        let after = &rest[at + 2..];
+        let yaml = fill(&format!("{before}[]{after}"), "true", "10", "0.5");
+        assert!(parse(&yaml).is_err(), "{}", before.lines().last().unwrap());
+        before.push_str(match &rest[at..at + 2] {
+            "@B" => "true",
+            "@I" => "10",
+            "@F" => "0.5",
+            marker => panic!("unexpected placeholder {marker}"),
+        });
+        rest = after;
+    }
+}
+
+#[test]
+fn config_scalar_fields_have_yaml11_readers() {
+    // These sources use rustfmt's top-level named struct and field layout.
+    let structs = regex::Regex::new(concat!(
+        r"(?ms)^#\[derive\([^\]]*\bDeserialize\b[^\]]*\)\]\n(?:#\[[^\]]*\]\n)*",
+        r"(?:pub(?:\([^)]*\))? )?struct (\w+)[^;{\n]* \{\n(.*?)^\}",
+    ))
+    .unwrap();
+    let fields = regex::Regex::new(concat!(
+        r"(?m)^ {4}((?:#\[[^\]]*\]\n {4})*)(?:pub(?:\([^)]*\))? )?(\w+):\s*",
+        r"(?:Option<)?(?:bool|[iu](?:8|16|32|64|128|size)|f64)>?,",
+    ))
+    .unwrap();
+    let reader = regex::Regex::new(
+        r#"deserialize_with\s*=\s*"(?:yaml_scalar::)?deserialize_(?:bool|opt_bool|int|opt_int|float)""#,
+    )
+    .unwrap();
+    let exceptions = [
+        ("TsdbConfig", "out_of_order_time_window"), // Go duration in milliseconds.
+        ("DnsSdConfig", "port"),                    // Wrapper calls the YAML 1.1 reader.
+        ("OwnerReference", "controller"),           // Kubernetes API object.
+        ("ContainerPort", "container_port"),        // Kubernetes API object.
+    ];
+    for source in [
+        include_str!("../src/config.rs"),
+        include_str!("../src/http_config.rs"),
+        include_str!("../src/discovery.rs"),
+        include_str!("../src/discovery/dns.rs"),
+        include_str!("../src/discovery/kubernetes.rs"),
+        include_str!("../../relabel/src/lib.rs"),
+    ] {
+        for item in structs.captures_iter(source) {
+            for field in fields.captures_iter(&item[2]) {
+                let (name, member) = (&item[1], &field[2]);
+                assert!(
+                    reader.is_match(&field[1]) || exceptions.contains(&(name, member)),
+                    "{name}.{member} needs a yaml_scalar reader"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn yaml11_scalars_load_like_go() {
+    let sample = |scalars: &str| {
+        load(
+            &format!("scrape_configs:\n- job_name: a\n  {scalars}\n"),
+            false,
+        )
+        .map(|cfg| {
+            (
+                cfg.scrape_configs[0].honor_labels,
+                cfg.scrape_configs[0].sample_limit,
+            )
+        })
+    };
+    for (scalars, want) in [
+        ("honor_labels: yes", (true, 0)),
+        ("honor_labels: on", (true, 0)),
+        ("honor_labels: y", (true, 0)),
+        ("honor_labels: no", (false, 0)),
+        ("sample_limit: 5e+2", (false, 500)),
+        ("sample_limit: 500.0", (false, 500)),
+        ("sample_limit: 1.5", (false, 1)),
+        ("sample_limit: 1_000", (false, 1000)),
+    ] {
+        assert_eq!(sample(scalars).unwrap(), want, "{scalars}");
+    }
+    for scalars in [
+        "honor_labels: \"true\"",
+        "honor_labels: 1",
+        "sample_limit: \"500\"",
+        "sample_limit: -1",
+        "sample_limit: 1k",
+        "dns_sd_configs: [{names: [_http._tcp.example.com], port: -1.5}]",
+    ] {
+        assert!(sample(scalars).is_err(), "{scalars}");
+    }
+}
+
+#[test]
+fn yaml11_scalar_readers_apply_to_json_config() {
+    let cfg = load(
+        r#"{
+            "global": {"sample_limit": "1_000", "target_limit": 1.5},
+            "storage": {"exemplars": {"max_exemplars": 9223372036854775807.0}}
+        }"#,
+        false,
+    )
+    .unwrap();
+    assert_eq!(cfg.global.sample_limit, 1000);
+    assert_eq!(cfg.global.target_limit, 1);
+    assert_eq!(cfg.storage.exemplars.unwrap().max_exemplars, i64::MAX);
+}
