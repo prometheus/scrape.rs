@@ -467,10 +467,20 @@ impl<'a> ProtobufParser<'a> {
 
     /// Labels of the current sample, borrowing the input and parser scratch.
     pub(crate) fn sample_labels(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.label_order.iter().map(|&index| {
-            let (name, value) = self.label_at(index);
-            (name, value.into_str())
-        })
+        self.label_order
+            .iter()
+            .map(|&index| self.sample_label_at(index))
+    }
+
+    /// Label indices of the current sample in sorted name order.
+    pub(crate) fn sample_label_order(&self) -> &[usize] {
+        &self.label_order
+    }
+
+    /// Label at a raw insertion-order `index` from [`Self::sample_label_order`].
+    pub(crate) fn sample_label_at(&self, index: usize) -> (&str, &str) {
+        let (name, value) = self.label_at(index);
+        (name, value.into_str())
     }
 
     fn label_count(&self) -> usize {

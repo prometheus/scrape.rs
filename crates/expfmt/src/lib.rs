@@ -24,6 +24,7 @@ pub mod format;
 #[cfg_attr(not(feature = "__bench"), allow(unreachable_pub))]
 pub(crate) mod parse;
 pub mod protobuf;
+pub mod samples;
 
 /// Parser access for `benches/parse.rs`, which cannot reach the crate-internal `parse` module.
 /// Not a stable API.
